@@ -132,6 +132,16 @@ impl Settings {
         }
         Ok(())
     }
+    pub(crate) async fn states(&self) -> Result<Vec<Value>> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut conn = Connection::open(self).await?;
+            let states = conn.call("get_states", json!({})).await?;
+            Ok(serde_json::from_value(states)?)
+        })
+        .await
+        .context("HA 状态查询超时")?
+    }
+
     pub async fn run(&self, name: &str, args: Value) -> Result<Value> {
         let control = name == "ha_control";
         let mut result =

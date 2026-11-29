@@ -6,11 +6,13 @@ on stdin. The Rust frontend resumes capture only after playback has finished.
 """
 import argparse
 from collections import deque
+from contextlib import contextmanager
 import io
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import sys
 import time
@@ -186,6 +188,45 @@ def capture(sd, sherpa, np, root, device, spotter, recognizer, listening, notify
                 print("等待唤醒词：你好，李老师", file=sys.stderr, flush=True)
 
 
+@contextmanager
+def voice_notifications(enabled):
+    """A missed hint or an older board still uses the ordinary HTTP status poll."""
+    listener = None
+    header = None
+    cookie = secrets.token_hex(8).encode("ascii")
+    if enabled:
+        try:
+            listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            listener.bind(("", 0))
+            header = f"{listener.getsockname()[1]}/{cookie.decode('ascii')}"
+        except OSError:
+            if listener:
+                listener.close()
+            listener = None
+
+    def wait():
+        if listener is None:
+            time.sleep(0.4)
+            return
+        deadline = time.monotonic() + 0.4
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                listener.settimeout(remaining)
+                if listener.recv(64) == cookie:
+                    break
+            except TimeoutError:
+                break
+            except OSError:
+                time.sleep(remaining)
+                break
+
+    try:
+        yield header, wait
+    finally:
+        if listener:
+            listener.close()
+
+
 def esp32_audio(config_path, recognizer, np, check, answer=False):
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
@@ -196,11 +237,14 @@ def esp32_audio(config_path, recognizer, np, check, answer=False):
     address = urlsplit(base)
     local_host = address.hostname if address.scheme == "http" and address.hostname and address.hostname.endswith(".local") else None
     resolved_base = None
+    notification_header = None
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
     def request_device(path, body=None):
         nonlocal resolved_base
         headers = {"Authorization": "Bearer " + config["api_token"]}
+        if path == "/api/voice/status" and notification_header:
+            headers["X-Mr-Li-Voice-Notify"] = notification_header
         if local_host:
             if resolved_base is None:
                 # Resolve mDNS once, rather than waiting on a lookup for every poll.
@@ -277,50 +321,51 @@ def esp32_audio(config_path, recognizer, np, check, answer=False):
         raise RuntimeError("ESP32 回答录音超时")
 
     emit("ready", wake_word=state["wake_word"])
-    announced = (state["boot_id"], 0)
-    last = announced
-    capturing = False
-    while True:
-        try:
-            state = status()
-            pending = (state["boot_id"], state["pending_wake"])
-            if pending[1] and pending != announced:
-                announced = pending
-                emit("wake")
-                line = sys.stdin.readline(4096)
-                if not line:
-                    return
-                if json.loads(line).get("listen") is True:
-                    try:
-                        with request_device("/api/voice/listen", {"boot_id": pending[0], "wake": pending[1]}):
-                            pass
-                        capturing = True
-                        continue  # Poll fresh state after acknowledging this wake.
-                    except urllib.error.HTTPError as error:
-                        if error.code != 409:  # The wake can expire during playback.
-                            raise
-                capturing = False
-                emit("capture_end")
-            wake = (state["boot_id"], state["recording_wake"])
-            if wake[1] and wake == announced and wake != last:
-                text = recording_text(wake)
-                if text is not None:
-                    last = wake
-                if text:
-                    capturing = False
-                    emit("text", text=text)
-                    if not sys.stdin.readline(4096):
+    with voice_notifications(state.get("udp_notify")) as (notification_header, wait_for_status):
+        announced = (state["boot_id"], 0)
+        last = announced
+        capturing = False
+        while True:
+            try:
+                state = status()
+                pending = (state["boot_id"], state["pending_wake"])
+                if pending[1] and pending != announced:
+                    announced = pending
+                    emit("wake")
+                    line = sys.stdin.readline(4096)
+                    if not line:
                         return
-            if capturing and state["state"] == "listening" and not state["pending_wake"]:
-                capturing = False
-                emit("capture_end")
-        except urllib.error.HTTPError:
-            raise
-        except (urllib.error.URLError, TimeoutError, socket.gaierror):
-            resolved_base = None
-            time.sleep(2)
-            continue
-        time.sleep(0.4)
+                    if json.loads(line).get("listen") is True:
+                        try:
+                            with request_device("/api/voice/listen", {"boot_id": pending[0], "wake": pending[1]}):
+                                pass
+                            capturing = True
+                            continue  # Poll fresh state after acknowledging this wake.
+                        except urllib.error.HTTPError as error:
+                            if error.code != 409:  # The wake can expire during playback.
+                                raise
+                    capturing = False
+                    emit("capture_end")
+                wake = (state["boot_id"], state["recording_wake"])
+                if wake[1] and wake == announced and wake != last:
+                    text = recording_text(wake)
+                    if text is not None:
+                        last = wake
+                    if text:
+                        capturing = False
+                        emit("text", text=text)
+                        if not sys.stdin.readline(4096):
+                            return
+                if capturing and state["state"] == "listening" and not state["pending_wake"]:
+                    capturing = False
+                    emit("capture_end")
+            except urllib.error.HTTPError:
+                raise
+            except (urllib.error.URLError, TimeoutError, socket.gaierror):
+                resolved_base = None
+                time.sleep(2)
+                continue
+            wait_for_status()
 
 
 def answer_requested():

@@ -4,6 +4,7 @@ use std::{env, path::PathBuf, time::Duration};
 pub struct Config {
     pub music_storefront: String,
     pub music_media_dir: String,
+    pub desk_lamp_entity: String,
     pub home_assistant: Option<crate::home_assistant::Settings>,
     pub tablet_listen: String,
     pub tablet_public_url: String,
@@ -114,6 +115,7 @@ impl Config {
             );
         }
         Ok(Self {
+            desk_lamp_entity: get("MR_LI_DESK_LAMP_ENTITY", ""),
             music_media_dir: get(crate::music::MEDIA_DIR_KEY, ""),
             music_storefront: get(
                 crate::music::STOREFRONT_KEY,
@@ -227,6 +229,7 @@ impl Config {
             home_assistant: None,
             music_storefront: crate::music::DEFAULT_STOREFRONT.into(),
             music_media_dir: String::new(),
+            desk_lamp_entity: String::new(),
             tablet_listen: "127.0.0.1:8787".into(),
             tablet_public_url: String::new(),
             app_id: "app".into(),

@@ -5,6 +5,7 @@ import io
 from pathlib import Path
 from types import SimpleNamespace as NS
 import json
+import socket
 import subprocess
 import sys
 import unittest
@@ -18,6 +19,20 @@ spec.loader.exec_module(voice)
 
 
 class CaptureTest(unittest.TestCase):
+    def test_esp32_notification_requires_the_registered_cookie_and_times_out(self):
+        with voice.voice_notifications(True) as (header, wait):
+            port, cookie = header.split("/")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as board:
+                dest = ("127.0.0.1", int(port))
+                board.sendto(b"unregistered", dest)
+                board.sendto(cookie.encode("ascii"), dest)
+                # The first wait must consume both datagrams. The next wait must
+                # fall back to checking HTTP status when the board sends nothing.
+                with patch.object(voice.time, "monotonic", side_effect=[0, 0, 0]) as clock:
+                    wait()
+                    self.assertEqual(clock.call_count, 3)
+                wait()
+
     def test_esp32_question_does_not_trigger_before_prompt_finishes_or_use_an_old_clip(self):
         ready = dict(state="listening", wake_word="小李", boot_id=7, on_demand_capture=True,
                      capture_finished=3, recording_wake=3)

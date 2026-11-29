@@ -5,7 +5,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-fn beijing_now() -> DateTime<FixedOffset> {
+pub(crate) fn beijing_now() -> DateTime<FixedOffset> {
     DateTime::<Utc>::from(SystemTime::now())
         .with_timezone(&FixedOffset::east_opt(8 * 3600).unwrap())
 }

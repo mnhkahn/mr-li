@@ -281,7 +281,7 @@ sudo ./scripts/service.sh uninstall system
 | `/tablet` | 通过 Homework CLI 查看已配对平板的连接状态 |
 | `/tasks` | 当前用户、聊天、话题最近 10 项任务 |
 | `/task <ID>`、`/task status <ID>` | 查询本会话任务状态和结果摘要，不可查看其他用户或话题 |
-| `/cron`、`/cron list` | 查看早间新闻播报及当前聊天的坐姿监测状态 |
+| `/cron`、`/cron list` | 查看早间新闻、阅读灯定时安排及当前聊天的坐姿监测状态 |
 | `/cron run posture` | 立即执行一次坐姿检测，返回关键点图 |
 | `/memory`、`/memory list` | 查看已保存的长期记忆 |
 | `/reminder`、`/reminder list` | 查看你在当前聊天的提醒及送达状态 |
@@ -511,7 +511,7 @@ Mac mini 通过 HTTPS 入口接收 GitHub App 的 `workflow_run` Webhook。GitHu
 
 ## ESP32 硬件控制
 
-Mr-li 主机通过局域网 HTTP 接入 ESP32。固件、接线图、配网工具和 USB MCP
+ESP32-S3 通过 MQTT Discovery 将台灯、窗帘、投影开机和麦克风注册为 Home Assistant 的四个设备。Mr-li 通过 HA 控制前三个设备。说“你好小李”时，板载麦克风直接通知 Mr-li 主机，主机通过局域网 HTTP 读取录音并交给当前 Agent。固件、接线图、配网工具和 USB MCP
 适配器由 ESP32 Toolbox 维护。已有的语音配置继续通过
 `MR_LI_VOICE_ESP32_CONFIG` 指向本机连接文件。 [主机接入与迁移](hardware/esp32/README.md)
 

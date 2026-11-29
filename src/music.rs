@@ -112,6 +112,16 @@ pub fn voice_command(text: &str) -> Option<String> {
     Some(format!("artist {artist}"))
 }
 
+pub async fn is_playing(media_dir: &str, data: &Path) -> Result<bool> {
+    let status = if media_dir.is_empty() {
+        music_app("status", "").await?
+    } else {
+        let data = data.to_owned();
+        tokio::task::spawn_blocking(move || local::playback_status(&data)).await??
+    };
+    Ok(status.starts_with("正在播放"))
+}
+
 pub async fn command(args: &str, storefront: &str, media_dir: &str, data: &Path) -> Result<String> {
     let (action, arg) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
     let arg = arg.trim();

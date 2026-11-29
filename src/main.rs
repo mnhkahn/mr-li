@@ -11,6 +11,7 @@ mod home_assistant;
 mod inbox;
 mod memory;
 mod models;
+mod lamp;
 mod music;
 mod news;
 mod notices;
@@ -195,6 +196,7 @@ async fn main() -> Result<()> {
         r=feishu.run(store.clone())=>r?,
         r=bridge.clone().run()=>r?,
         _=news::maintain(&bridge.cfg)=>{},
+        _=lamp::maintain(&bridge.cfg)=>{},
         _=inbox::maintain(&bridge.cfg)=>{},
         _=voice::maintain(bridge.cfg.clone())=>{},
         r=posture::follow_homework(&bridge.cfg, &store)=>r?,

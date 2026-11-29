@@ -412,7 +412,7 @@ impl Bridge {
         let voice = crate::voice::is_job(j);
         let prompt = if voice {
             format!(
-                "{prompt}\n\n[语音输入] 本次文字来自用户麦克风转写。用适合朗读的简短中文纯文字回复，最多500字，不使用卡片或Markdown。执行多步任务时，可在工具调用前后用独立的 <voice-progress>简短进度</voice-progress> 报告正在执行的步骤、得到的结果或关键判断的简短摘要。每次最多32字，只报告可告诉用户的内容，不包含内部推理、敏感信息或原始工具输出。进度会即时尝试播报，最终回复单独自动播报，不要重复进度或调用teacher_speak。"
+                "{prompt}\n\n[语音输入] 本次文字来自用户麦克风转写。用户要开关台灯或切换灯效时，通过 ha_devices 找到台灯，用 ha_commands 查询能力，再用 ha_control 调用 light.turn_on 或 light.turn_off。切换灯效使用实体 effect_list 中的名称。用适合朗读的简短中文纯文字回复，最多500字，不使用卡片或Markdown。执行多步任务时，可在工具调用前后用独立的 <voice-progress>简短进度</voice-progress> 报告正在执行的步骤、得到的结果或关键判断的简短摘要。每次最多32字，只报告可告诉用户的内容，不包含内部推理、敏感信息或原始工具输出。进度会即时尝试播报，最终回复单独自动播报，不要重复进度或调用teacher_speak。"
             )
         } else {
             format!("{prompt}\n\n{}", crate::reply::INSTRUCTIONS)
@@ -551,8 +551,9 @@ impl Bridge {
                 let words: Vec<_> = args.split_whitespace().collect();
                 match words.as_slice() {
                     [] | ["list"] => Ok(format!(
-                        "Mac mini 定时任务：早间新闻播报（ID：news，每天北京时间 07:10 准备，08:00 播放）\n{}\n\n当前聊天的定时任务：坐姿监测（ID：posture，每 10 分钟图文汇总）\n{}\n/cron run posture 立即检测一次",
+                        "Mac mini 定时任务：早间新闻播报（ID：news，每天北京时间 07:10 准备，08:00 播放）\n{}\n阅读灯（每天北京时间 22:00 点亮，勿扰时关闭）\n{}\n\n当前聊天的定时任务：坐姿监测（ID：posture，每 10 分钟图文汇总）\n{}\n/cron run posture 立即检测一次",
                         crate::news::status(&self.cfg),
+                        if self.cfg.home_assistant.is_some() { "通过 Home Assistant 控制" } else { "未配置 Home Assistant" },
                         self.store.posture_watch_status(&models::scope(&j.key)?)?
                     )),
                     ["run", id] => anyhow::bail!("未找到定时任务：{id}。用 /cron list 查看。"),

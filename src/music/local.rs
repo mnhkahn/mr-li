@@ -270,23 +270,38 @@ fn pid() -> Result<Option<u32>> {
     }))
 }
 
-fn status(root: &Path, current: Option<&Path>) -> Result<String> {
+pub(super) fn playback_status(data: &Path) -> Result<String> {
+    if let Some(status) = playlist::request(data, "status")? {
+        return Ok(status);
+    }
+    Ok(single_track_state()?.unwrap_or("已停止").into())
+}
+
+fn single_track_state() -> Result<Option<&'static str>> {
     let Some(pid) = pid()? else {
-        return Ok("已停止".into());
+        return Ok(None);
     };
     let out = Command::new("/bin/ps")
         .args(["-p", &pid.to_string(), "-o", "state="])
         .output()?;
     if !out.status.success() {
-        return Ok("已停止".into());
+        return Ok(None);
     }
-    let state = if String::from_utf8_lossy(&out.stdout)
-        .trim_start()
-        .starts_with('T')
-    {
-        "已暂停"
-    } else {
-        "正在播放"
+    Ok(Some(
+        if String::from_utf8_lossy(&out.stdout)
+            .trim_start()
+            .starts_with('T')
+        {
+            "已暂停"
+        } else {
+            "正在播放"
+        },
+    ))
+}
+
+fn status(root: &Path, current: Option<&Path>) -> Result<String> {
+    let Some(state) = single_track_state()? else {
+        return Ok("已停止".into());
     };
     Ok(match current {
         Some(path) => format!("{state} · {}", label(root, path)),

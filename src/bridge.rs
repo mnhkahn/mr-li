@@ -454,10 +454,83 @@ impl Bridge {
                 });
                 return crate::reply::finish(&self.store, j, &result);
             }
+            if matches!(
+                intent,
+                crate::router::LocalIntent::LampOn | crate::router::LocalIntent::LampOff
+            ) {
+                let on = matches!(intent, crate::router::LocalIntent::LampOn);
+                let t_tool = std::time::Instant::now();
+                let (status, result) = match crate::lamp::toggle(&self.cfg, on).await {
+                    Ok(r) => ("ok", r),
+                    Err(e) => ("error", format!("台灯控制失败：{e}")),
+                };
+                crate::trace::record(crate::trace::SessionTrace {
+                    id: crate::trace::new_id(),
+                    ts: crate::trace::now_str(),
+                    session_key: j.key.clone(),
+                    source: source.into(),
+                    input: j.text.clone(),
+                    route: route_src.into(),
+                    route_reason: format!("matched:{route_src}"),
+                    route_latency_ms: route_ms,
+                    router_raw: Some(raw_output.clone()),
+                    model: if route_src == "rule" {
+                        "rust-rule".into()
+                    } else {
+                        "qwen2.5-0.5b-local".into()
+                    },
+                    thinking: None,
+                    tool_calls: vec![crate::trace::ToolCallTrace {
+                        name: intent.as_str().into(),
+                        args: if on { "light.turn_on" } else { "light.turn_off" }.into(),
+                        result: result.clone(),
+                        latency_ms: t_tool.elapsed().as_millis() as u64,
+                    }],
+                    reply: result.clone(),
+                    total_latency_ms: exec_start.elapsed().as_millis() as u64,
+                    status: status.into(),
+                });
+                return crate::reply::finish(&self.store, j, &result);
+            }
         }
         // Freeze the choice when execution starts; later card clicks affect queued work only.
         let kind = self.selected_agent(&j.key)?;
         let model = self.selected_model(&j.key)?;
+        let cloud_trace_id = crate::trace::new_id();
+        let (route_reason, route_latency_ms, router_raw) = match &route_decision {
+            crate::router::RouteDecision::Cloud {
+                reason,
+                raw_output,
+                latency_ms,
+            } => (reason.clone(), *latency_ms, raw_output.clone()),
+            crate::router::RouteDecision::Local {
+                intent,
+                raw_output,
+                latency_ms,
+                ..
+            } => (
+                format!("fallback_cloud:{}", intent.as_str()),
+                *latency_ms,
+                Some(raw_output.clone()),
+            ),
+        };
+        crate::trace::record(crate::trace::SessionTrace {
+            id: cloud_trace_id.clone(),
+            ts: crate::trace::now_str(),
+            session_key: j.key.clone(),
+            source: source.into(),
+            input: j.text.clone(),
+            route: "cloud".into(),
+            route_reason: route_reason.clone(),
+            route_latency_ms,
+            router_raw: router_raw.clone(),
+            model: format!("{}/{}", kind.id(), model),
+            thinking: None,
+            tool_calls: Vec::new(),
+            reply: "处理中...".into(),
+            total_latency_ms: exec_start.elapsed().as_millis() as u64,
+            status: "running".into(),
+        });
         if let Err(e) = crate::reply::acknowledge(self, j).await {
             tracing::warn!(error=%e,"更新已操作卡片失败，继续处理请求");
         }
@@ -521,43 +594,49 @@ impl Bridge {
                 .await
         };
         self.store.revoke_builtin_context(&token)?;
-        let text = result?;
-        let (route_reason, route_latency_ms, router_raw) = match route_decision {
-            crate::router::RouteDecision::Cloud {
-                reason,
-                raw_output,
-                latency_ms,
-            } => (reason, latency_ms, raw_output),
-            crate::router::RouteDecision::Local {
-                intent,
-                raw_output,
-                latency_ms,
-                ..
-            } => (
-                format!("fallback_cloud:{}", intent.as_str()),
-                latency_ms,
-                Some(raw_output),
-            ),
-        };
-        crate::trace::record(crate::trace::SessionTrace {
-            id: crate::trace::new_id(),
-            ts: crate::trace::now_str(),
-            session_key: j.key.clone(),
-            source: source.into(),
-            input: j.text.clone(),
-            route: "cloud".into(),
-            route_reason,
-            route_latency_ms,
-            router_raw,
-            model: format!("{}/{}", kind.id(), model),
-            thinking: None,
-            tool_calls: Vec::new(),
-            reply: text.clone(),
-            total_latency_ms: exec_start.elapsed().as_millis() as u64,
-            status: "ok".into(),
-        });
-        crate::reply::finish(&self.store, j, &text)?;
-        Ok(())
+        match result {
+            Ok(text) => {
+                crate::trace::record(crate::trace::SessionTrace {
+                    id: cloud_trace_id,
+                    ts: crate::trace::now_str(),
+                    session_key: j.key.clone(),
+                    source: source.into(),
+                    input: j.text.clone(),
+                    route: "cloud".into(),
+                    route_reason,
+                    route_latency_ms,
+                    router_raw,
+                    model: format!("{}/{}", kind.id(), model),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    reply: text.clone(),
+                    total_latency_ms: exec_start.elapsed().as_millis() as u64,
+                    status: "ok".into(),
+                });
+                crate::reply::finish(&self.store, j, &text)?;
+                Ok(())
+            }
+            Err(e) => {
+                crate::trace::record(crate::trace::SessionTrace {
+                    id: cloud_trace_id,
+                    ts: crate::trace::now_str(),
+                    session_key: j.key.clone(),
+                    source: source.into(),
+                    input: j.text.clone(),
+                    route: "cloud".into(),
+                    route_reason,
+                    route_latency_ms,
+                    router_raw,
+                    model: format!("{}/{}", kind.id(), model),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    reply: format!("执行失败：{e}"),
+                    total_latency_ms: exec_start.elapsed().as_millis() as u64,
+                    status: "error".into(),
+                });
+                Err(e)
+            }
+        }
     }
     async fn speak_job(&self, j: &Job) -> Result<()> {
         self.start_processing(j).await;

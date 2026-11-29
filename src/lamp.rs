@@ -228,6 +228,26 @@ async fn run(cfg: &Config, ha: &Settings) -> Result<()> {
     }
 }
 
+pub async fn toggle(cfg: &Config, on: bool) -> Result<String> {
+    let ha = cfg
+        .home_assistant
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("未配置 Home Assistant"))?;
+    let states = ha.states().await?;
+    let lamp = Lamp::locate(&states, &cfg.desk_lamp_entity)?;
+    let command = if on { "light.turn_on" } else { "light.turn_off" };
+    ha.run(
+        "ha_control",
+        json!({"entity_id": lamp.id, "command": command}),
+    )
+    .await?;
+    Ok(if on {
+        "台灯已打开。".to_string()
+    } else {
+        "台灯已关闭。".to_string()
+    })
+}
+
 pub async fn maintain(cfg: &Config) {
     let Some(ha) = &cfg.home_assistant else {
         return std::future::pending().await;

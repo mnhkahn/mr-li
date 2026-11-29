@@ -961,6 +961,33 @@ impl Settings {
         let Some((action, target)) = parse_local_ha_intent(text) else {
             return Ok(None);
         };
+        self.local_control_action(action, &target).await
+    }
+
+    /// Control or query a Home Assistant entity dynamically by action ("on"|"off"|"status") and device name.
+    pub async fn local_control_by_name(
+        &self,
+        action: &str,
+        target: &str,
+    ) -> Result<Option<LocalHaResult>> {
+        let act = match action {
+            "on" => LocalHaAction::On,
+            "off" => LocalHaAction::Off,
+            "status" => LocalHaAction::Status,
+            _ => return Ok(None),
+        };
+        let clean = clean_device_name(target);
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        self.local_control_action(act, &clean).await
+    }
+
+    async fn local_control_action(
+        &self,
+        action: LocalHaAction,
+        target: &str,
+    ) -> Result<Option<LocalHaResult>> {
         let states = self.states().await?;
         let target_lower = target.to_lowercase();
         let mut exact = Vec::new();

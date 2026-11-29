@@ -15,11 +15,18 @@ pub enum LocalIntent {
     MusicPlay,
     MusicRandom,
     MusicStatus,
+    MusicArtist,
+    MusicSong,
+    MusicAlbum,
+    MusicPlaylist,
     LampOn,
     LampOff,
     LampStatus,
     LampModeReading,
     LampModeMusic,
+    HaOn,
+    HaOff,
+    HaStatus,
     SpeakStop,
     CameraPhoto,
     PostureCheck,
@@ -34,11 +41,18 @@ impl LocalIntent {
             Self::MusicPlay => "music_play",
             Self::MusicRandom => "music_random",
             Self::MusicStatus => "music_status",
+            Self::MusicArtist => "music_artist",
+            Self::MusicSong => "music_song",
+            Self::MusicAlbum => "music_album",
+            Self::MusicPlaylist => "music_playlist",
             Self::LampOn => "lamp_on",
             Self::LampOff => "lamp_off",
             Self::LampStatus => "lamp_status",
             Self::LampModeReading => "lamp_mode_reading",
             Self::LampModeMusic => "lamp_mode_music",
+            Self::HaOn => "ha_on",
+            Self::HaOff => "ha_off",
+            Self::HaStatus => "ha_status",
             Self::SpeakStop => "speak_stop",
             Self::CameraPhoto => "camera_photo",
             Self::PostureCheck => "posture_check",
@@ -53,11 +67,18 @@ impl LocalIntent {
             "music_play" => Some(Self::MusicPlay),
             "music_random" => Some(Self::MusicRandom),
             "music_status" => Some(Self::MusicStatus),
+            "music_artist" => Some(Self::MusicArtist),
+            "music_song" => Some(Self::MusicSong),
+            "music_album" => Some(Self::MusicAlbum),
+            "music_playlist" => Some(Self::MusicPlaylist),
             "lamp_on" => Some(Self::LampOn),
             "lamp_off" => Some(Self::LampOff),
             "lamp_status" => Some(Self::LampStatus),
             "lamp_mode_reading" => Some(Self::LampModeReading),
             "lamp_mode_music" => Some(Self::LampModeMusic),
+            "ha_on" => Some(Self::HaOn),
+            "ha_off" => Some(Self::HaOff),
+            "ha_status" => Some(Self::HaStatus),
             "speak_stop" => Some(Self::SpeakStop),
             "camera_photo" => Some(Self::CameraPhoto),
             "posture_check" => Some(Self::PostureCheck),
@@ -71,6 +92,7 @@ pub enum RouteDecision {
     Local {
         source: &'static str, // "rule" or "local_llm"
         intent: LocalIntent,
+        param: Option<String>,
         raw_output: String,
         latency_ms: u64,
     },
@@ -154,7 +176,7 @@ fn should_force_cloud(text: &str) -> Option<&'static str> {
     None
 }
 
-const SYSTEM_PROMPT: &str = r#"将用户输入分类为以下之一，输出JSON：
+const SYSTEM_PROMPT: &str = r#"将用户输入分类为以下之一，输出JSON（需要参数时填param，否则为空字符串）：
 - camera_photo: 拍照
 - music_next: 下一首歌/切歌
 - music_prev: 上一首歌
@@ -162,22 +184,29 @@ const SYSTEM_PROMPT: &str = r#"将用户输入分类为以下之一，输出JSON
 - music_play: 继续播放音乐
 - music_random: 随便放首歌
 - music_status: 查询当前播放的歌
+- music_artist: 按歌手放歌，param填歌手名
+- music_song: 点播指定歌曲，param填歌名
+- music_album: 播放指定专辑，param填专辑名
+- music_playlist: 播放指定歌单，param填歌单名
 - lamp_on: 开台灯
 - lamp_off: 关台灯
 - lamp_status: 查询台灯开关或当前模式
 - lamp_mode_reading: 切换台灯为阅读模式
 - lamp_mode_music: 切换台灯为音乐律动模式
+- ha_on: 打开/拉开某个智能家居设备，param填设备名（如投影仪、窗帘、夜灯）
+- ha_off: 关闭/拉上某个智能家居设备，param填设备名
+- ha_status: 查询某个智能家居设备状态，param填设备名
 - speak_stop: 停止播报/闭嘴/别说话
 - posture_check: 查坐姿/看看坐姿
-- cloud: 聊天、提问、做题、其他复杂任务
+- cloud: 聊天、提问、做题、多步操作、其他复杂任务
 
 示例:
-用户: 拍一张 -> {"intent":"camera_photo"}
-用户: 换一首歌 -> {"intent":"music_next"}
-用户: 关灯 -> {"intent":"lamp_off"}
-用户: 别念了 -> {"intent":"speak_stop"}
-用户: 看看坐姿 -> {"intent":"posture_check"}
-用户: 今天天气怎么样 -> {"intent":"cloud"}"#;
+用户: 放周杰伦的歌 -> {"intent":"music_artist","param":"周杰伦"}
+用户: 放一首东风破 -> {"intent":"music_song","param":"东风破"}
+用户: 播放叶惠美专辑 -> {"intent":"music_album","param":"叶惠美"}
+用户: 把客厅窗帘拉上 -> {"intent":"ha_off","param":"客厅窗帘"}
+用户: 打开投影仪 -> {"intent":"ha_on","param":"投影仪"}
+用户: 今天天气怎么样 -> {"intent":"cloud","param":""}"#;
 
 /// Route a natural-language user message through rules -> local llama-server -> cloud fallback.
 pub async fn route(text: &str) -> RouteDecision {
@@ -186,7 +215,8 @@ pub async fn route(text: &str) -> RouteDecision {
         return RouteDecision::Local {
             source: "rule",
             intent,
-            raw_output: format!(r#"{{"intent":"{}"}}"#, intent.as_str()),
+            param: None,
+            raw_output: format!(r#"{{"intent":"{}","param":""}}"#, intent.as_str()),
             latency_ms: t0.elapsed().as_millis() as u64,
         };
     }
@@ -225,18 +255,28 @@ pub async fn route(text: &str) -> RouteDecision {
                             "music_play",
                             "music_random",
                             "music_status",
+                            "music_artist",
+                            "music_song",
+                            "music_album",
+                            "music_playlist",
                             "lamp_on",
                             "lamp_off",
                             "lamp_status",
                             "lamp_mode_reading",
                             "lamp_mode_music",
+                            "ha_on",
+                            "ha_off",
+                            "ha_status",
                             "speak_stop",
                             "posture_check",
                             "cloud"
                         ]
+                    },
+                    "param": {
+                        "type": "string"
                     }
                 },
-                "required": ["intent"],
+                "required": ["intent", "param"],
                 "additionalProperties": false
             }
         }
@@ -245,7 +285,7 @@ pub async fn route(text: &str) -> RouteDecision {
     let body = json!({
         "model": "qwen2.5-0.5b",
         "temperature": 0,
-        "max_tokens": 24,
+        "max_tokens": 48,
         "response_format": schema,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -304,9 +344,15 @@ pub async fn route(text: &str) -> RouteDecision {
             };
         }
         if let Some(intent) = LocalIntent::from_label(label) {
+            let param = parsed["param"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             return RouteDecision::Local {
                 source: "local_llm",
                 intent,
+                param,
                 raw_output: raw,
                 latency_ms,
             };

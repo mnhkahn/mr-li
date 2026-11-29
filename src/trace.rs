@@ -199,6 +199,7 @@ async fn api_test_route(
         crate::router::RouteDecision::Local {
             source,
             intent,
+            param,
             raw_output,
             latency_ms,
         } => SessionTrace {
@@ -219,11 +220,21 @@ async fn api_test_route(
             thinking: None,
             tool_calls: vec![ToolCallTrace {
                 name: intent.as_str().into(),
-                args: "{}".into(),
-                result: format!("[模拟执行] 将直接调用本地硬件指令: {}", intent.as_str()),
+                args: param.clone().unwrap_or_else(|| "{}".into()),
+                result: format!(
+                    "[模拟执行] 将直接调用本地指令: {} {}",
+                    intent.as_str(),
+                    param.as_deref().unwrap_or("")
+                ),
                 latency_ms: 0,
             }],
-            reply: format!("命中本地路由 ({source}) → {}", intent.as_str()),
+            reply: format!(
+                "命中本地路由 ({source}) → {} {}",
+                intent.as_str(),
+                param.as_deref().unwrap_or("")
+            )
+            .trim()
+            .to_string(),
             total_latency_ms: latency_ms,
             status: "ok".into(),
         },

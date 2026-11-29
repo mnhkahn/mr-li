@@ -407,52 +407,115 @@ impl Bridge {
         if let crate::router::RouteDecision::Local {
             source: route_src,
             intent,
+            ref param,
             ref raw_output,
             latency_ms: route_ms,
         } = route_decision
         {
-            let music_args = match intent {
-                crate::router::LocalIntent::MusicNext => Some("next"),
-                crate::router::LocalIntent::MusicPrev => Some("prev"),
-                crate::router::LocalIntent::MusicPause => Some("pause"),
-                crate::router::LocalIntent::MusicPlay => Some("play"),
-                crate::router::LocalIntent::MusicRandom => Some("random"),
-                crate::router::LocalIntent::MusicStatus => Some("status"),
+            let music_args: Option<String> = match intent {
+                crate::router::LocalIntent::MusicNext => Some("next".into()),
+                crate::router::LocalIntent::MusicPrev => Some("prev".into()),
+                crate::router::LocalIntent::MusicPause => Some("pause".into()),
+                crate::router::LocalIntent::MusicPlay => Some("play".into()),
+                crate::router::LocalIntent::MusicRandom => Some("random".into()),
+                crate::router::LocalIntent::MusicStatus => Some("status".into()),
+                crate::router::LocalIntent::MusicArtist => {
+                    param.as_ref().map(|p| format!("artist {p}"))
+                }
+                crate::router::LocalIntent::MusicSong => {
+                    param.as_ref().map(|p| format!("play {p}"))
+                }
+                crate::router::LocalIntent::MusicAlbum => {
+                    param.as_ref().map(|p| format!("album {p}"))
+                }
+                crate::router::LocalIntent::MusicPlaylist => {
+                    param.as_ref().map(|p| format!("playlist {p}"))
+                }
                 _ => None,
             };
             if let Some(args) = music_args {
                 let t_tool = std::time::Instant::now();
-                let result = match self.music_command(args).await {
-                    Ok(r) => r,
-                    Err(e) => format!("音乐控制失败：{e}"),
+                match self.music_command(&args).await {
+                    Ok(result) => {
+                        crate::trace::record(crate::trace::SessionTrace {
+                            id: crate::trace::new_id(),
+                            ts: crate::trace::now_str(),
+                            session_key: j.key.clone(),
+                            source: source.into(),
+                            input: j.text.clone(),
+                            route: route_src.into(),
+                            route_reason: format!("matched:{route_src}"),
+                            route_latency_ms: route_ms,
+                            router_raw: Some(raw_output.clone()),
+                            model: if route_src == "rule" {
+                                "rust-rule".into()
+                            } else {
+                                "qwen2.5-0.5b-local".into()
+                            },
+                            thinking: None,
+                            tool_calls: vec![crate::trace::ToolCallTrace {
+                                name: intent.as_str().into(),
+                                args,
+                                result: result.clone(),
+                                latency_ms: t_tool.elapsed().as_millis() as u64,
+                            }],
+                            reply: result.clone(),
+                            total_latency_ms: exec_start.elapsed().as_millis() as u64,
+                            status: "ok".into(),
+                        });
+                        return crate::reply::finish(&self.store, j, &result);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, args = %args, "本地音乐指令失败，降级走 OpenCode");
+                    }
+                }
+            }
+            if matches!(
+                intent,
+                crate::router::LocalIntent::HaOn
+                    | crate::router::LocalIntent::HaOff
+                    | crate::router::LocalIntent::HaStatus
+            ) && let Some(device) = param.as_deref()
+                && let Some(ha) = &self.cfg.home_assistant
+            {
+                let act = match intent {
+                    crate::router::LocalIntent::HaOn => "on",
+                    crate::router::LocalIntent::HaOff => "off",
+                    crate::router::LocalIntent::HaStatus => "status",
+                    _ => unreachable!(),
                 };
-                crate::trace::record(crate::trace::SessionTrace {
-                    id: crate::trace::new_id(),
-                    ts: crate::trace::now_str(),
-                    session_key: j.key.clone(),
-                    source: source.into(),
-                    input: j.text.clone(),
-                    route: route_src.into(),
-                    route_reason: format!("matched:{route_src}"),
-                    route_latency_ms: route_ms,
-                    router_raw: Some(raw_output.clone()),
-                    model: if route_src == "rule" {
-                        "rust-rule".into()
-                    } else {
-                        "qwen2.5-0.5b-local".into()
-                    },
-                    thinking: None,
-                    tool_calls: vec![crate::trace::ToolCallTrace {
-                        name: intent.as_str().into(),
-                        args: args.into(),
-                        result: result.clone(),
-                        latency_ms: t_tool.elapsed().as_millis() as u64,
-                    }],
-                    reply: result.clone(),
-                    total_latency_ms: exec_start.elapsed().as_millis() as u64,
-                    status: "ok".into(),
-                });
-                return crate::reply::finish(&self.store, j, &result);
+                let t_tool = std::time::Instant::now();
+                match ha.local_control_by_name(act, device).await {
+                    Ok(Some(res)) => {
+                        crate::trace::record(crate::trace::SessionTrace {
+                            id: crate::trace::new_id(),
+                            ts: crate::trace::now_str(),
+                            session_key: j.key.clone(),
+                            source: source.into(),
+                            input: j.text.clone(),
+                            route: route_src.into(),
+                            route_reason: format!("matched:{route_src}_ha"),
+                            route_latency_ms: route_ms,
+                            router_raw: Some(raw_output.clone()),
+                            model: "qwen2.5-0.5b-local".into(),
+                            thinking: None,
+                            tool_calls: vec![crate::trace::ToolCallTrace {
+                                name: "ha_control".into(),
+                                args: format!("{} {}", res.entity_id, res.command),
+                                result: res.reply.clone(),
+                                latency_ms: t_tool.elapsed().as_millis() as u64,
+                            }],
+                            reply: res.reply.clone(),
+                            total_latency_ms: exec_start.elapsed().as_millis() as u64,
+                            status: "ok".into(),
+                        });
+                        return crate::reply::finish(&self.store, j, &res.reply);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, device = %device, "本地 0.5B HA 控制失败，降级走 OpenCode");
+                    }
+                }
             }
             if matches!(
                 intent,

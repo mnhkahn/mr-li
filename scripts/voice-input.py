@@ -23,6 +23,7 @@ import wave
 
 RATE = 16000
 PROTOCOL = None
+ESP32_MAX_CONSECUTIVE_ERRORS = 15
 
 
 def isolate_protocol():
@@ -227,6 +228,46 @@ def voice_notifications(enabled):
             listener.close()
 
 
+def is_ipv4(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        socket.inet_aton(value.strip())
+        return value.count(".") == 3
+    except OSError:
+        return False
+
+
+def resolve_ip_from_ha(opener, local_host, ha_ip_entity=""):
+    ha_url = os.environ.get("XIAOLI_HA_URL", "").strip().rstrip("/")
+    token = os.environ.get("XIAOLI_HA_TOKEN", "").strip()
+    if not token:
+        token_file = os.environ.get("XIAOLI_HA_TOKEN_FILE", "").strip()
+        if token_file and Path(token_file).is_file():
+            token = Path(token_file).read_text(encoding="utf-8").strip()
+    if not ha_url or not token:
+        return None
+    headers = {"Authorization": f"Bearer {token}"}
+    if ha_ip_entity:
+        req = urllib.request.Request(f"{ha_url}/api/states/{ha_ip_entity}", headers=headers)
+        with opener.open(req, timeout=4) as resp:
+            state = json.load(resp).get("state", "").strip()
+        return state if is_ipv4(state) else None
+    req = urllib.request.Request(f"{ha_url}/api/states", headers=headers)
+    with opener.open(req, timeout=4) as resp:
+        states = json.load(resp)
+    stem = local_host.removesuffix(".local").lower()
+    suffix = stem.rsplit("-", 1)[-1]
+    for item in states:
+        ip = str(item.get("state", "")).strip()
+        if not is_ipv4(ip):
+            continue
+        blob = f"{item.get('entity_id', '')} {json.dumps(item.get('attributes', {}), ensure_ascii=False)}".lower()
+        if stem in blob or stem.replace("-", "_") in blob or (len(suffix) >= 6 and suffix in blob):
+            return ip
+    return None
+
+
 def esp32_audio(config_path, recognizer, np, check, answer=False):
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
@@ -236,9 +277,14 @@ def esp32_audio(config_path, recognizer, np, check, answer=False):
     base = config["base_url"].rstrip("/")
     address = urlsplit(base)
     local_host = address.hostname if address.scheme == "http" and address.hostname and address.hostname.endswith(".local") else None
+    ha_ip_entity = str(config.get("ha_ip_entity", "")).strip()
     resolved_base = None
     notification_header = None
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+    def base_for_ip(ip):
+        netloc = f"{ip}:{address.port}" if address.port else ip
+        return address._replace(netloc=netloc).geturl()
 
     def request_device(path, body=None):
         nonlocal resolved_base
@@ -248,9 +294,19 @@ def esp32_audio(config_path, recognizer, np, check, answer=False):
         if local_host:
             if resolved_base is None:
                 # Resolve mDNS once, rather than waiting on a lookup for every poll.
-                ip = socket.gethostbyname(local_host)
-                netloc = f"{ip}:{address.port}" if address.port else ip
-                resolved_base = address._replace(netloc=netloc).geturl()
+                # Fall back to Home Assistant's reported IP entity when mDNS is unavailable.
+                try:
+                    ip = socket.gethostbyname(local_host)
+                except socket.gaierror:
+                    ip = None
+                    try:
+                        ip = resolve_ip_from_ha(opener, local_host, ha_ip_entity)
+                    except Exception as ha_error:
+                        print(f"从 Home Assistant 获取 ESP32 IP 失败：{ha_error}", file=sys.stderr, flush=True)
+                    if not ip:
+                        raise
+                    print(f"ESP32 mDNS 解析失败，已从 Home Assistant 获取 IP {ip}", file=sys.stderr, flush=True)
+                resolved_base = base_for_ip(ip)
             headers["Host"] = address.netloc
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -325,9 +381,11 @@ def esp32_audio(config_path, recognizer, np, check, answer=False):
         announced = (state["boot_id"], 0)
         last = announced
         capturing = False
+        consecutive_errors = 0
         while True:
             try:
                 state = status()
+                consecutive_errors = 0
                 pending = (state["boot_id"], state["pending_wake"])
                 if pending[1] and pending != announced:
                     announced = pending
@@ -361,8 +419,16 @@ def esp32_audio(config_path, recognizer, np, check, answer=False):
                     emit("capture_end")
             except urllib.error.HTTPError:
                 raise
-            except (urllib.error.URLError, TimeoutError, socket.gaierror):
+            except (urllib.error.URLError, TimeoutError, socket.gaierror, OSError) as error:
                 resolved_base = None
+                consecutive_errors += 1
+                print(
+                    f"ESP32 轮询失败（{consecutive_errors}/{ESP32_MAX_CONSECUTIVE_ERRORS}）：{error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if consecutive_errors >= ESP32_MAX_CONSECUTIVE_ERRORS:
+                    raise RuntimeError(f"ESP32 连续连接失败 {consecutive_errors} 次，退出以触发重连：{error}") from error
                 time.sleep(2)
                 continue
             wait_for_status()

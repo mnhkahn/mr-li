@@ -271,6 +271,57 @@ voice.emit("text",text="帮我查一下作业")
         actual = voice.segment_with_preroll(NS(start=4000,samples=[0]*6000),frames[1:],12000,4000,np)
         self.assertEqual(actual,list(range(4000,10000)))
 
+    def test_esp32_resolves_ip_from_ha_when_mdns_fails(self):
+        ready = dict(state="listening", wake_word="小李", boot_id=7, wake_count=0,
+                     pending_wake=0, recording_wake=0)
+        ha_states = [
+            {"entity_id": "sensor.mr_li_esp32_8ceff4_ip", "state": "192.0.2.9", "attributes": {}},
+        ]
+        urls = []
+
+        def open_device(request, **_):
+            urls.append(request.full_url)
+            if request.full_url.endswith("/api/states"):
+                return io.BytesIO(json.dumps(ha_states).encode())
+            return io.BytesIO(json.dumps(ready).encode())
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "esp32.json"
+            config.write_text(json.dumps({
+                "base_url": "http://mr-li-esp32-8ceff4.local",
+                "api_token": "fixture",
+            }))
+            with patch.dict(voice.os.environ, {"XIAOLI_HA_URL": "http://127.0.0.1:8123", "XIAOLI_HA_TOKEN": "ha-tok"}), \
+                 patch.object(voice.urllib.request, "build_opener", return_value=NS(open=open_device)), \
+                 patch.object(voice.socket, "gethostbyname", side_effect=socket.gaierror("mDNS failed")):
+                voice.esp32_audio(config, None, None, check=True)
+        self.assertEqual(urls, [
+            "http://127.0.0.1:8123/api/states",
+            "http://192.0.2.9/api/voice/status",
+        ])
+
+    def test_esp32_exits_after_consecutive_poll_errors(self):
+        ready = dict(state="listening", wake_word="小李", boot_id=7, wake_count=0,
+                     pending_wake=0, recording_wake=0)
+        calls = 0
+
+        def open_device(request, **_):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return io.BytesIO(json.dumps(ready).encode())
+            raise socket.gaierror("mDNS failed")
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "esp32.json"
+            config.write_text(json.dumps({"base_url": "http://esp32.local", "api_token": "fixture"}))
+            with patch.object(voice.urllib.request, "build_opener", return_value=NS(open=open_device)), \
+                 patch.object(voice.socket, "gethostbyname", return_value="192.0.2.1"), \
+                 patch.object(voice, "ESP32_MAX_CONSECUTIVE_ERRORS", 3), \
+                 patch.object(voice, "emit"), patch.object(voice.time, "sleep"):
+                with self.assertRaisesRegex(RuntimeError, "连续连接失败 3 次"):
+                    voice.esp32_audio(config, None, None, check=False)
+
 
 if __name__ == "__main__":
     unittest.main()

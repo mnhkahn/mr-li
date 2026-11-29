@@ -369,14 +369,91 @@ impl Bridge {
         .await
     }
     async fn execute(&self, j: &Job) -> Result<()> {
+        let exec_start = std::time::Instant::now();
+        let source = if crate::voice::is_job(j) { "voice" } else { "feishu" };
         if crate::voice::is_job(j)
             && let Some(args) = crate::music::voice_command(&j.text)
         {
+            let t_tool = std::time::Instant::now();
             let result = match self.music_command(&args).await {
                 Ok(result) => result,
                 Err(e) => format!("音乐播放失败：{e}"),
             };
+            crate::trace::record(crate::trace::SessionTrace {
+                id: crate::trace::new_id(),
+                ts: crate::trace::now_str(),
+                session_key: j.key.clone(),
+                source: source.into(),
+                input: j.text.clone(),
+                route: "rule".into(),
+                route_reason: "voice_music_rule".into(),
+                route_latency_ms: 0,
+                router_raw: Some(args.clone()),
+                model: "rust-rule".into(),
+                thinking: None,
+                tool_calls: vec![crate::trace::ToolCallTrace {
+                    name: "music".into(),
+                    args,
+                    result: result.clone(),
+                    latency_ms: t_tool.elapsed().as_millis() as u64,
+                }],
+                reply: result.clone(),
+                total_latency_ms: exec_start.elapsed().as_millis() as u64,
+                status: "ok".into(),
+            });
             return self.store.finish(&j.id, &result);
+        }
+        let route_decision = crate::router::route(&j.text).await;
+        if let crate::router::RouteDecision::Local {
+            source: route_src,
+            intent,
+            ref raw_output,
+            latency_ms: route_ms,
+        } = route_decision
+        {
+            let music_args = match intent {
+                crate::router::LocalIntent::MusicNext => Some("next"),
+                crate::router::LocalIntent::MusicPrev => Some("prev"),
+                crate::router::LocalIntent::MusicPause => Some("pause"),
+                crate::router::LocalIntent::MusicPlay => Some("play"),
+                crate::router::LocalIntent::MusicRandom => Some("random"),
+                crate::router::LocalIntent::MusicStatus => Some("status"),
+                _ => None,
+            };
+            if let Some(args) = music_args {
+                let t_tool = std::time::Instant::now();
+                let result = match self.music_command(args).await {
+                    Ok(r) => r,
+                    Err(e) => format!("音乐控制失败：{e}"),
+                };
+                crate::trace::record(crate::trace::SessionTrace {
+                    id: crate::trace::new_id(),
+                    ts: crate::trace::now_str(),
+                    session_key: j.key.clone(),
+                    source: source.into(),
+                    input: j.text.clone(),
+                    route: route_src.into(),
+                    route_reason: format!("matched:{route_src}"),
+                    route_latency_ms: route_ms,
+                    router_raw: Some(raw_output.clone()),
+                    model: if route_src == "rule" {
+                        "rust-rule".into()
+                    } else {
+                        "qwen2.5-0.5b-local".into()
+                    },
+                    thinking: None,
+                    tool_calls: vec![crate::trace::ToolCallTrace {
+                        name: intent.as_str().into(),
+                        args: args.into(),
+                        result: result.clone(),
+                        latency_ms: t_tool.elapsed().as_millis() as u64,
+                    }],
+                    reply: result.clone(),
+                    total_latency_ms: exec_start.elapsed().as_millis() as u64,
+                    status: "ok".into(),
+                });
+                return crate::reply::finish(&self.store, j, &result);
+            }
         }
         // Freeze the choice when execution starts; later card clicks affect queued work only.
         let kind = self.selected_agent(&j.key)?;
@@ -445,6 +522,40 @@ impl Bridge {
         };
         self.store.revoke_builtin_context(&token)?;
         let text = result?;
+        let (route_reason, route_latency_ms, router_raw) = match route_decision {
+            crate::router::RouteDecision::Cloud {
+                reason,
+                raw_output,
+                latency_ms,
+            } => (reason, latency_ms, raw_output),
+            crate::router::RouteDecision::Local {
+                intent,
+                raw_output,
+                latency_ms,
+                ..
+            } => (
+                format!("fallback_cloud:{}", intent.as_str()),
+                latency_ms,
+                Some(raw_output),
+            ),
+        };
+        crate::trace::record(crate::trace::SessionTrace {
+            id: crate::trace::new_id(),
+            ts: crate::trace::now_str(),
+            session_key: j.key.clone(),
+            source: source.into(),
+            input: j.text.clone(),
+            route: "cloud".into(),
+            route_reason,
+            route_latency_ms,
+            router_raw,
+            model: format!("{}/{}", kind.id(), model),
+            thinking: None,
+            tool_calls: Vec::new(),
+            reply: text.clone(),
+            total_latency_ms: exec_start.elapsed().as_millis() as u64,
+            status: "ok".into(),
+        });
         crate::reply::finish(&self.store, j, &text)?;
         Ok(())
     }

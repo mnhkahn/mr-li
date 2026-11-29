@@ -20,10 +20,12 @@ mod posture;
 mod proxy;
 mod reminders;
 mod reply;
+mod router;
 mod service;
 mod speech;
 mod store;
 mod tablet;
+mod trace;
 mod voice;
 use anyhow::{Context, Result};
 use std::sync::Arc;
@@ -79,6 +81,10 @@ async fn main() -> Result<()> {
     }
     if mode == "tablet-mcp" {
         return tablet::stdio().await;
+    }
+    if mode == "trace-server" {
+        let data_dir = std::env::var("MR_LI_DATA_DIR").unwrap_or_else(|_| ".data".into());
+        return trace::serve(std::path::PathBuf::from(data_dir)).await;
     }
     let cfg = Arc::new(config::Config::load(mode == "enroll")?);
     if mode == "memory-import" {
@@ -232,6 +238,7 @@ async fn main() -> Result<()> {
         _=voice::maintain(bridge.cfg.clone())=>{},
         r=posture::follow_homework(&bridge.cfg, &store)=>r?,
         r=tablet.serve()=>r?,
+        r=trace::serve(bridge.cfg.data_dir.clone())=>r?,
         _=async {if let Some(ha)=&bridge.cfg.home_assistant {ha.maintain(&oc).await}else{std::future::pending::<()>().await}}=>{},
         _=tokio::signal::ctrl_c()=>{},
         _=terminate.recv()=>{},

@@ -1,0 +1,297 @@
+//! Local fast-path router: zero-latency rules + lightweight local llama-server intent classification.
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::time::{Duration, Instant};
+
+const DEFAULT_ROUTER_URL: &str = "http://127.0.0.1:18080/v1/chat/completions";
+const DEFAULT_ROUTER_TIMEOUT_MS: u64 = 1800;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalIntent {
+    MusicNext,
+    MusicPrev,
+    MusicPause,
+    MusicPlay,
+    MusicRandom,
+    MusicStatus,
+    LampOn,
+    LampOff,
+    SpeakStop,
+    CameraPhoto,
+    PostureCheck,
+}
+
+impl LocalIntent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::MusicNext => "music_next",
+            Self::MusicPrev => "music_prev",
+            Self::MusicPause => "music_pause",
+            Self::MusicPlay => "music_play",
+            Self::MusicRandom => "music_random",
+            Self::MusicStatus => "music_status",
+            Self::LampOn => "lamp_on",
+            Self::LampOff => "lamp_off",
+            Self::SpeakStop => "speak_stop",
+            Self::CameraPhoto => "camera_photo",
+            Self::PostureCheck => "posture_check",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Option<Self> {
+        match s.trim() {
+            "music_next" => Some(Self::MusicNext),
+            "music_prev" => Some(Self::MusicPrev),
+            "music_pause" => Some(Self::MusicPause),
+            "music_play" => Some(Self::MusicPlay),
+            "music_random" => Some(Self::MusicRandom),
+            "music_status" => Some(Self::MusicStatus),
+            "lamp_on" => Some(Self::LampOn),
+            "lamp_off" => Some(Self::LampOff),
+            "speak_stop" => Some(Self::SpeakStop),
+            "camera_photo" => Some(Self::CameraPhoto),
+            "posture_check" => Some(Self::PostureCheck),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub enum RouteDecision {
+    Local {
+        source: &'static str, // "rule" or "local_llm"
+        intent: LocalIntent,
+        raw_output: String,
+        latency_ms: u64,
+    },
+    Cloud {
+        reason: String,
+        raw_output: Option<String>,
+        latency_ms: u64,
+    },
+}
+
+fn router_url() -> Option<String> {
+    let val = std::env::var("MR_LI_LOCAL_ROUTER_URL")
+        .unwrap_or_else(|_| DEFAULT_ROUTER_URL.to_string());
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn router_timeout() -> Duration {
+    let ms = std::env::var("MR_LI_LOCAL_ROUTER_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_ROUTER_TIMEOUT_MS);
+    Duration::from_millis(ms.clamp(300, 10_000))
+}
+
+/// Layer 1: Zero-latency exact/short-phrase rule matching (< 1ms).
+pub fn match_rule(text: &str) -> Option<LocalIntent> {
+    let t = text
+        .trim()
+        .trim_matches(|c: char| matches!(c, '。' | '！' | '!' | '，' | ',' | '？' | '?' | ' ' | '\n'));
+    if t.is_empty() || t.chars().count() > 12 {
+        return None;
+    }
+    match t {
+        "下一首" | "下一首歌" | "切歌" | "换一首" | "换一首歌" => Some(LocalIntent::MusicNext),
+        "上一首" | "上一首歌" => Some(LocalIntent::MusicPrev),
+        "暂停音乐" | "停止音乐" | "别放歌了" | "暂停播放" => Some(LocalIntent::MusicPause),
+        "继续播放" | "播放音乐" | "放音乐" => Some(LocalIntent::MusicPlay),
+        "随便放首歌" | "随便放一首" | "放首歌" | "来首歌" => Some(LocalIntent::MusicRandom),
+        "现在放的什么歌" | "音乐状态" => Some(LocalIntent::MusicStatus),
+        "开灯" | "开台灯" | "打开台灯" | "把台灯打开" => Some(LocalIntent::LampOn),
+        "关灯" | "关台灯" | "关闭台灯" | "把台灯关了" | "把台灯关掉" => Some(LocalIntent::LampOff),
+        "闭嘴" | "别说了" | "别说话了" | "停止播报" | "停一下" | "别念了" => Some(LocalIntent::SpeakStop),
+        "拍照" | "拍张照" | "拍一张" | "拍张照片" => Some(LocalIntent::CameraPhoto),
+        "查坐姿" | "查一下坐姿" | "看看坐姿" | "检测坐姿" => Some(LocalIntent::PostureCheck),
+        _ => None,
+    }
+}
+
+/// Guard before calling the 0.5B local model to prevent misclassifying complex questions.
+fn should_force_cloud(text: &str) -> Option<&'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Some("empty");
+    }
+    if trimmed.chars().count() > 18 {
+        return Some("too_long");
+    }
+    const CLOUD_HINTS: &[&str] = &[
+        "怎么", "为什么", "为何", "帮我讲", "解释", "什么意思", "怎么办",
+        "作业", "数学", "语文", "英语", "翻译", "总结", "写一", "?", "？",
+    ];
+    for hint in CLOUD_HINTS {
+        if trimmed.contains(hint) {
+            return Some("question_or_complex");
+        }
+    }
+    None
+}
+
+const SYSTEM_PROMPT: &str = r#"将用户输入分类为以下之一，输出JSON：
+- camera_photo: 拍照
+- music_next: 下一首歌/切歌
+- music_prev: 上一首歌
+- music_pause: 暂停音乐
+- music_play: 继续播放音乐
+- music_random: 随便放首歌
+- music_status: 查询当前播放的歌
+- lamp_on: 开台灯
+- lamp_off: 关台灯
+- speak_stop: 停止播报/闭嘴/别说话
+- posture_check: 查坐姿/看看坐姿
+- cloud: 聊天、提问、做题、其他复杂任务
+
+示例:
+用户: 拍一张 -> {"intent":"camera_photo"}
+用户: 换一首歌 -> {"intent":"music_next"}
+用户: 关灯 -> {"intent":"lamp_off"}
+用户: 别念了 -> {"intent":"speak_stop"}
+用户: 看看坐姿 -> {"intent":"posture_check"}
+用户: 今天天气怎么样 -> {"intent":"cloud"}"#;
+
+/// Route a natural-language user message through rules -> local llama-server -> cloud fallback.
+pub async fn route(text: &str) -> RouteDecision {
+    let t0 = Instant::now();
+    if let Some(intent) = match_rule(text) {
+        return RouteDecision::Local {
+            source: "rule",
+            intent,
+            raw_output: format!(r#"{{"intent":"{}"}}"#, intent.as_str()),
+            latency_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+
+    if let Some(reason) = should_force_cloud(text) {
+        return RouteDecision::Cloud {
+            reason: format!("guard:{reason}"),
+            raw_output: None,
+            latency_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+
+    let Some(url) = router_url() else {
+        return RouteDecision::Cloud {
+            reason: "local_router_disabled".into(),
+            raw_output: None,
+            latency_ms: t0.elapsed().as_millis() as u64,
+        };
+    };
+
+    let schema = json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "intent",
+            "strict": true,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "intent": {
+                        "type": "string",
+                        "enum": [
+                            "camera_photo",
+                            "music_next",
+                            "music_prev",
+                            "music_pause",
+                            "music_play",
+                            "music_random",
+                            "music_status",
+                            "lamp_on",
+                            "lamp_off",
+                            "speak_stop",
+                            "posture_check",
+                            "cloud"
+                        ]
+                    }
+                },
+                "required": ["intent"],
+                "additionalProperties": false
+            }
+        }
+    });
+
+    let body = json!({
+        "model": "qwen2.5-0.5b",
+        "temperature": 0,
+        "max_tokens": 24,
+        "response_format": schema,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": text.trim()}
+        ]
+    });
+
+    let client = match reqwest::Client::builder().timeout(router_timeout()).build() {
+        Ok(c) => c,
+        Err(e) => {
+            return RouteDecision::Cloud {
+                reason: format!("http_client_err:{e}"),
+                raw_output: None,
+                latency_ms: t0.elapsed().as_millis() as u64,
+            };
+        }
+    };
+
+    let resp = match client.post(&url).json(&body).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return RouteDecision::Cloud {
+                reason: format!("local_llm_unreachable:{e}"),
+                raw_output: None,
+                latency_ms: t0.elapsed().as_millis() as u64,
+            };
+        }
+    };
+
+    let json_val: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            return RouteDecision::Cloud {
+                reason: format!("local_llm_bad_json:{e}"),
+                raw_output: None,
+                latency_ms: t0.elapsed().as_millis() as u64,
+            };
+        }
+    };
+
+    let raw = json_val["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let latency_ms = t0.elapsed().as_millis() as u64;
+
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(label) = parsed["intent"].as_str()
+    {
+        if label == "cloud" {
+            return RouteDecision::Cloud {
+                reason: "local_llm_cloud".into(),
+                raw_output: Some(raw),
+                latency_ms,
+            };
+        }
+        if let Some(intent) = LocalIntent::from_label(label) {
+            return RouteDecision::Local {
+                source: "local_llm",
+                intent,
+                raw_output: raw,
+                latency_ms,
+            };
+        }
+    }
+
+    RouteDecision::Cloud {
+        reason: "local_llm_unrecognized".into(),
+        raw_output: Some(raw),
+        latency_ms,
+    }
+}

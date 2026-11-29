@@ -26,7 +26,7 @@ fi
 CGO_ENABLED=0 GOTOOLCHAIN=go1.25.5 GOBIN="$DEST/bin" "$GO_BIN" install \
   -trimpath -ldflags="-s -w" "github.com/mnhkahn/cyeam-cli/cmd/cyeam@$CYEAM_CLI_REVISION"
 mv "$DEST/bin/cyeam" "$DEST/bin/cyeam-homework-status"
-cp scripts/init.sh scripts/init-camera.sh scripts/setup-pose.sh scripts/run.sh scripts/service.sh scripts/watchdog-system.sh scripts/boot-start.sh "$DEST/scripts/"
+cp scripts/init.sh scripts/init-camera.sh scripts/setup-pose.sh scripts/setup-local-router.sh scripts/run.sh scripts/service.sh scripts/watchdog-system.sh scripts/boot-start.sh "$DEST/scripts/"
 if [[ "${MR_LI_BUILD_POSE:-0}" == 1 ]]; then
   cp target/release/mr-li-pose "$DEST/bin/"
   if [[ -f .data/pose-runtime/lib/libonnxruntime.1.18.0.dylib ]]; then

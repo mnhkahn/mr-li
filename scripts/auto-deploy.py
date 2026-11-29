@@ -262,7 +262,28 @@ def deploy(root, package, domain, data_dir=None):
             print('Deployment failed; restored previous files and restarted services.', flush=True)
             raise
     print('Deployed: ' + value['version'][:12] + ' commit ' + value['revision'], flush=True)
+    ensure_local_router(root)
     announce_upgrade(root, value, previous)
+
+
+def ensure_local_router(root):
+    script = root / 'scripts/setup-local-router.sh'
+    if not script.is_file():
+        return
+    log_path = root / '.data/setup-local-router.log'
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(log_path, 'ab') as log_file:
+            subprocess.Popen(
+                ['/bin/bash', str(script), 'setup'],
+                cwd=root,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        print('Triggered local router setup in background: ' + str(log_path), flush=True)
+    except Exception as exc:
+        print('Failed to trigger local router setup: ' + str(exc), flush=True)
 
 
 def remote_package(root, config):

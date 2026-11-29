@@ -330,12 +330,11 @@ def once(root, package=None, *, github_only=False, local_only=False):
         if not local_only:
             package = remote_package(root, config)
             if package:
-                revision = json.loads((package / 'manifest.json').read_text()).get('revision', '')
+                revision = output(['git', '-C', state / 'source', 'rev-parse', 'HEAD'])
                 try:
                     deploy(root, package, config['domain'], data_dir)
                 except Exception as error:
-                    if revision:
-                        record_failed_revision(state, revision, error)
+                    record_failed_revision(state, revision, error)
                     raise
                 clear_failed_revision(state)
 

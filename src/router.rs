@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
-const DEFAULT_ROUTER_URL: &str = "http://127.0.0.1:18080/v1/chat/completions";
 const DEFAULT_ROUTER_TIMEOUT_MS: u64 = 1800;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,8 +103,7 @@ pub enum RouteDecision {
 }
 
 fn router_url() -> Option<String> {
-    let val = std::env::var("MR_LI_LOCAL_ROUTER_URL")
-        .unwrap_or_else(|_| DEFAULT_ROUTER_URL.to_string());
+    let val = std::env::var("MR_LI_LOCAL_ROUTER_URL").ok()?;
     let trimmed = val.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
         None
@@ -123,14 +121,14 @@ fn router_timeout() -> Duration {
 }
 
 /// Layer 1: Zero-latency exact/short-phrase rule matching (< 1ms).
-pub fn match_rule(text: &str) -> Option<LocalIntent> {
+pub fn match_rule(text: &str) -> Option<(LocalIntent, Option<String>)> {
     let t = text
         .trim()
         .trim_matches(|c: char| matches!(c, '。' | '！' | '!' | '，' | ',' | '？' | '?' | ' ' | '\n'));
-    if t.is_empty() || t.chars().count() > 12 {
+    if t.is_empty() || t.chars().count() > 18 {
         return None;
     }
-    match t {
+    let exact = match t {
         "下一首" | "下一首歌" | "切歌" | "换一首" | "换一首歌" => Some(LocalIntent::MusicNext),
         "上一首" | "上一首歌" => Some(LocalIntent::MusicPrev),
         "暂停音乐" | "停止音乐" | "别放歌了" | "暂停播放" => Some(LocalIntent::MusicPause),
@@ -152,7 +150,40 @@ pub fn match_rule(text: &str) -> Option<LocalIntent> {
         "拍照" | "拍张照" | "拍一张" | "拍张照片" => Some(LocalIntent::CameraPhoto),
         "查坐姿" | "查一下坐姿" | "看看坐姿" | "检测坐姿" => Some(LocalIntent::PostureCheck),
         _ => None,
+    };
+    if let Some(intent) = exact {
+        return Some((intent, None));
     }
+    // Lightweight music request patterns: "放周杰伦的歌", "播放叶惠美专辑", "放一首东风破", "播放睡前歌单"
+    for prefix in ["播放一首", "放一首", "点一首", "来一首"] {
+        if let Some(song) = t.strip_prefix(prefix).map(str::trim)
+            && !song.is_empty()
+        {
+            return Some((LocalIntent::MusicSong, Some(song.to_string())));
+        }
+    }
+    for prefix in ["播放", "放"] {
+        if let Some(rest) = t.strip_prefix(prefix).map(str::trim) {
+            for suffix in ["的歌曲", "的歌"] {
+                if let Some(artist) = rest.strip_suffix(suffix).map(str::trim)
+                    && !artist.is_empty()
+                {
+                    return Some((LocalIntent::MusicArtist, Some(artist.to_string())));
+                }
+            }
+            if let Some(album) = rest.strip_suffix("专辑").map(str::trim)
+                && !album.is_empty()
+            {
+                return Some((LocalIntent::MusicAlbum, Some(album.to_string())));
+            }
+            if let Some(pl) = rest.strip_suffix("歌单").map(str::trim)
+                && !pl.is_empty()
+            {
+                return Some((LocalIntent::MusicPlaylist, Some(pl.to_string())));
+            }
+        }
+    }
+    None
 }
 
 /// Guard before calling the 0.5B local model to prevent misclassifying complex questions.
@@ -211,12 +242,17 @@ const SYSTEM_PROMPT: &str = r#"将用户输入分类为以下之一，输出JSON
 /// Route a natural-language user message through rules -> local llama-server -> cloud fallback.
 pub async fn route(text: &str) -> RouteDecision {
     let t0 = Instant::now();
-    if let Some(intent) = match_rule(text) {
+    if let Some((intent, param)) = match_rule(text) {
+        let raw_output = format!(
+            r#"{{"intent":"{}","param":"{}"}}"#,
+            intent.as_str(),
+            param.as_deref().unwrap_or("")
+        );
         return RouteDecision::Local {
             source: "rule",
             intent,
-            param: None,
-            raw_output: format!(r#"{{"intent":"{}","param":""}}"#, intent.as_str()),
+            param,
+            raw_output,
             latency_ms: t0.elapsed().as_millis() as u64,
         };
     }

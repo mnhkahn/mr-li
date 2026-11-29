@@ -179,7 +179,16 @@ async fn main() -> Result<()> {
     }
     let agents = Arc::new(agent::AgentHub::new(cfg.clone())?);
     store.use_v2_sessions()?;
-    feishu.identify().await?;
+    let mut feishu_identified = match feishu.identify().await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "飞书初始化失败（可能触发限流或额度耗尽），先降级运行本地语音与智能家居服务，后台定期重试"
+            );
+            false
+        }
+    };
     let tablet = tablet::Gateway::open(cfg.clone())?;
     let bridge = Arc::new(bridge::Bridge {
         tablet: Some(tablet.clone()),
@@ -190,10 +199,32 @@ async fn main() -> Result<()> {
     });
     let builtin = builtin::Server::bind(bridge.clone()).await?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let feishu_loop = async {
+        loop {
+            if !feishu_identified {
+                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                match feishu.identify().await {
+                    Ok(()) => {
+                        tracing::info!("飞书连接已恢复");
+                        feishu_identified = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "飞书仍不可用，5 分钟后继续重试");
+                        continue;
+                    }
+                }
+            }
+            if let Err(e) = feishu.run(store.clone()).await {
+                tracing::warn!(error = %e, "飞书通道异常，60 秒后重连（本地语音与智能家居不受影响）");
+                feishu_identified = false;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        }
+    };
     tokio::select! {
         r=builtin.serve()=>r?,
         _=builtin::maintain(&bridge.cfg, &oc)=>{},
-        r=feishu.run(store.clone())=>r?,
+        _=feishu_loop=>{},
         r=bridge.clone().run()=>r?,
         _=news::maintain(&bridge.cfg)=>{},
         _=lamp::maintain(&bridge.cfg)=>{},

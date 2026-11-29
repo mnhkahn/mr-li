@@ -17,6 +17,57 @@ ROOT = Path(__file__).resolve().parent.parent
 ALLOWED = {'bin', 'scripts', 'resource', 'models', 'README.md', '.env.example', 'opencode.example.json'}
 MANIFEST = 'release.json'
 START_MESSAGE = '开始升级。'
+FAILED_BACKOFF_SECONDS = (600, 1800, 3600)
+
+
+def failed_deploy_path(state):
+    return state / 'failed-deploy.json'
+
+
+def should_skip_failed_revision(state, revision, now=None):
+    path = failed_deploy_path(state)
+    if not path.exists():
+        return False
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    if record.get('revision') != revision:
+        return False
+    now = time.time() if now is None else now
+    next_retry = float(record.get('next_retry_at', 0))
+    if now < next_retry:
+        remaining = int(next_retry - now)
+        print(f'GitHub commit {revision} in failure cooldown ({remaining}s remaining); skipped.', flush=True)
+        return True
+    return False
+
+
+def record_failed_revision(state, revision, error, now=None):
+    path = failed_deploy_path(state)
+    attempts = 0
+    if path.exists():
+        try:
+            previous = json.loads(path.read_text())
+            if previous.get('revision') == revision:
+                attempts = int(previous.get('attempts', 0))
+        except (OSError, ValueError):
+            pass
+    attempts += 1
+    delay = FAILED_BACKOFF_SECONDS[min(attempts - 1, len(FAILED_BACKOFF_SECONDS) - 1)]
+    now = time.time() if now is None else now
+    write_private(path, json.dumps({
+        'revision': revision,
+        'attempts': attempts,
+        'next_retry_at': now + delay,
+        'error': str(error)[:400],
+    }, indent=2) + '\n')
+
+
+def clear_failed_revision(state):
+    path = failed_deploy_path(state)
+    if path.exists():
+        path.unlink()
 SKIP_MESSAGE = '程序内容与当前版本相同，本次已跳过升级。'
 
 
@@ -228,6 +279,8 @@ def remote_package(root, config):
     if installed.exists() and json.loads(installed.read_text()).get('revision') == revision:
         print('GitHub commit unchanged; skipped: ' + revision, flush=True)
         return None
+    if should_skip_failed_revision(state, revision):
+        return None
     if installed.exists():
         previous = json.loads(installed.read_text())['revision']
         ancestry = subprocess.run(['git', '-C', str(source), 'merge-base', '--is-ancestor', previous, revision],
@@ -277,7 +330,14 @@ def once(root, package=None, *, github_only=False, local_only=False):
         if not local_only:
             package = remote_package(root, config)
             if package:
-                deploy(root, package, config['domain'], data_dir)
+                revision = json.loads((package / 'manifest.json').read_text()).get('revision', '')
+                try:
+                    deploy(root, package, config['domain'], data_dir)
+                except Exception as error:
+                    if revision:
+                        record_failed_revision(state, revision, error)
+                    raise
+                clear_failed_revision(state)
 
 
 def install(root, args):

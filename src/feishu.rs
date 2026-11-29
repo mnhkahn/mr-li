@@ -239,19 +239,40 @@ impl Feishu {
         Ok(files)
     }
     pub async fn identify(&self) -> Result<()> {
-        let v: Value = self
-            .http
-            .get(format!(
-                "{}/open-apis/bot/v3/info",
-                self.cfg.feishu_base_url
-            ))
-            .bearer_auth(self.token().await?)
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!("飞书机器人信息请求失败"))?
-            .error_for_status()?
-            .json()
-            .await?;
+        const BACKOFF_SECS: [u64; 2] = [2, 5];
+        let mut attempt = 0;
+        let v: Value = loop {
+            let response = self
+                .http
+                .get(format!(
+                    "{}/open-apis/bot/v3/info",
+                    self.cfg.feishu_base_url
+                ))
+                .bearer_auth(self.token().await?)
+                .send()
+                .await
+                .map_err(|_| anyhow::anyhow!("飞书机器人信息请求失败"))?;
+            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+                && attempt < BACKOFF_SECS.len()
+            {
+                let wait = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|secs| secs.clamp(1, 120))
+                    .unwrap_or(BACKOFF_SECS[attempt]);
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    wait_secs = wait,
+                    "飞书机器人信息请求触发 429 限流，退避后重试"
+                );
+                attempt += 1;
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                continue;
+            }
+            break response.error_for_status()?.json().await?;
+        };
         ensure!(
             v["code"].as_i64() == Some(0),
             "飞书机器人错误码 {:?}",

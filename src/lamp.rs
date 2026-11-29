@@ -228,6 +228,44 @@ async fn run(cfg: &Config, ha: &Settings) -> Result<()> {
     }
 }
 
+pub async fn status(cfg: &Config) -> Result<String> {
+    let ha = cfg
+        .home_assistant
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("未配置 Home Assistant"))?;
+    let states = ha.states().await?;
+    let lamp = Lamp::locate(&states, &cfg.desk_lamp_entity)?;
+    if lamp.current == OFF {
+        Ok("台灯当前是关闭状态。".to_string())
+    } else if lamp.current == ON {
+        Ok("台灯当前已打开。".to_string())
+    } else {
+        Ok(format!("台灯当前已打开，模式是{}。", lamp.current))
+    }
+}
+
+pub async fn set_mode(cfg: &Config, target: &str) -> Result<String> {
+    let ha = cfg
+        .home_assistant
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("未配置 Home Assistant"))?;
+    let states = ha.states().await?;
+    let lamp = Lamp::locate(&states, &cfg.desk_lamp_entity)?;
+    let normalized = canonical(target);
+    let matched = lamp
+        .effects
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|name| canonical(name) == normalized || name.contains(target))
+        .ok_or_else(|| anyhow::anyhow!("台灯不支持「{target}」模式"))?;
+    ha.run(
+        "ha_control",
+        json!({"entity_id": lamp.id, "command": "light.turn_on", "data": {"effect": matched}}),
+    )
+    .await?;
+    Ok(format!("台灯已切换到{matched}模式。"))
+}
+
 pub async fn toggle(cfg: &Config, on: bool) -> Result<String> {
     let ha = cfg
         .home_assistant

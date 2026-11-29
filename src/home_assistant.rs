@@ -844,6 +844,215 @@ pub fn parse_command(text: &str) -> Result<(&'static str, Value)> {
         ),
     }
 }
+pub struct LocalHaResult {
+    pub entity_id: String,
+    pub command: String,
+    pub reply: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalHaAction {
+    On,
+    Off,
+    Status,
+}
+
+fn parse_local_ha_intent(text: &str) -> Option<(LocalHaAction, String)> {
+    let mut s = text
+        .trim()
+        .trim_matches(|c: char| matches!(c, '。' | '！' | '!' | '，' | ',' | '？' | '?' | ' ' | '\n'))
+        .to_string();
+    if s.is_empty() || s.chars().count() > 18 {
+        return None;
+    }
+    for prefix in ["请帮我", "帮我", "请你", "请", "麻烦"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim().to_string();
+        }
+    }
+    for suffix in ["开着吗", "开了吗", "关了吗", "关着吗", "的状态", "状态"] {
+        if let Some(target) = s.strip_suffix(suffix) {
+            let clean = clean_device_name(target);
+            if !clean.is_empty() {
+                return Some((LocalHaAction::Status, clean));
+            }
+        }
+    }
+    for prefix in ["查一下", "查看", "查询", "看看"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let clean = clean_device_name(rest.trim_end_matches("状态").trim_end_matches("的状态"));
+            if !clean.is_empty() {
+                return Some((LocalHaAction::Status, clean));
+            }
+        }
+    }
+    for prefix in ["打开", "开启", "拉开", "启动", "开一下", "开"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let clean = clean_device_name(rest);
+            if !clean.is_empty() {
+                return Some((LocalHaAction::On, clean));
+            }
+        }
+    }
+    for prefix in ["关闭", "关掉", "关上", "拉上", "拉下", "合上", "关一下", "关"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let clean = clean_device_name(rest);
+            if !clean.is_empty() {
+                return Some((LocalHaAction::Off, clean));
+            }
+        }
+    }
+    if let Some(rest) = s.strip_prefix('把') {
+        for suffix in ["打开", "开启", "拉开", "开了", "开"] {
+            if let Some(target) = rest.strip_suffix(suffix) {
+                let clean = clean_device_name(target);
+                if !clean.is_empty() {
+                    return Some((LocalHaAction::On, clean));
+                }
+            }
+        }
+        for suffix in ["关闭", "关掉", "关上", "拉上", "拉下", "合上", "关了", "关"] {
+            if let Some(target) = rest.strip_suffix(suffix) {
+                let clean = clean_device_name(target);
+                if !clean.is_empty() {
+                    return Some((LocalHaAction::Off, clean));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn clean_device_name(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for prefix in ["一下", "那个", "这个", "这台", "那台"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim().to_string();
+        }
+    }
+    for suffix in ["一下", "儿", "吧", "呀", "啊", "了"] {
+        if let Some(rest) = s.strip_suffix(suffix) {
+            s = rest.trim().to_string();
+        }
+    }
+    s
+}
+
+fn is_controllable_domain(domain: &str) -> bool {
+    matches!(
+        domain,
+        "light"
+            | "switch"
+            | "cover"
+            | "fan"
+            | "climate"
+            | "media_player"
+            | "remote"
+            | "input_boolean"
+            | "scene"
+            | "script"
+            | "button"
+    )
+}
+
+impl Settings {
+    /// Dynamically match a short natural-language command against live Home Assistant entities.
+    pub async fn try_local_control(&self, text: &str) -> Result<Option<LocalHaResult>> {
+        let Some((action, target)) = parse_local_ha_intent(text) else {
+            return Ok(None);
+        };
+        let states = self.states().await?;
+        let target_lower = target.to_lowercase();
+        let mut exact = Vec::new();
+        let mut partial = Vec::new();
+
+        for st in &states {
+            let Some(entity_id) = st["entity_id"].as_str() else {
+                continue;
+            };
+            let Some((domain, _)) = entity_id.split_once('.') else {
+                continue;
+            };
+            if !is_controllable_domain(domain) {
+                continue;
+            }
+            let friendly = st["attributes"]["friendly_name"]
+                .as_str()
+                .unwrap_or_default()
+                .trim();
+            if friendly.is_empty() {
+                continue;
+            }
+            let f_lower = friendly.to_lowercase();
+            if f_lower == target_lower {
+                exact.push((entity_id, domain, friendly, st));
+            } else if f_lower.contains(&target_lower) || target_lower.contains(&f_lower) {
+                partial.push((entity_id, domain, friendly, st));
+            }
+        }
+
+        let picked = if exact.len() == 1 {
+            exact[0]
+        } else if exact.is_empty() && partial.len() == 1 {
+            partial[0]
+        } else {
+            return Ok(None);
+        };
+
+        let (entity_id, domain, friendly, st) = picked;
+        if action == LocalHaAction::Status {
+            let state_str = st["state"].as_str().unwrap_or("unknown");
+            let cn_state = match state_str {
+                "on" => "开启",
+                "off" => "关闭",
+                "open" => "打开",
+                "closed" => "关闭",
+                "playing" => "播放中",
+                "paused" => "暂停",
+                "idle" => "空闲",
+                "unavailable" => "不可用",
+                other => other,
+            };
+            return Ok(Some(LocalHaResult {
+                entity_id: entity_id.to_string(),
+                command: "status".to_string(),
+                reply: format!("{friendly}当前状态是{cn_state}。"),
+            }));
+        }
+
+        let service = match (domain, action) {
+            ("cover", LocalHaAction::On) => "cover.open_cover".to_string(),
+            ("cover", LocalHaAction::Off) => "cover.close_cover".to_string(),
+            ("scene", LocalHaAction::On) => "scene.turn_on".to_string(),
+            ("script", LocalHaAction::On) => "script.turn_on".to_string(),
+            ("button", LocalHaAction::On) => "button.press".to_string(),
+            ("scene" | "script" | "button", LocalHaAction::Off) => return Ok(None),
+            (d, LocalHaAction::On) => format!("{d}.turn_on"),
+            (d, LocalHaAction::Off) => format!("{d}.turn_off"),
+            (_, LocalHaAction::Status) => unreachable!(),
+        };
+
+        self.run(
+            "ha_control",
+            json!({"entity_id": entity_id, "command": service}),
+        )
+        .await?;
+
+        let verb = if action == LocalHaAction::On {
+            if domain == "cover" { "拉开" } else { "打开" }
+        } else if domain == "cover" {
+            "拉上"
+        } else {
+            "关闭"
+        };
+        Ok(Some(LocalHaResult {
+            entity_id: entity_id.to_string(),
+            command: service,
+            reply: format!("已{verb}{friendly}。"),
+        }))
+    }
+}
+
 pub async fn command(settings: Option<&Settings>, text: &str) -> Result<Value> {
     let cfg = settings.context("Home Assistant 未配置，请设置 XIAOLI_HA_URL 和 XIAOLI_HA_TOKEN")?;
     let (name, args) = parse_command(text)?;

@@ -456,11 +456,33 @@ impl Bridge {
             }
             if matches!(
                 intent,
-                crate::router::LocalIntent::LampOn | crate::router::LocalIntent::LampOff
+                crate::router::LocalIntent::LampOn
+                    | crate::router::LocalIntent::LampOff
+                    | crate::router::LocalIntent::LampStatus
+                    | crate::router::LocalIntent::LampModeReading
+                    | crate::router::LocalIntent::LampModeMusic
             ) {
-                let on = matches!(intent, crate::router::LocalIntent::LampOn);
                 let t_tool = std::time::Instant::now();
-                let (status, result) = match crate::lamp::toggle(&self.cfg, on).await {
+                let (arg_label, res) = match intent {
+                    crate::router::LocalIntent::LampOn => {
+                        ("light.turn_on", crate::lamp::toggle(&self.cfg, true).await)
+                    }
+                    crate::router::LocalIntent::LampOff => {
+                        ("light.turn_off", crate::lamp::toggle(&self.cfg, false).await)
+                    }
+                    crate::router::LocalIntent::LampStatus => {
+                        ("status", crate::lamp::status(&self.cfg).await)
+                    }
+                    crate::router::LocalIntent::LampModeReading => {
+                        ("effect:阅读", crate::lamp::set_mode(&self.cfg, "阅读").await)
+                    }
+                    crate::router::LocalIntent::LampModeMusic => (
+                        "effect:音乐律动",
+                        crate::lamp::set_mode(&self.cfg, "音乐律动").await,
+                    ),
+                    _ => unreachable!(),
+                };
+                let (status, result) = match res {
                     Ok(r) => ("ok", r),
                     Err(e) => ("error", format!("台灯控制失败：{e}")),
                 };
@@ -482,7 +504,7 @@ impl Bridge {
                     thinking: None,
                     tool_calls: vec![crate::trace::ToolCallTrace {
                         name: intent.as_str().into(),
-                        args: if on { "light.turn_on" } else { "light.turn_off" }.into(),
+                        args: arg_label.into(),
                         result: result.clone(),
                         latency_ms: t_tool.elapsed().as_millis() as u64,
                     }],
@@ -491,6 +513,41 @@ impl Bridge {
                     status: status.into(),
                 });
                 return crate::reply::finish(&self.store, j, &result);
+            }
+        }
+        // Dynamic local Home Assistant control for all HA devices (projector, curtains, switches, etc.)
+        if let Some(ha) = &self.cfg.home_assistant {
+            let t_ha = std::time::Instant::now();
+            match ha.try_local_control(&j.text).await {
+                Ok(Some(res)) => {
+                    crate::trace::record(crate::trace::SessionTrace {
+                        id: crate::trace::new_id(),
+                        ts: crate::trace::now_str(),
+                        session_key: j.key.clone(),
+                        source: source.into(),
+                        input: j.text.clone(),
+                        route: "rule".into(),
+                        route_reason: "ha_dynamic_match".into(),
+                        route_latency_ms: t_ha.elapsed().as_millis() as u64,
+                        router_raw: Some(format!("{} -> {}", res.entity_id, res.command)),
+                        model: "ha-local".into(),
+                        thinking: None,
+                        tool_calls: vec![crate::trace::ToolCallTrace {
+                            name: "ha_control".into(),
+                            args: format!("{} {}", res.entity_id, res.command),
+                            result: res.reply.clone(),
+                            latency_ms: t_ha.elapsed().as_millis() as u64,
+                        }],
+                        reply: res.reply.clone(),
+                        total_latency_ms: exec_start.elapsed().as_millis() as u64,
+                        status: "ok".into(),
+                    });
+                    return crate::reply::finish(&self.store, j, &res.reply);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "通用 HA 本地控制失败，降级走 OpenCode");
+                }
             }
         }
         // Freeze the choice when execution starts; later card clicks affect queued work only.

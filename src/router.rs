@@ -17,6 +17,9 @@ pub enum LocalIntent {
     MusicStatus,
     LampOn,
     LampOff,
+    LampStatus,
+    LampModeReading,
+    LampModeMusic,
     SpeakStop,
     CameraPhoto,
     PostureCheck,
@@ -33,6 +36,9 @@ impl LocalIntent {
             Self::MusicStatus => "music_status",
             Self::LampOn => "lamp_on",
             Self::LampOff => "lamp_off",
+            Self::LampStatus => "lamp_status",
+            Self::LampModeReading => "lamp_mode_reading",
+            Self::LampModeMusic => "lamp_mode_music",
             Self::SpeakStop => "speak_stop",
             Self::CameraPhoto => "camera_photo",
             Self::PostureCheck => "posture_check",
@@ -49,6 +55,9 @@ impl LocalIntent {
             "music_status" => Some(Self::MusicStatus),
             "lamp_on" => Some(Self::LampOn),
             "lamp_off" => Some(Self::LampOff),
+            "lamp_status" => Some(Self::LampStatus),
+            "lamp_mode_reading" => Some(Self::LampModeReading),
+            "lamp_mode_music" => Some(Self::LampModeMusic),
             "speak_stop" => Some(Self::SpeakStop),
             "camera_photo" => Some(Self::CameraPhoto),
             "posture_check" => Some(Self::PostureCheck),
@@ -108,6 +117,15 @@ pub fn match_rule(text: &str) -> Option<LocalIntent> {
         "现在放的什么歌" | "音乐状态" => Some(LocalIntent::MusicStatus),
         "开灯" | "开台灯" | "打开台灯" | "把台灯打开" => Some(LocalIntent::LampOn),
         "关灯" | "关台灯" | "关闭台灯" | "把台灯关了" | "把台灯关掉" => Some(LocalIntent::LampOff),
+        "台灯状态" | "查台灯" | "查台灯状态" | "看看台灯" | "台灯开着吗" | "台灯开了吗" => {
+            Some(LocalIntent::LampStatus)
+        }
+        "阅读模式" | "台灯阅读模式" | "切阅读模式" | "切换阅读模式" | "开阅读灯" | "开台灯阅读模式" => {
+            Some(LocalIntent::LampModeReading)
+        }
+        "音乐模式" | "音乐律动" | "音乐律动模式" | "台灯音乐模式" | "切音乐模式" | "切换音乐模式" | "开台灯音乐模式" => {
+            Some(LocalIntent::LampModeMusic)
+        }
         "闭嘴" | "别说了" | "别说话了" | "停止播报" | "停一下" | "别念了" => Some(LocalIntent::SpeakStop),
         "拍照" | "拍张照" | "拍一张" | "拍张照片" => Some(LocalIntent::CameraPhoto),
         "查坐姿" | "查一下坐姿" | "看看坐姿" | "检测坐姿" => Some(LocalIntent::PostureCheck),
@@ -146,6 +164,9 @@ const SYSTEM_PROMPT: &str = r#"将用户输入分类为以下之一，输出JSON
 - music_status: 查询当前播放的歌
 - lamp_on: 开台灯
 - lamp_off: 关台灯
+- lamp_status: 查询台灯开关或当前模式
+- lamp_mode_reading: 切换台灯为阅读模式
+- lamp_mode_music: 切换台灯为音乐律动模式
 - speak_stop: 停止播报/闭嘴/别说话
 - posture_check: 查坐姿/看看坐姿
 - cloud: 聊天、提问、做题、其他复杂任务
@@ -206,6 +227,9 @@ pub async fn route(text: &str) -> RouteDecision {
                             "music_status",
                             "lamp_on",
                             "lamp_off",
+                            "lamp_status",
+                            "lamp_mode_reading",
+                            "lamp_mode_music",
                             "speak_stop",
                             "posture_check",
                             "cloud"

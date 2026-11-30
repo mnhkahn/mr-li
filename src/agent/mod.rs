@@ -1012,7 +1012,7 @@ mod tests {
     fn dropdown_only_contains_supported_agents() {
         let c = picker(Kind::OpenCode, "token", false);
         let options = c["body"]["elements"][1]["options"].as_array().unwrap();
-        assert_eq!(options.len(), 5);
+        assert_eq!(options.len(), Kind::ALL.len());
         assert!(
             options
                 .iter()

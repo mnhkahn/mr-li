@@ -27,8 +27,12 @@ const MAX_HISTORY_MESSAGES: usize = 40;
 const MAX_TEXT: usize = 2 * 1024 * 1024;
 const MAX_TOOL_STEPS: usize = 6;
 const MCP_TIMEOUT: Duration = Duration::from_secs(20);
+const CMD_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CMD_OUTPUT_BYTES: usize = 8 * 1024;
 const MAX_SKILL_BYTES: usize = 16 * 1024;
 const READ_SKILL_TOOL: &str = "read_skill";
+const RUN_COMMAND_TOOL: &str = "run_command";
+const AMAP_MCP_URL: &str = "https://mcp.amap.com/mcp";
 
 #[derive(Clone, Debug)]
 struct SkillEntry {
@@ -37,8 +41,18 @@ struct SkillEntry {
     path: PathBuf,
 }
 
+#[derive(Clone)]
+enum McpTransport {
+    Stdio(Arc<Rpc>),
+    Http {
+        url: String,
+        http: reqwest::Client,
+        session_id: Option<String>,
+    },
+}
+
 struct McpToolBinding {
-    rpc: Arc<Rpc>,
+    transport: McpTransport,
     original_name: String,
 }
 
@@ -98,7 +112,9 @@ impl OpenRouterBackend {
         if pool.initialized {
             let mut alive = true;
             for binding in pool.bindings.values() {
-                if !binding.rpc.alive().await {
+                if let McpTransport::Stdio(rpc) = &binding.transport
+                    && !rpc.alive().await
+                {
                     alive = false;
                     break;
                 }
@@ -110,86 +126,111 @@ impl OpenRouterBackend {
             pool.bindings.clear();
         }
         pool.initialized = true;
-        let Ok(servers) = mcp_servers_for(&self.cfg) else {
-            return Vec::new();
-        };
-        let Some(list) = servers.as_array() else {
-            return Vec::new();
-        };
-        for server in list {
-            let Some(server_name) = server["name"].as_str() else {
-                continue;
-            };
-            let Some(cmd) = server["command"].as_str() else {
-                continue;
-            };
-            let mut command = Command::new(cmd);
-            if let Some(args) = server["args"].as_array() {
-                for arg in args.iter().filter_map(Value::as_str) {
-                    command.arg(arg);
-                }
-            }
-            if let Some(envs) = server["env"].as_array() {
-                for entry in envs {
-                    if let (Some(k), Some(v)) = (entry["name"].as_str(), entry["value"].as_str()) {
-                        command.env(k, v);
+        if let Ok(servers) = mcp_servers_for(&self.cfg)
+            && let Some(list) = servers.as_array()
+        {
+            for server in list {
+                let Some(server_name) = server["name"].as_str() else {
+                    continue;
+                };
+                let Some(cmd) = server["command"].as_str() else {
+                    continue;
+                };
+                let mut command = Command::new(cmd);
+                if let Some(args) = server["args"].as_array() {
+                    for arg in args.iter().filter_map(Value::as_str) {
+                        command.arg(arg);
                     }
                 }
-            }
-            command.current_dir(&self.cfg.workspace);
-            let Ok(rpc) = Rpc::spawn(&mut command) else {
-                tracing::warn!(server = server_name, "OpenRouter MCP 服务启动失败，已跳过");
-                continue;
-            };
-            let init = rpc
-                .request(
-                    "initialize",
-                    json!({
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": {},
-                        "clientInfo": {"name": "mr-li-openrouter", "version": env!("CARGO_PKG_VERSION")}
-                    }),
-                    MCP_TIMEOUT,
-                )
-                .await;
-            if init.is_err() {
-                let _ = rpc.kill().await;
-                tracing::warn!(server = server_name, "OpenRouter MCP 初始化失败，已跳过");
-                continue;
-            }
-            let _ = rpc.notify("notifications/initialized", json!({})).await;
-            let Ok(listed) = rpc.request("tools/list", json!({}), MCP_TIMEOUT).await else {
-                let _ = rpc.kill().await;
-                continue;
-            };
-            let Some(tools) = listed["tools"].as_array() else {
-                continue;
-            };
-            for item in tools {
-                let Some(orig_name) = item["name"].as_str() else {
+                if let Some(envs) = server["env"].as_array() {
+                    for entry in envs {
+                        if let (Some(k), Some(v)) =
+                            (entry["name"].as_str(), entry["value"].as_str())
+                        {
+                            command.env(k, v);
+                        }
+                    }
+                }
+                command.current_dir(&self.cfg.workspace);
+                let Ok(rpc) = Rpc::spawn(&mut command) else {
+                    tracing::warn!(server = server_name, "OpenRouter MCP 服务启动失败，已跳过");
                     continue;
                 };
-                let exposed_name = sanitize_tool_name(server_name, orig_name);
-                if pool.bindings.contains_key(&exposed_name) {
+                let init = rpc
+                    .request(
+                        "initialize",
+                        json!({
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "clientInfo": {"name": "mr-li-openrouter", "version": env!("CARGO_PKG_VERSION")}
+                        }),
+                        MCP_TIMEOUT,
+                    )
+                    .await;
+                if init.is_err() {
+                    let _ = rpc.kill().await;
+                    tracing::warn!(server = server_name, "OpenRouter MCP 初始化失败，已跳过");
                     continue;
                 }
-                let description = item["description"].as_str().unwrap_or(orig_name);
-                let schema = if item["inputSchema"].is_object() {
-                    item["inputSchema"].clone()
-                } else {
-                    json!({"type": "object", "properties": {}})
+                let _ = rpc.notify("notifications/initialized", json!({})).await;
+                let Ok(listed) = rpc.request("tools/list", json!({}), MCP_TIMEOUT).await else {
+                    let _ = rpc.kill().await;
+                    continue;
                 };
-                pool.tools.push(Tool::new(&exposed_name, description, schema));
-                pool.bindings.insert(
-                    exposed_name,
-                    McpToolBinding {
-                        rpc: rpc.clone(),
-                        original_name: orig_name.to_string(),
-                    },
+                register_mcp_tools(
+                    &mut pool,
+                    server_name,
+                    &listed,
+                    McpTransport::Stdio(rpc),
                 );
             }
         }
+        let amap_key = self.cfg.amap_api_key.trim();
+        if !amap_key.is_empty() {
+            self.load_http_mcp(&mut pool, "amap", &format!("{AMAP_MCP_URL}?key={amap_key}"))
+                .await;
+        }
         pool.tools.clone()
+    }
+
+    async fn load_http_mcp(&self, pool: &mut McpPool, server_name: &str, url: &str) {
+        let Ok(http) = reqwest::Client::builder().timeout(MCP_TIMEOUT).build() else {
+            return;
+        };
+        let init_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "mr-li-openrouter", "version": env!("CARGO_PKG_VERSION")}
+            }
+        });
+        let session_id = match http_mcp_post(&http, url, None, &init_body).await {
+            Ok((_, sid)) => sid,
+            Err(e) => {
+                tracing::warn!(server = server_name, error = %e, "OpenRouter HTTP MCP 初始化失败，已跳过");
+                return;
+            }
+        };
+        let list_body = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
+        let Ok((listed, sid2)) =
+            http_mcp_post(&http, url, session_id.as_deref(), &list_body).await
+        else {
+            tracing::warn!(server = server_name, "OpenRouter HTTP MCP 获取工具列表失败，已跳过");
+            return;
+        };
+        register_mcp_tools(
+            pool,
+            server_name,
+            &listed,
+            McpTransport::Http {
+                url: url.to_string(),
+                http,
+                session_id: sid2.or(session_id),
+            },
+        );
     }
 
     async fn call_tool(&self, name: &str, args_raw: &str, skills: &[SkillEntry]) -> String {
@@ -201,25 +242,47 @@ impl OpenRouterBackend {
                 None => format!("未找到名为 {target} 的 skill"),
             };
         }
+        if name == RUN_COMMAND_TOOL {
+            let command = args["command"].as_str().unwrap_or("").trim();
+            return run_shell_command(&self.cfg.workspace, command).await;
+        }
         let binding = {
             let pool = self.mcp.lock().await;
             pool.bindings
                 .get(name)
-                .map(|b| (b.rpc.clone(), b.original_name.clone()))
+                .map(|b| (b.transport.clone(), b.original_name.clone()))
         };
-        let Some((rpc, orig_name)) = binding else {
+        let Some((transport, orig_name)) = binding else {
             return format!("未知工具: {name}");
         };
-        match rpc
-            .request(
-                "tools/call",
-                json!({"name": orig_name, "arguments": args}),
-                MCP_TIMEOUT,
-            )
-            .await
-        {
-            Ok(result) => extract_mcp_text(&result),
-            Err(e) => format!("工具 {name} 执行失败: {e}"),
+        match transport {
+            McpTransport::Stdio(rpc) => match rpc
+                .request(
+                    "tools/call",
+                    json!({"name": orig_name, "arguments": args}),
+                    MCP_TIMEOUT,
+                )
+                .await
+            {
+                Ok(result) => extract_mcp_text(&result),
+                Err(e) => format!("工具 {name} 执行失败: {e}"),
+            },
+            McpTransport::Http {
+                url,
+                http,
+                session_id,
+            } => {
+                let body = json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": orig_name, "arguments": args}
+                });
+                match http_mcp_post(&http, &url, session_id.as_deref(), &body).await {
+                    Ok((result, _)) => extract_mcp_text(&result),
+                    Err(e) => format!("工具 {name} 执行失败: {e}"),
+                }
+            }
         }
     }
 
@@ -248,12 +311,33 @@ impl OpenRouterBackend {
         Ok(raw)
     }
 
+    async fn get_or_create_session(&self, raw: &str) -> Arc<Session> {
+        let mut sessions = self.sessions.lock().await;
+        if let Some(existing) = sessions.get(raw) {
+            return existing.clone();
+        }
+        if sessions.len() >= 16 {
+            if let Some(evict) = sessions
+                .iter()
+                .find(|(_, s)| !*s.active.lock().unwrap())
+                .map(|(k, _)| k.clone())
+            {
+                sessions.remove(&evict);
+            }
+        }
+        let session = Arc::new(Session {
+            history: AsyncMutex::new(Vec::new()),
+            active: Mutex::new(false),
+            cancel: Mutex::new(None),
+        });
+        sessions.insert(raw.to_string(), session.clone());
+        session
+    }
+
     pub async fn validate(&self, raw: &str) -> Result<()> {
         let _ = self.client()?;
-        ensure!(
-            self.sessions.lock().await.contains_key(raw),
-            "OpenRouter 会话已失效，请用 /new 创建新会话"
-        );
+        ensure!(!raw.trim().is_empty(), "OpenRouter 会话标识无效");
+        let _ = self.get_or_create_session(raw).await;
         Ok(())
     }
 
@@ -271,13 +355,7 @@ impl OpenRouterBackend {
         );
         let model = Self::validate_model(selected)?;
         let client = self.client()?;
-        let session = self
-            .sessions
-            .lock()
-            .await
-            .get(raw)
-            .cloned()
-            .context("OpenRouter 会话已失效，请用 /new 创建新会话")?;
+        let session = self.get_or_create_session(raw).await;
 
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
         {
@@ -302,6 +380,17 @@ impl OpenRouterBackend {
                 }),
             ));
         }
+        tools.push(Tool::new(
+            RUN_COMMAND_TOOL,
+            "在工作目录中执行本地命令行指令（如 cyeam、ls、cat、date 等，超时 30 秒）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "要执行的 shell 命令"}
+                },
+                "required": ["command"]
+            }),
+        ));
         let base_messages = {
             let history = session.history.lock().await;
             let mut msgs = Vec::with_capacity(history.len() + 2);
@@ -462,6 +551,153 @@ async fn stream_plain_chat(
     let trimmed = output.trim().to_string();
     ensure!(!trimmed.is_empty(), "OpenRouter 未返回有效内容");
     Ok(trimmed)
+}
+
+fn register_mcp_tools(
+    pool: &mut McpPool,
+    server_name: &str,
+    listed: &Value,
+    transport: McpTransport,
+) {
+    let Some(tools) = listed["tools"].as_array() else {
+        return;
+    };
+    for item in tools {
+        let Some(orig_name) = item["name"].as_str() else {
+            continue;
+        };
+        let exposed_name = sanitize_tool_name(server_name, orig_name);
+        if pool.bindings.contains_key(&exposed_name) {
+            continue;
+        }
+        let description = item["description"].as_str().unwrap_or(orig_name);
+        let schema = if item["inputSchema"].is_object() {
+            item["inputSchema"].clone()
+        } else {
+            json!({"type": "object", "properties": {}})
+        };
+        pool.tools
+            .push(Tool::new(&exposed_name, description, schema));
+        pool.bindings.insert(
+            exposed_name,
+            McpToolBinding {
+                transport: transport.clone(),
+                original_name: orig_name.to_string(),
+            },
+        );
+    }
+}
+
+async fn http_mcp_post(
+    http: &reqwest::Client,
+    url: &str,
+    session_id: Option<&str>,
+    body: &Value,
+) -> Result<(Value, Option<String>)> {
+    let mut req = http
+        .post(url)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .json(body);
+    if let Some(sid) = session_id {
+        req = req.header("Mcp-Session-Id", sid);
+    }
+    let resp = req.send().await.context("HTTP MCP 请求失败")?;
+    let status = resp.status();
+    let new_sid = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let text = resp.text().await.context("读取 HTTP MCP 响应失败")?;
+    ensure!(status.is_success(), "HTTP MCP 状态码 {status}");
+    let payload = parse_http_mcp_payload(&text)?;
+    if let Some(err) = payload.get("error") {
+        bail!("HTTP MCP 返回错误: {err}");
+    }
+    Ok((payload.get("result").cloned().unwrap_or(payload), new_sid))
+}
+
+fn parse_http_mcp_payload(text: &str) -> Result<Value> {
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') {
+        return serde_json::from_str(trimmed).context("解析 HTTP MCP JSON 失败");
+    }
+    for line in trimmed.lines().rev() {
+        if let Some(data) = line.strip_prefix("data:") {
+            let data = data.trim();
+            if data.starts_with('{')
+                && let Ok(val) = serde_json::from_str::<Value>(data)
+            {
+                return Ok(val);
+            }
+        }
+    }
+    bail!("无法解析 HTTP MCP 响应")
+}
+
+async fn run_shell_command(workspace: &Path, command: &str) -> String {
+    if command.is_empty() {
+        return "命令不能为空".into();
+    }
+    let lower = command.to_lowercase();
+    const BLOCKED: &[&str] = &[
+        "rm -rf /",
+        "rm -fr /",
+        "sudo ",
+        "shutdown",
+        "reboot",
+        "mkfs",
+        ":(){",
+    ];
+    if BLOCKED.iter().any(|b| lower.contains(b)) {
+        return "已拒绝执行高风险系统命令".into();
+    }
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c").arg(command).current_dir(workspace);
+    if let Ok(home) = std::env::var("HOME") {
+        let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+        let local_bin = format!("{home}/.local/bin");
+        if !base_path.split(':').any(|p| p == local_bin) {
+            cmd.env("PATH", format!("{local_bin}:{base_path}"));
+        }
+    }
+    for secret in [
+        "FEISHU_APP_SECRET",
+        "OPENCODE_SERVER_PASSWORD",
+        "XIAOLI_HA_TOKEN",
+        "OPENROUTER_API_KEY",
+        "AMAP_API_KEY",
+        "AMAP_KEY",
+    ] {
+        cmd.env_remove(secret);
+    }
+    match tokio::time::timeout(CMD_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+            let err = String::from_utf8_lossy(&out.stderr);
+            if !err.trim().is_empty() {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&err);
+            }
+            if text.trim().is_empty() {
+                text = format!("(退出码: {})", out.status.code().unwrap_or(-1));
+            }
+            if text.len() > MAX_CMD_OUTPUT_BYTES {
+                let mut end = MAX_CMD_OUTPUT_BYTES;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+                text.push_str("\n...[输出已截断]");
+            }
+            text
+        }
+        Ok(Err(e)) => format!("命令执行失败: {e}"),
+        Err(_) => "命令执行超时（30秒）".into(),
+    }
 }
 
 fn sanitize_tool_name(server: &str, tool: &str) -> String {
@@ -633,6 +869,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_shell_command_executes_and_blocks_dangerous() {
+        let dir = std::env::temp_dir();
+        let out = run_shell_command(&dir, "echo hello-openrouter").await;
+        assert!(out.contains("hello-openrouter"));
+        let blocked = run_shell_command(&dir, "sudo rm -rf /").await;
+        assert!(blocked.contains("已拒绝"));
+    }
+
+    #[tokio::test]
     async fn requires_api_key_and_tracks_sessions() -> Result<()> {
         let mut cfg = Config::fixture();
         cfg.openrouter_api_key.clear();
@@ -645,7 +890,8 @@ mod tests {
         assert!(backend.configured());
         let id = backend.create(Some("openrouter/free")).await?;
         backend.validate(&id).await?;
-        assert!(backend.validate("missing").await.is_err());
+        backend.validate("restored-after-restart").await?;
+        assert!(backend.validate("").await.is_err());
         Ok(())
     }
 

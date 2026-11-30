@@ -29,6 +29,7 @@ pub struct Config {
     pub cline_bin: String,
     pub cline_model: String,
     pub openrouter_api_key: String,
+    pub amap_api_key: String,
     pub free_only: bool,
     pub direct_network: bool,
     pub homebridge_config: PathBuf,
@@ -160,6 +161,10 @@ impl Config {
             cline_bin: get("MR_LI_CLINE_BIN", "cline"),
             cline_model: get("MR_LI_CLINE_MODEL", ""),
             openrouter_api_key: get("OPENROUTER_API_KEY", ""),
+            amap_api_key: {
+                let k = get("AMAP_API_KEY", "");
+                if k.is_empty() { get("AMAP_KEY", "") } else { k }
+            },
             homebridge_config: PathBuf::from(get(
                 "MR_LI_HOMEBRIDGE_CONFIG",
                 &format!(
@@ -255,6 +260,7 @@ impl Config {
             cline_bin: "cline".into(),
             cline_model: String::new(),
             openrouter_api_key: String::new(),
+            amap_api_key: String::new(),
             free_only: true,
             direct_network: true,
             homebridge_config: std::env::temp_dir().join("mr-li-no-homebridge.json"),

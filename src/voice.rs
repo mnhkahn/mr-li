@@ -213,7 +213,8 @@ pub fn final_reply(mut output: &str) -> String {
 
 async fn converse(cfg: &Config, store: &Store, origin: &Job, text: &str) -> Result<()> {
     let job = enqueue(store, origin, text)?;
-    reply_to_voice(cfg, store, &job, &mut false).await
+    reply_to_voice(cfg, store, &job, &mut false).await?;
+    Ok(())
 }
 
 async fn reply_to_voice(
@@ -221,7 +222,7 @@ async fn reply_to_voice(
     store: &Store,
     job: &Job,
     playing_final: &mut bool,
-) -> Result<()> {
+) -> Result<String> {
     // No timeout retry: side effects may already have happened. /stop remains available in Feishu.
     let mut interval = tokio::time::interval(Duration::from_millis(250));
     loop {
@@ -240,7 +241,7 @@ async fn reply_to_voice(
             for part in chars.chunks(500) {
                 speech::speak(cfg, &part.iter().collect::<String>(), Some(&scope)).await?;
             }
-            return Ok(());
+            return Ok(text);
         }
         bridge_alive(cfg)?;
         if let Some(progress) = store.take_voice_progress(&job.id)?
@@ -328,6 +329,33 @@ fn goodbye(text: &str) -> bool {
     )
 }
 
+fn expects_follow_up(reply: &str) -> bool {
+    let trimmed = reply
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '"' | '\'' | '”' | '’' | ')' | '）' | ' ' | '\n'));
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.ends_with('？') || trimmed.ends_with('?') {
+        return true;
+    }
+    const FOLLOW_UP_PHRASES: &[&str] = &[
+        "请告诉我",
+        "请说一下",
+        "请确认",
+        "请提供",
+        "你是想",
+        "请问你",
+    ];
+    FOLLOW_UP_PHRASES.iter().any(|p| trimmed.contains(p))
+}
+
+async fn trigger_capture(input: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+    input.write_all(b"{\"capture\":true}\n").await?;
+    input.flush().await?;
+    Ok(())
+}
+
 fn ready(word: Option<&str>) {
     println!(
         "麦克风已就绪，说“{}”开始对话。",
@@ -352,8 +380,17 @@ async fn esp32_dialogue(
                 event = read_event(output, &mut line) => event?,
                 reply = reply_to_voice(cfg, store, job, &mut playing_final) => {
                     pending = None;
-                    if let Err(error) = reply {
-                        tracing::warn!(%error, "语音回复未能播完");
+                    match reply {
+                        Ok(reply_text) if expects_follow_up(&reply_text) => {
+                            // Brief pause to avoid capturing speaker tail audio.
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            trigger_capture(input).await?;
+                            capturing = true;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "语音回复未能播完");
+                        }
                     }
                     continue;
                 }

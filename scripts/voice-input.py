@@ -10,6 +10,14 @@ from contextlib import contextmanager
 import io
 import json
 import os
+import select
+
+
+def stdin_ready():
+    try:
+        return bool(select.select([sys.stdin], [], [], 0)[0])
+    except (OSError, ValueError, io.UnsupportedOperation):
+        return False
 from pathlib import Path
 import re
 import secrets
@@ -386,6 +394,25 @@ def esp32_audio(config_path, recognizer, np, check, answer=False):
             try:
                 state = status()
                 consecutive_errors = 0
+                if not capturing and stdin_ready():
+                    ctrl_line = sys.stdin.readline(4096)
+                    if not ctrl_line:
+                        return
+                    if json.loads(ctrl_line).get("capture") is True:
+                        if state.get("on_demand_capture") is True:
+                            try:
+                                with request_device(
+                                    "/api/voice/listen",
+                                    {"boot_id": state["boot_id"], "wake": 0},
+                                ) as response:
+                                    capture_id = json.load(response)["capture"]
+                                announced = (state["boot_id"], capture_id)
+                                capturing = True
+                                continue
+                            except urllib.error.HTTPError as error:
+                                if error.code != 409:
+                                    raise
+                        emit("capture_end")
                 pending = (state["boot_id"], state["pending_wake"])
                 if pending[1] and pending != announced:
                     announced = pending

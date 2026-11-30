@@ -183,6 +183,70 @@ pub fn match_rule(text: &str) -> Option<(LocalIntent, Option<String>)> {
             }
         }
     }
+    if let Some(ha) = match_ha_rule(t) {
+        return Some(ha);
+    }
+    None
+}
+
+fn valid_ha_device(name: &str) -> Option<String> {
+    let name = name.trim();
+    let count = name.chars().count();
+    if count == 0 || count > 10 || name.chars().any(char::is_whitespace) {
+        return None;
+    }
+    const REJECT: &[&str] = &[
+        "怎么", "什么", "为什么", "为何", "帮我", "一下", "电脑", "网页", "软件", "应用", "文件",
+        "作业", "数学", "语文", "英语",
+    ];
+    if REJECT.iter().any(|w| name.contains(w)) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn match_ha_rule(t: &str) -> Option<(LocalIntent, Option<String>)> {
+    if let Some(rest) = t.strip_prefix("把") {
+        for (suffix, intent) in [
+            ("打开", LocalIntent::HaOn),
+            ("开启", LocalIntent::HaOn),
+            ("拉开", LocalIntent::HaOn),
+            ("关闭", LocalIntent::HaOff),
+            ("关掉", LocalIntent::HaOff),
+            ("关了", LocalIntent::HaOff),
+            ("拉上", LocalIntent::HaOff),
+        ] {
+            if let Some(device) = rest.strip_suffix(suffix).and_then(valid_ha_device) {
+                return Some((intent, Some(device)));
+            }
+        }
+    }
+    for (prefix, intent) in [
+        ("打开", LocalIntent::HaOn),
+        ("开启", LocalIntent::HaOn),
+        ("开一下", LocalIntent::HaOn),
+        ("拉开", LocalIntent::HaOn),
+        ("关闭", LocalIntent::HaOff),
+        ("关掉", LocalIntent::HaOff),
+        ("关一下", LocalIntent::HaOff),
+        ("拉上", LocalIntent::HaOff),
+    ] {
+        if let Some(device) = t.strip_prefix(prefix).and_then(valid_ha_device) {
+            return Some((intent, Some(device)));
+        }
+    }
+    if let Some(device) = t
+        .strip_prefix("查")
+        .and_then(|rest| rest.strip_suffix("状态"))
+        .and_then(valid_ha_device)
+    {
+        return Some((LocalIntent::HaStatus, Some(device)));
+    }
+    for suffix in ["状态", "开着吗", "开了吗"] {
+        if let Some(device) = t.strip_suffix(suffix).and_then(valid_ha_device) {
+            return Some((LocalIntent::HaStatus, Some(device)));
+        }
+    }
     None
 }
 
@@ -399,5 +463,33 @@ pub async fn route(text: &str) -> RouteDecision {
         reason: "local_llm_unrecognized".into(),
         raw_output: Some(raw),
         latency_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ha_rules_match_projector_and_keep_lamp_priority() {
+        assert_eq!(
+            match_rule("打开投影仪"),
+            Some((LocalIntent::HaOn, Some("投影仪".into())))
+        );
+        assert_eq!(
+            match_rule("关闭投影仪"),
+            Some((LocalIntent::HaOff, Some("投影仪".into())))
+        );
+        assert_eq!(
+            match_rule("把客厅窗帘拉上"),
+            Some((LocalIntent::HaOff, Some("客厅窗帘".into())))
+        );
+        assert_eq!(
+            match_rule("投影仪状态"),
+            Some((LocalIntent::HaStatus, Some("投影仪".into())))
+        );
+        assert_eq!(match_rule("打开台灯"), Some((LocalIntent::LampOn, None)));
+        assert_eq!(match_rule("台灯状态"), Some((LocalIntent::LampStatus, None)));
+        assert_eq!(match_rule("打开电脑帮我写作业"), None);
     }
 }

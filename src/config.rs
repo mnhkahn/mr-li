@@ -28,6 +28,7 @@ pub struct Config {
     pub trae_bin: String,
     pub cline_bin: String,
     pub cline_model: String,
+    pub openrouter_api_key: String,
     pub free_only: bool,
     pub direct_network: bool,
     pub homebridge_config: PathBuf,
@@ -158,6 +159,7 @@ impl Config {
             trae_bin: get("MR_LI_TRAE_BIN", "traecli"),
             cline_bin: get("MR_LI_CLINE_BIN", "cline"),
             cline_model: get("MR_LI_CLINE_MODEL", ""),
+            openrouter_api_key: get("OPENROUTER_API_KEY", ""),
             homebridge_config: PathBuf::from(get(
                 "MR_LI_HOMEBRIDGE_CONFIG",
                 &format!(
@@ -252,6 +254,7 @@ impl Config {
             trae_bin: "traecli".into(),
             cline_bin: "cline".into(),
             cline_model: String::new(),
+            openrouter_api_key: String::new(),
             free_only: true,
             direct_network: true,
             homebridge_config: std::env::temp_dir().join("mr-li-no-homebridge.json"),

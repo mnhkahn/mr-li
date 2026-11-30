@@ -49,6 +49,7 @@ pub fn default_model(agent: Kind) -> &'static str {
         Kind::Antigravity => "gemini-3.8-flash-high",
         Kind::Kilo => "kilo/kilo-auto/free",
         Kind::Trae | Kind::Cline => "auto",
+        Kind::OpenRouter => "openrouter/free",
     }
 }
 pub fn choice_id(agent: Kind, model: &str) -> String {
@@ -97,6 +98,7 @@ pub fn runtime_models(open: Option<&Value>, cline: Option<&Value>) -> Vec<FreeMo
                         Kind::Antigravity => "Gemini 3.8 Flash",
                         Kind::Trae => "免费账户默认模型",
                         Kind::OpenCode => "默认免费模型",
+                        Kind::OpenRouter => "Free (openrouter/free)",
                         _ => "自动选择免费模型",
                     }
                 ),
@@ -197,7 +199,7 @@ mod tests {
         for option in &options {
             parse_choice(&option.id)?;
         }
-        assert_eq!(runtime_models(None, None).len(), 5);
+        assert_eq!(runtime_models(None, None).len(), 6);
         let old = runtime_picker(&options, "opencode:opencode/free", "token", true);
         let refreshed = refresh_selection(&old, "kilo:kilo/kilo-auto/free")?;
         assert_eq!(

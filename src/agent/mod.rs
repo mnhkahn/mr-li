@@ -1,8 +1,10 @@
 //! Agent boundary: session IDs, cancellation and forms are independent of wire protocol.
+mod openrouter;
 mod rpc;
 use crate::{config::Config, opencode::OpenCode};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use openrouter::OpenRouterBackend;
 use rpc::Rpc;
 use serde_json::{Value, json};
 use std::{
@@ -25,14 +27,16 @@ pub enum Kind {
     Kilo,
     Trae,
     Cline,
+    OpenRouter,
 }
 impl Kind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::OpenCode,
         Self::Antigravity,
         Self::Kilo,
         Self::Trae,
         Self::Cline,
+        Self::OpenRouter,
     ];
     pub fn id(self) -> &'static str {
         match self {
@@ -41,6 +45,7 @@ impl Kind {
             Self::Kilo => "kilo",
             Self::Trae => "trae",
             Self::Cline => "cline",
+            Self::OpenRouter => "openrouter",
         }
     }
     pub fn name(self) -> &'static str {
@@ -50,6 +55,7 @@ impl Kind {
             Self::Kilo => "Kilo CLI",
             Self::Trae => "TRAE 国内版",
             Self::Cline => "Cline CLI",
+            Self::OpenRouter => "OpenRouter",
         }
     }
     pub fn parse(s: &str) -> Result<Self> {
@@ -63,6 +69,7 @@ impl Kind {
         match self {
             Self::OpenCode => "HTTP",
             Self::Trae => "app-server / stdio",
+            Self::OpenRouter => "HTTPS API",
             _ => "ACP / stdio",
         }
     }
@@ -96,12 +103,14 @@ struct Runtime {
 pub struct AgentHub {
     cfg: Arc<Config>,
     pub open: OpenCode,
+    openrouter: OpenRouterBackend,
     sessions: AsyncMutex<HashMap<String, Arc<Runtime>>>,
 }
 impl AgentHub {
     pub fn new(cfg: Arc<Config>) -> Result<Self> {
         Ok(Self {
             open: OpenCode::new(cfg.clone())?,
+            openrouter: OpenRouterBackend::new(cfg.clone()),
             cfg,
             sessions: Default::default(),
         })
@@ -113,9 +122,13 @@ impl AgentHub {
             Kind::Kilo => &self.cfg.kilo_bin,
             Kind::Trae => &self.cfg.trae_bin,
             Kind::Cline => &self.cfg.cline_bin,
+            Kind::OpenRouter => "",
         }
     }
     pub fn installed(&self, kind: Kind) -> bool {
+        if kind == Kind::OpenRouter {
+            return self.openrouter.configured();
+        }
         let binary = self.binary(kind);
         let executable = |path: std::path::PathBuf| {
             use std::os::unix::fs::PermissionsExt;
@@ -133,16 +146,18 @@ impl AgentHub {
         Kind::ALL
             .iter()
             .map(|k| {
-                format!(
-                    "{} · {} · {}",
-                    k.name(),
-                    k.transport(),
+                let status = if *k == Kind::OpenRouter {
                     if self.installed(*k) {
-                        "已找到程序（登录与额度待实际请求确认）"
+                        "已配置 OPENROUTER_API_KEY（固定使用 openrouter/free）"
                     } else {
-                        "未安装或路径不可用"
+                        "未配置 OPENROUTER_API_KEY"
                     }
-                )
+                } else if self.installed(*k) {
+                    "已找到程序（登录与额度待实际请求确认）"
+                } else {
+                    "未安装或路径不可用"
+                };
+                format!("{} · {} · {}", k.name(), k.transport(), status)
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -170,12 +185,14 @@ impl AgentHub {
                 command.env("CLINE_SESSION_BACKEND_MODE", "local");
             }
             Kind::OpenCode => bail!("OpenCode 使用独立 HTTP 服务"),
+            Kind::OpenRouter => bail!("OpenRouter 使用 HTTPS API"),
         }
         // Credentials are owned by the CLI login, never by the Feishu bridge.
         for key in [
             "XIAOLI_HA_TOKEN",
             "FEISHU_APP_SECRET",
             "OPENCODE_SERVER_PASSWORD",
+            "OPENROUTER_API_KEY",
             "CLINE_API_KEY",
             "GEMINI_API_KEY",
             "GOOGLE_API_KEY",
@@ -355,6 +372,10 @@ impl AgentHub {
         if kind == Kind::OpenCode {
             return self.open.create(selected).await;
         }
+        if kind == Kind::OpenRouter {
+            let raw = self.openrouter.create(selected).await?;
+            return Ok(qualified(Kind::OpenRouter, &raw));
+        }
         let (rpc, _) = self.launch(kind).await?;
         let result=if kind==Kind::Trae {
             rpc.request("thread/start",json!({"cwd":self.cfg.workspace,"modelProvider":"trae","approvalPolicy":"never","sandbox":"danger-full-access","config":self.trae_config()?}),CONTROL_TIMEOUT).await
@@ -450,8 +471,11 @@ impl AgentHub {
         Ok(runtime)
     }
     pub async fn validate_session(&self, id: &str) -> Result<()> {
-        if split(id)?.0 == Kind::OpenCode {
+        let (kind, raw) = split(id)?;
+        if kind == Kind::OpenCode {
             self.open.get(&format!("/api/session/{id}")).await?;
+        } else if kind == Kind::OpenRouter {
+            self.openrouter.validate(&raw).await?;
         } else {
             self.runtime(id).await?;
         }
@@ -478,7 +502,8 @@ impl AgentHub {
         files: &[Value],
         progress: Option<&mut ProgressObserver<'_>>,
     ) -> Result<String> {
-        if split(id)?.0 == Kind::OpenCode {
+        let (kind, raw) = split(id)?;
+        if kind == Kind::OpenCode {
             return match progress {
                 Some(observer) => {
                     self.open
@@ -487,6 +512,12 @@ impl AgentHub {
                 }
                 None => self.open.prompt_with_files(id, text, selected, files).await,
             };
+        }
+        if kind == Kind::OpenRouter {
+            return self
+                .openrouter
+                .prompt_with_progress(&raw, text, selected, files, progress)
+                .await;
         }
         let runtime = self.runtime(id).await?;
         ensure!(
@@ -532,8 +563,12 @@ impl AgentHub {
         }
     }
     pub async fn abort(&self, id: &str) -> Result<()> {
-        if split(id)?.0 == Kind::OpenCode {
+        let (kind, raw) = split(id)?;
+        if kind == Kind::OpenCode {
             return self.open.abort(id).await;
+        }
+        if kind == Kind::OpenRouter {
+            return self.openrouter.abort(&raw).await;
         }
         let runtime = self.sessions.lock().await.get(id).cloned();
         if let Some(runtime) = runtime {

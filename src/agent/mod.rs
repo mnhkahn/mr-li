@@ -267,15 +267,7 @@ impl AgentHub {
         Ok((rpc, init))
     }
     fn mcp_servers(&self) -> Result<Value> {
-        let mut servers = Vec::new();
-        if !self.cfg.tablet_public_url.is_empty() {
-            servers.push(json!({"name":"homework","command":std::env::current_exe()?,"args":["tablet-mcp"],"env":[{"name":"MR_LI_DATA_DIR","value":std::fs::canonicalize(&self.cfg.data_dir)?},{"name":"MR_LI_TABLET_LISTEN","value":self.cfg.tablet_listen}]}));
-        }
-        if let Some(ha) = &self.cfg.home_assistant {
-            servers.push(ha.mcp_acp()?)
-        }
-        servers.push(crate::builtin::mcp_acp(&self.cfg)?);
-        Ok(json!(servers))
+        mcp_servers_for(&self.cfg)
     }
     fn cline_mcp_settings(&self) -> Result<std::path::PathBuf> {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
@@ -688,6 +680,18 @@ impl AgentHub {
             Ok(0)
         }
     }
+}
+
+pub(super) fn mcp_servers_for(cfg: &Config) -> Result<Value> {
+    let mut servers = Vec::new();
+    if !cfg.tablet_public_url.is_empty() {
+        servers.push(json!({"name":"homework","command":std::env::current_exe()?,"args":["tablet-mcp"],"env":[{"name":"MR_LI_DATA_DIR","value":std::fs::canonicalize(&cfg.data_dir)?},{"name":"MR_LI_TABLET_LISTEN","value":cfg.tablet_listen}]}));
+    }
+    if let Some(ha) = &cfg.home_assistant {
+        servers.push(ha.mcp_acp()?)
+    }
+    servers.push(crate::builtin::mcp_acp(cfg)?);
+    Ok(json!(servers))
 }
 
 fn cline_choice(catalog: &Value, session: &Value, preferred: &str) -> Result<String> {

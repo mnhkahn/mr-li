@@ -16,7 +16,6 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 ALLOWED = {'bin', 'scripts', 'resource', 'models', 'README.md', '.env.example', 'opencode.example.json'}
 MANIFEST = 'release.json'
-START_MESSAGE = '开始升级。'
 FAILED_BACKOFF_SECONDS = (600, 1800, 3600)
 
 
@@ -56,18 +55,53 @@ def record_failed_revision(state, revision, error, now=None):
     attempts += 1
     delay = FAILED_BACKOFF_SECONDS[min(attempts - 1, len(FAILED_BACKOFF_SECONDS) - 1)]
     now = time.time() if now is None else now
-    write_private(path, json.dumps({
+    write_json(path, {
         'revision': revision,
         'attempts': attempts,
         'next_retry_at': now + delay,
         'error': str(error)[:400],
-    }, indent=2) + '\n')
+    })
+    return attempts
 
 
 def clear_failed_revision(state):
     path = failed_deploy_path(state)
     if path.exists():
         path.unlink()
+
+
+def failure_message(error):
+    # Spoken text must be short and in Chinese; full details stay in the log and failed-deploy.json.
+    if isinstance(error, subprocess.CalledProcessError):
+        command = ' '.join(str(x) for x in (error.cmd if isinstance(error.cmd, (list, tuple)) else [error.cmd]))
+        if 'build-release' in command:
+            reason = '构建或测试没有通过'
+        elif 'launchctl' in command:
+            reason = '服务重启失败'
+        elif command.endswith(' check'):
+            reason = '新版本配置检查没有通过'
+        else:
+            reason = '命令执行失败'
+    elif isinstance(error, subprocess.TimeoutExpired):
+        reason = '操作超时'
+    elif 'health check' in str(error):
+        reason = '新服务启动后健康检查没有通过，已恢复旧版本'
+    else:
+        reason = '安装包校验或文件替换出错'
+    return '升级失败：' + reason + '，详情见部署日志。'
+
+
+def fail_revision(root, state, revision, error):
+    attempts = record_failed_revision(state, revision, error)
+    # Speak the failure once per revision; backoff retries stay silent.
+    if attempts != 1:
+        return
+    try:
+        speak(root, failure_message(error), timeout=60)
+    except Exception as speak_error:
+        print('Failure announcement failed: ' + str(speak_error), flush=True)
+
+
 SKIP_MESSAGE = '程序内容与当前版本相同，本次已跳过升级。'
 
 
@@ -296,13 +330,13 @@ def remote_package(root, config):
     if config.get('pose'):
         build_env['MR_LI_BUILD_POSE'] = '1'
     try:
-        speak(root, START_MESSAGE, timeout=60)
-    except (subprocess.SubprocessError, OSError) as error:
-        print('Start announcement failed: ' + str(error), flush=True)
-    run(['/bin/bash', source / 'scripts/build-release.sh'], cwd=source, env=build_env)
-    platform = output(['uname', '-s']) + '-' + output(['uname', '-m'])
-    package = source / 'dist' / ('mr-li-' + platform)
-    validate(package)
+        run(['/bin/bash', source / 'scripts/build-release.sh'], cwd=source, env=build_env)
+        platform = output(['uname', '-s']) + '-' + output(['uname', '-m'])
+        package = source / 'dist' / ('mr-li-' + platform)
+        validate(package)
+    except Exception as error:
+        fail_revision(root, state, revision, error)
+        raise
     return package
 
 
@@ -334,7 +368,7 @@ def once(root, package=None, *, github_only=False, local_only=False):
                 try:
                     deploy(root, package, config['domain'], data_dir)
                 except Exception as error:
-                    record_failed_revision(state, revision, error)
+                    fail_revision(root, state, revision, error)
                     raise
                 clear_failed_revision(state)
 

@@ -176,7 +176,7 @@ class DeploymentTests(unittest.TestCase):
 
         def fake_build(args, **kwargs):
             if str(args[0]) == '/bin/bash':
-                self.assertEqual((self.root / '.data/utterances').read_text().strip(), auto.START_MESSAGE)
+                self.assertFalse((self.root / '.data/utterances').exists())
                 self.assertEqual(kwargs['cwd'], remote)
                 self.assertEqual(auto.output(['git', '-C', remote, 'rev-parse', 'HEAD']), revision)
                 auto.shutil.copytree(self.package, built)
@@ -189,16 +189,32 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(auto.validate(built)['revision'], revision)
         self.assertEqual(self.old_binary.read_text(), 'old executable')
 
-    def test_start_announcement_failure_still_attempts_build(self):
+    def test_build_failure_is_announced_once_and_never_says_start(self):
         _, config = self.prepare_remote(self.value['revision'])
         (self.source / 'scripts').mkdir()
         (self.source / 'scripts/build-release.sh').write_text('exit 1\n')
         self.git('add', '.')
         self.git('commit', '-qm', 'failing build')
-        with patch.object(auto, 'speak', side_effect=OSError('speaker unavailable')) as speak:
+        with patch.object(auto, 'speak') as speak:
             with self.assertRaisesRegex(subprocess.CalledProcessError, 'build-release.sh'):
                 auto.remote_package(self.root, config)
-            speak.assert_called_once_with(self.root, auto.START_MESSAGE, timeout=60)
+            speak.assert_called_once()
+            text = speak.call_args[0][1]
+            self.assertTrue(text.startswith('升级失败：'))
+            self.assertNotIn('开始', text)
+            # Within the cooldown the same revision is skipped silently.
+            self.assertIsNone(auto.remote_package(self.root, config))
+            speak.assert_called_once()
+
+    def test_failure_announcement_error_does_not_hide_build_failure(self):
+        _, config = self.prepare_remote(self.value['revision'])
+        (self.source / 'scripts').mkdir()
+        (self.source / 'scripts/build-release.sh').write_text('exit 1\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'failing build')
+        with patch.object(auto, 'speak', side_effect=OSError('speaker unavailable')):
+            with self.assertRaisesRegex(subprocess.CalledProcessError, 'build-release.sh'):
+                auto.remote_package(self.root, config)
 
     def test_github_behind_local_does_not_downgrade(self):
         (self.source / 'file').write_text('two')

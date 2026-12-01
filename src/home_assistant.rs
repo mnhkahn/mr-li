@@ -17,6 +17,7 @@ pub struct Settings {
     url: reqwest::Url,
     token: String,
     pub env_file: PathBuf,
+    sync_command: Option<String>,
 }
 impl Settings {
     pub fn from_settings(
@@ -64,6 +65,8 @@ impl Settings {
             url,
             token: token.trim().into(),
             env_file,
+            sync_command: Some(get("MR_LI_HA_SYNC_COMMAND", "").trim().to_string())
+                .filter(|s| !s.is_empty()),
         }))
     }
     pub fn load() -> Result<Option<Self>> {
@@ -144,8 +147,9 @@ impl Settings {
 
     pub async fn run(&self, name: &str, args: Value) -> Result<Value> {
         let control = name == "ha_control";
+        let limit = if name == "ha_reload" { 150 } else { 25 };
         let mut result =
-            tokio::time::timeout(Duration::from_secs(25), self.execute(name, args, false))
+            tokio::time::timeout(Duration::from_secs(limit), self.execute(name, args, false))
                 .await
                 .map_err(|_| {
                     anyhow::anyhow!(if control {
@@ -176,13 +180,14 @@ impl Settings {
     }
     async fn execute(&self, name: &str, args: Value, hardware_only: bool) -> Result<Value> {
         ensure!(
-            matches!(name, "ha_devices" | "ha_commands" | "ha_control"),
+            matches!(name, "ha_devices" | "ha_commands" | "ha_control" | "ha_reload"),
             "未知 HA 工具"
         );
         let control = name == "ha_control";
         let keys = match name {
             "ha_devices" => vec!["query"],
             "ha_commands" => vec!["entity_id", "device_id"],
+            "ha_reload" => vec!["entity_id", "entry_id"],
             _ => vec!["entity_id", "command", "data"],
         };
         ensure!(
@@ -210,6 +215,31 @@ impl Settings {
                 identifier(entity) && identifier(args["command"].as_str().unwrap_or("")),
                 "entity_id 和 command 必须是准确的 domain.name"
             )
+        }
+        if name == "ha_reload" {
+            let entry = args["entry_id"].as_str().unwrap_or("");
+            ensure!(
+                entity.is_empty() != entry.is_empty(),
+                "请提供 entity_id 或 entry_id 中的一项"
+            );
+            ensure!(
+                entity.is_empty() || identifier(entity),
+                "entity_id 必须是准确的 domain.name"
+            );
+            ensure!(
+                entry.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                "entry_id 格式错误"
+            );
+            let sync = match &self.sync_command {
+                Some(cmd) => Some(sync_toolbox(cmd).await?),
+                None => None,
+            };
+            let mut conn = Connection::open(self).await?;
+            let mut result = reload_entry(&mut conn, entity, entry, sync.as_ref()).await?;
+            if let Some(sync) = sync {
+                result["toolbox_sync"] = sync.summary;
+            }
+            return Ok(result);
         }
         let mut conn = Connection::open(self).await?;
         let states = conn.call("get_states", json!({})).await?;
@@ -735,11 +765,96 @@ async fn control_entity(conn: &mut Connection, args: &Value, states: &[Value]) -
     Ok(result)
 }
 
+struct Sync {
+    packages_changed: bool,
+    component_changed: bool,
+    summary: Value,
+}
+/// 运行配置的同步命令（拉取 esp32-toolbox 并部署到 HA 配置目录），解析最后的 SYNC 结果行。
+async fn sync_toolbox(command: &str) -> Result<Sync> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("同步 esp32-toolbox 超时，未重新加载 HA")?
+    .context("无法运行同步命令")?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    ensure!(output.status.success(), "同步 esp32-toolbox 失败，未重新加载 HA");
+    let line = text
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("SYNC "))
+        .context("同步命令没有返回结果，未重新加载 HA")?;
+    let flag = |key: &str| line.contains(&format!("{key}=1"));
+    let log: Vec<&str> = text.lines().filter(|l| !l.starts_with("SYNC ")).collect();
+    Ok(Sync {
+        packages_changed: flag("packages_changed"),
+        component_changed: flag("component_changed"),
+        summary: json!({"log": log.join("\n").chars().take(2000).collect::<String>()}),
+    })
+}
+async fn reload_entry(
+    conn: &mut Connection,
+    entity: &str,
+    entry: &str,
+    sync: Option<&Sync>,
+) -> Result<Value> {
+    if let Some(sync) = sync {
+        if sync.component_changed {
+            // 自定义集成的 Python 代码变化后，只有重启 HA 才会加载新模块。
+            conn.call(
+                "call_service",
+                json!({"domain":"homeassistant","service":"restart","service_data":{}}),
+            )
+            .await?;
+            return Ok(json!({"accepted":true,"command":"homeassistant.restart","reason":"自定义集成代码已更新，HA 正在重启"}));
+        }
+        if sync.packages_changed {
+            conn.call(
+                "call_service",
+                json!({"domain":"homeassistant","service":"reload_all","service_data":{}}),
+            )
+            .await?;
+        }
+    }
+
+    let entry_id = if entry.is_empty() {
+        let entities = conn.call("config/entity_registry/list", json!({})).await?;
+        entities
+            .as_array()
+            .and_then(|list| list.iter().find(|e| e["entity_id"] == entity))
+            .and_then(|e| e["config_entry_id"].as_str())
+            .context("该实体没有关联的集成配置项，无法重新加载")?
+            .to_string()
+    } else {
+        let entries = conn.call("config_entries/get", json!({})).await?;
+        ensure!(
+            entries
+                .as_array()
+                .is_some_and(|list| list.iter().any(|e| e["entry_id"] == entry)),
+            "未找到该集成配置项"
+        );
+        entry.to_string()
+    };
+    conn.call(
+        "call_service",
+        json!({"domain":"homeassistant","service":"reload_config_entry","service_data":{"entry_id":entry_id}}),
+    )
+    .await?;
+    Ok(json!({"accepted":true,"entry_id":entry_id,"command":"homeassistant.reload_config_entry"}))
+}
+
 pub fn tools() -> Value {
     json!([
      {"name":"ha_devices","description":"查询 Home Assistant 物理设备、房间、类型、关联实体、状态与属性。query 按名称/类型/房间/ID 筛选；控制前先查准确实体。","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
      {"name":"ha_commands","description":"查询指定实体或物理设备的实际可用操作和参数。entity_id/device_id 二选一。只读传感器没有操作；不要编造命令。","inputSchema":{"type":"object","properties":{"entity_id":{"type":"string"},"device_id":{"type":"string"}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
-     {"name":"ha_control","description":"按用户要求控制一个准确的 HA 实体。先用 ha_devices/ha_commands 查实体、命令和参数；有歧义先澄清。accepted 只表示 HA 接受，observed_state 是即时回读，不能证明物理动作。超时/断线结果未知时不要自动重试。","inputSchema":{"type":"object","properties":{"entity_id":{"type":"string"},"command":{"type":"string","description":"实际返回的 domain.service"},"data":{"type":"object","description":"仅操作参数，不允许 target/entity_id/device_id/area_id/label_id"}},"required":["entity_id","command"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true}}
+     {"name":"ha_control","description":"按用户要求控制一个准确的 HA 实体。先用 ha_devices/ha_commands 查实体、命令和参数；有歧义先澄清。accepted 只表示 HA 接受，observed_state 是即时回读，不能证明物理动作。超时/断线结果未知时不要自动重试。","inputSchema":{"type":"object","properties":{"entity_id":{"type":"string"},"command":{"type":"string","description":"实际返回的 domain.service"},"data":{"type":"object","description":"仅操作参数，不允许 target/entity_id/device_id/area_id/label_id"}},"required":["entity_id","command"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true}},
+     {"name":"ha_reload","description":"重新加载 HA 设备所属的集成配置项（homeassistant.reload_config_entry）。设备离线或实体不可用时使用。entity_id/entry_id 二选一；entity_id 会自动解析所属集成。会短暂中断该集成下所有设备，只在用户要求或确认设备异常时调用，不要自动重试。","inputSchema":{"type":"object","properties":{"entity_id":{"type":"string"},"entry_id":{"type":"string"}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true}}
     ])
 }
 pub async fn rpc(settings: &Settings, r: &Value) -> Value {

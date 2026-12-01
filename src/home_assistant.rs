@@ -1623,7 +1623,7 @@ pub(crate) mod tests {
     async fn mcp_exposes_tools_and_returns_service_response() -> Result<()> {
         let (c, s, h) = server(fixture()).await;
         let v = rpc(&c, &json!({"id":1,"method":"tools/list"})).await;
-        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 3);
+        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 4);
         assert!(!v.to_string().contains("private-token"));
         let v=rpc(&c,&json!({"id":2,"method":"tools/call","params":{"name":"ha_control","arguments":{"entity_id":"light.living","command":"custom.set_level","data":{"level":5}}}})).await;
         assert_eq!(v["result"]["isError"], false);

@@ -31,6 +31,9 @@ use anyhow::{Context, Result};
 use std::sync::Arc;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    // openrouter-rs brings in aws-lc-rs next to our ring-based rustls, so rustls can no
+    // longer pick a default provider; the Feishu WebSocket would panic on connect.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(

@@ -30,6 +30,29 @@ class AppProtocolTests(unittest.TestCase):
         for value in ({}, {'appList': 'bad'}, {'appList': [{'appName':'X','packageName':'a; command'}]}):
             with self.assertRaises(ValueError): api.parse_apps(json.dumps(value))
 
+    def test_spoken_alias_resolves_to_store_app_name(self):
+        apps = api.parse_apps(json.dumps({'appList': [
+            {'appName': '云视听极光', 'packageName': 'com.ktcp.tvvideo'},
+            {'appName': '云视听小电视', 'packageName': 'com.xiaodianshi.tv.yst'},
+            {'appName': '银河奇异果', 'packageName': 'com.gitvjimi.video'}]}))
+        self.assertEqual(api.resolve_app(apps, '腾讯视频')['package'], 'com.ktcp.tvvideo')
+        self.assertEqual(api.resolve_app(apps, 'B站')['package'], 'com.xiaodianshi.tv.yst')
+        self.assertEqual(api.resolve_app(apps, 'bilibili')['package'], 'com.xiaodianshi.tv.yst')
+        self.assertEqual(api.resolve_app(apps, '爱奇艺')['package'], 'com.gitvjimi.video')
+
+    def test_exact_match_wins_over_alias(self):
+        apps = api.parse_apps(json.dumps({'appList': [
+            {'appName': '云视听极光', 'packageName': 'com.ktcp.tvvideo'},
+            {'appName': '爱奇艺TV', 'packageName': 'com.qiyi.tv'}]}))
+        self.assertEqual(api.resolve_app(apps, '爱奇艺TV')['package'], 'com.qiyi.tv')
+
+    def test_alias_target_uninstalled_reports_store_name(self):
+        apps = api.parse_apps(json.dumps({'appList': [
+            {'appName': '云视听小电视', 'packageName': 'com.xiaodianshi.tv.yst'}]}))
+        with self.assertRaises(ValueError) as ctx:
+            api.resolve_app(apps, '腾讯视频')
+        self.assertIn('云视听极光', str(ctx.exception))
+
     def test_launch_protocol_not_remote_key_mode(self):
         packet = json.loads(api.launch_packet('com.xiaodianshi.tv.yst'))
         self.assertEqual(packet['action'], 20000)

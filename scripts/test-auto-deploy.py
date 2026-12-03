@@ -125,7 +125,7 @@ class DeploymentTests(unittest.TestCase):
         auto.write_json(self.state / 'config.json', {'domain': 'test/501'})
         incoming = self.state / 'incoming'
         self.package.rename(incoming)
-        with patch.object(auto, 'remote_package', return_value=None) as remote:
+        with patch.object(auto, 'remote_package', return_value=(None, None)) as remote:
             auto.once(self.root, github_only=True)
             remote.assert_called_once()
         self.assertTrue(incoming.is_dir())
@@ -153,7 +153,7 @@ class DeploymentTests(unittest.TestCase):
 
     def test_same_github_commit_does_not_build(self):
         _, config = self.prepare_remote(self.value['revision'])
-        self.assertIsNone(auto.remote_package(self.root, config))
+        self.assertEqual(auto.remote_package(self.root, config), (None, self.value['revision']))
 
     def test_unchanged_github_polls_are_silent(self):
         _, config = self.prepare_remote(self.value['revision'])
@@ -185,7 +185,7 @@ class DeploymentTests(unittest.TestCase):
             return original_run(args, **kwargs)
 
         with patch.object(auto, 'run', side_effect=fake_build):
-            self.assertEqual(auto.remote_package(self.root, config), built)
+            self.assertEqual(auto.remote_package(self.root, config), (built, revision))
         self.assertEqual(auto.validate(built)['revision'], revision)
         self.assertEqual(self.old_binary.read_text(), 'old executable')
 
@@ -203,7 +203,7 @@ class DeploymentTests(unittest.TestCase):
             self.assertTrue(text.startswith('升级失败：'))
             self.assertNotIn('开始', text)
             # Within the cooldown the same revision is skipped silently.
-            self.assertIsNone(auto.remote_package(self.root, config))
+            self.assertEqual(auto.remote_package(self.root, config), (None, None))
             speak.assert_called_once()
 
     def test_failure_announcement_error_does_not_hide_build_failure(self):
@@ -222,7 +222,7 @@ class DeploymentTests(unittest.TestCase):
         second = self.git('rev-parse', 'HEAD')
         remote, config = self.prepare_remote(second)
         self.git('reset', '--hard', self.value['revision'])
-        self.assertIsNone(auto.remote_package(self.root, config))
+        self.assertEqual(auto.remote_package(self.root, config), (None, None))
         self.assertEqual(auto.output(['git', '-C', remote, 'rev-parse', 'HEAD']), second)
 
     def test_local_file_change_requires_redeploy_even_same_manifest(self):
@@ -270,6 +270,112 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn('$(touch /tmp/not-executed)', text)
         self.assertNotIn('\n', text)
         self.assertLess(len(text), 500)
+
+    def make_ha_component(self, base, name='xgimi_apps', version='one'):
+        component = base / name
+        component.mkdir(parents=True)
+        (component / 'manifest.json').write_text(json.dumps({'domain': name}))
+        (component / 'api.py').write_text('# ' + version + '\n')
+        return component
+
+    def fake_launchctl(self):
+        # Real commands pass through; only launchctl is stubbed so tests never touch the host.
+        real_run = auto.run
+
+        def fake_run(args, **kwargs):
+            if str(args[0]) == '/bin/launchctl':
+                return None
+            return real_run(args, **kwargs)
+
+        return patch.object(auto, 'run', side_effect=fake_run)
+
+    def ha_setup(self):
+        self.make_ha_component(self.source / 'hardware/home-assistant/custom_components', version='one')
+        ha_config = self.base / 'ha-config'
+        self.make_ha_component(ha_config / 'custom_components', version='old')
+        (self.root / '.env').write_text('XIAOLI_HA_URL=http://127.0.0.1:8123\nXIAOLI_HA_TOKEN=token\n')
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'add ha component')
+        config = {'domain': 'test/501', 'branch': 'main',
+                  'ha_config_dir': str(ha_config), 'data_dir': str(self.root / '.data')}
+        return ha_config, config
+
+    def test_ha_component_sync_updates_and_restarts_once(self):
+        ha_config, config = self.ha_setup()
+        revision = self.git('rev-parse', 'HEAD')
+        target = ha_config / 'custom_components/xgimi_apps'
+        with self.fake_launchctl(), patch.object(auto, 'restart_home_assistant') as kick, \
+             patch.object(auto, 'ha_healthy', return_value=True):
+            self.assertEqual(auto.sync_home_assistant(self.root, self.source, config, revision), ['xgimi_apps'])
+            self.assertEqual((target / 'api.py').read_text(), '# one\n')
+            self.assertEqual(kick.call_count, 1)
+            self.assertIsNone(auto.sync_home_assistant(self.root, self.source, config, revision))
+        self.assertEqual(kick.call_count, 1)
+        self.assertFalse((self.state / 'failed-ha-sync.json').exists())
+
+    def test_ha_sync_ignores_components_absent_from_ha(self):
+        _, config = self.ha_setup()
+        (self.source / 'hardware/home-assistant/custom_components/xgimi_apps/api.py').write_text('# old\n')
+        self.make_ha_component(self.source / 'hardware/home-assistant/custom_components', name='brand_new')
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'brand new component')
+        with self.fake_launchctl(), patch.object(auto, 'restart_home_assistant') as kick, \
+             patch.object(auto, 'ha_healthy', return_value=True):
+            self.assertIsNone(auto.sync_home_assistant(self.root, self.source, config, self.git('rev-parse', 'HEAD')))
+        self.assertFalse((self.base / 'ha-config/custom_components/brand_new').exists())
+        kick.assert_not_called()
+
+    def test_ha_sync_failure_rolls_back_and_backs_off(self):
+        ha_config, config = self.ha_setup()
+        revision = self.git('rev-parse', 'HEAD')
+        target = ha_config / 'custom_components/xgimi_apps'
+        with self.fake_launchctl(), patch.object(auto, 'restart_home_assistant') as kick, \
+             patch.object(auto, 'ha_healthy', return_value=False):
+            with self.assertRaisesRegex(RuntimeError, 'healthy'):
+                auto.sync_home_assistant(self.root, self.source, config, revision)
+        self.assertEqual((target / 'api.py').read_text(), '# old\n')
+        self.assertEqual(kick.call_count, 2)
+        self.assertTrue((self.state / 'failed-ha-sync.json').exists())
+        with self.fake_launchctl(), patch.object(auto, 'restart_home_assistant') as kick, \
+             patch.object(auto, 'ha_healthy', return_value=True):
+            self.assertIsNone(auto.sync_home_assistant(self.root, self.source, config, revision))
+        self.assertEqual((target / 'api.py').read_text(), '# old\n')
+        kick.assert_not_called()
+
+    def test_ha_sync_skipped_while_lock_busy(self):
+        _, config = self.ha_setup()
+        lock_path = self.root / '.data' / 'ha-restart.lock'
+        with lock_path.open('a') as lock:
+            auto.fcntl.flock(lock, auto.fcntl.LOCK_EX | auto.fcntl.LOCK_NB)
+            with self.fake_launchctl(), patch.object(auto, 'restart_home_assistant') as kick, \
+                 patch.object(auto, 'ha_healthy', return_value=True):
+                self.assertIsNone(auto.sync_home_assistant(self.root, self.source, config, self.git('rev-parse', 'HEAD')))
+        kick.assert_not_called()
+
+    def test_unchanged_tick_still_syncs_ha_components(self):
+        ha_config, _ = self.ha_setup()
+        revision = self.git('rev-parse', 'HEAD')
+        remote, base = self.prepare_remote(revision)
+        auto.write_json(self.state / 'config.json',
+                        dict(base, domain='test/501', ha_config_dir=str(ha_config),
+                             data_dir=str(self.root / '.data')))
+        with patch.object(auto, 'restart') as restart, patch.object(auto, 'healthy'), \
+             self.fake_launchctl(), patch.object(auto, 'restart_home_assistant') as kick, \
+             patch.object(auto, 'ha_healthy', return_value=True):
+            auto.once(self.root)
+            restart.assert_not_called()
+        self.assertEqual((ha_config / 'custom_components/xgimi_apps/api.py').read_text(), '# one\n')
+        self.assertEqual(kick.call_count, 1)
+
+    def test_ha_sync_disabled_without_ha_config(self):
+        self.make_ha_component(self.source / 'hardware/home-assistant/custom_components')
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'ha component only')
+        with patch.object(auto, 'run') as run_mock:
+            self.assertIsNone(auto.sync_home_assistant(self.root, self.source,
+                                                       {'domain': 'test/501', 'data_dir': str(self.root / '.data')},
+                                                       self.git('rev-parse', 'HEAD')))
+        run_mock.assert_not_called()
 
 
 if __name__ == '__main__':

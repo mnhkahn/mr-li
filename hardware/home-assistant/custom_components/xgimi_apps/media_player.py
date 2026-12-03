@@ -7,6 +7,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from . import DOMAIN
+from .api import APP_ALIASES
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -54,7 +55,7 @@ class ProjectorControl(CoordinatorEntity, MediaPlayerEntity):
     @property
     def extra_state_attributes(self):
         return {'apps': self.coordinator.data or [], 'last_requested_app': self.coordinator.last_requested,
-                'launch_confirmed': False}
+                'launch_confirmed': False, 'aliases': APP_ALIASES}
 
     async def async_added_to_hass(self):
         await super().async_added_to_hass()

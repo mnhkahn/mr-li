@@ -31,6 +31,12 @@ response_variable: installed_apps
 `xgimi_apps.open_app` 接受已安装应用的准确名称、下拉标签或包名。相同名称出现多次时，
 请使用包名或带包名的标签。重复打开同一个 APP 可以再次调用服务。
 
+常见口语名称自动映射到商店上架名（精确匹配优先于别名）：腾讯视频/腾讯 → 云视听极光、
+哔哩哔哩/B站/bilibili → 云视听小电视、爱奇艺 → 银河奇异果、优酷 → CIBN酷喵、
+咪咕/咪咕视频 → 咪视界、央视频 → 央视频TV、酷狗 → 酷狗音乐极米定制版、芒果 → 芒果TV。
+完整映射表同时暴露在 select 和 media_player 实体的 `aliases` 属性中；别名指向的应用
+未安装时按上架名报错。
+
 ```yaml
 action: xgimi_apps.open_app
 data:
@@ -50,8 +56,12 @@ ESP32 专用协议。
 python3 -m unittest discover -s hardware/home-assistant/tests -v
 ```
 
-测试覆盖原始/URL 编码 JSON、重复应用名、非法目录与包名，以及 mode 7/type 1 启动
-报文，避免误用现有遥控器 mode 5 按键协议。
+测试覆盖原始/URL 编码 JSON、重复应用名、非法目录与包名、口语别名解析，以及 mode 7/type 1
+启动报文，避免误用现有遥控器 mode 5 按键协议。
+
+首次安装仍需把 `custom_components/` 手工复制到 HA 配置目录并重启 HA。之后 Mac mini 的
+auto-deploy 每分钟从 GitHub 提交自动同步本目录里**已安装**的组件：文件变化时备份替换、
+重启 HA 并做健康检查，失败自动回滚；与 `ha_reload` 工具共用文件锁，不会同时修改。
 
 协议参考：[homebridge-xgimi-tv](https://github.com/fantasytu/homebridge-xgimi-tv) 的应用
 输入实现。该协议因机型和固件而异，软件发送结果不能代替投影画面的现场确认。

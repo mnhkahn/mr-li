@@ -17,6 +17,7 @@ pub struct Settings {
     url: reqwest::Url,
     token: String,
     pub env_file: PathBuf,
+    data_dir: PathBuf,
     sync_command: Option<String>,
 }
 impl Settings {
@@ -61,10 +62,16 @@ impl Settings {
         } else {
             std::env::current_dir()?.join(env_file)
         };
+        // 相对数据目录以服务根目录（.env 所在目录）为基准，ha-mcp 子进程不依赖 cwd。
+        let mut data_dir = PathBuf::from(get("MR_LI_DATA_DIR", ".data"));
+        if data_dir.is_relative() {
+            data_dir = env_file.parent().unwrap_or(&env_file).join(data_dir);
+        }
         Ok(Some(Self {
             url,
             token: token.trim().into(),
             env_file,
+            data_dir,
             sync_command: Some(get("MR_LI_HA_SYNC_COMMAND", "").trim().to_string())
                 .filter(|s| !s.is_empty()),
         }))
@@ -91,12 +98,12 @@ impl Settings {
     }
     pub fn mcp_acp(&self) -> Result<Value> {
         Ok(
-            json!({"name":"home_assistant","command":std::env::current_exe()?,"args":["ha-mcp"],"env":[{"name":"MR_LI_ENV","value":self.env_file}]}),
+            json!({"name":"home_assistant","command":std::env::current_exe()?,"args":["ha-mcp"],"env":[{"name":"MR_LI_ENV","value":self.env_file},{"name":"MR_LI_DATA_DIR","value":self.data_dir}]}),
         )
     }
     pub fn mcp_local(&self) -> Result<Value> {
         Ok(
-            json!({"type":"local","command":[std::env::current_exe()?,"ha-mcp"],"environment":{"MR_LI_ENV":self.env_file},"disabled":false,"timeout":{"startup":20000}}),
+            json!({"type":"local","command":[std::env::current_exe()?,"ha-mcp"],"environment":{"MR_LI_ENV":self.env_file,"MR_LI_DATA_DIR":self.data_dir},"disabled":false,"timeout":{"startup":20000}}),
         )
     }
     pub async fn maintain(&self, oc: &crate::opencode::OpenCode) {
@@ -135,8 +142,27 @@ impl Settings {
         }
         Ok(())
     }
-    pub(crate) async fn states(&self) -> Result<Vec<Value>> {
-        tokio::time::timeout(Duration::from_secs(5), async {
+    /// 与 auto-deploy 的 HA 组件同步共享的文件锁；释放由关闭文件完成。
+    async fn maintenance_lock(&self, max_wait_seconds: u64) -> Result<std::fs::File> {
+        std::fs::create_dir_all(&self.data_dir)
+            .with_context(|| format!("无法创建数据目录 {}", self.data_dir.display()))?;
+        let path = self.data_dir.join("ha-restart.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("无法打开 HA 维护锁 {}", path.display()))?;
+        for _ in 0..max_wait_seconds {
+            if fs2::FileExt::try_lock_exclusive(&file).is_ok() {
+                return Ok(file);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        bail!("HA 维护锁被占用（可能有组件同步进行中），请稍后重试")
+    }
+
+    pub(crate) async fn states(&self) -> Result<Vec<Value>> {        tokio::time::timeout(Duration::from_secs(5), async {
             let mut conn = Connection::open(self).await?;
             let states = conn.call("get_states", json!({})).await?;
             Ok(serde_json::from_value(states)?)
@@ -230,6 +256,8 @@ impl Settings {
                 entry.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
                 "entry_id 格式错误"
             );
+            // auto-deploy 的 HA 组件同步共用这把锁，避免同时换组件、重启 HA。
+            let _maintenance = self.maintenance_lock(60).await?;
             let sync = match &self.sync_command {
                 Some(cmd) => Some(sync_toolbox(cmd).await?),
                 None => None,

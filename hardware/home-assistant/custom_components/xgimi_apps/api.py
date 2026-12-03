@@ -8,6 +8,22 @@ from urllib.parse import unquote
 LIST_PATH = '/data/data/com.xgimi.vcontrol/app_appDatas/list'
 PACKAGE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+')
 
+# 口语别名 → 应用商店上架名（keys 已归一化：去空白、小写）。
+APP_ALIASES = {
+    '腾讯视频': '云视听极光',
+    '腾讯': '云视听极光',
+    '哔哩哔哩': '云视听小电视',
+    'b站': '云视听小电视',
+    'bilibili': '云视听小电视',
+    '爱奇艺': '银河奇异果',
+    '优酷': 'CIBN酷喵',
+    '咪咕视频': '咪视界',
+    '咪咕': '咪视界',
+    '央视频': '央视频TV',
+    '酷狗': '酷狗音乐极米定制版',
+    '芒果': '芒果TV',
+}
+
 
 def parse_apps(text):
     # Some firmware returns URL-encoded JSON, others return JSON directly.
@@ -33,6 +49,13 @@ def parse_apps(text):
 
 def resolve_app(apps, requested):
     matches = [a for a in apps if requested in (a['package'], a['name'], a['label'])]
+    if not matches:
+        # 口语名称与商店上架名不同（如"腾讯视频"上架为"云视听极光"），仅做精确键匹配，不做子串猜测。
+        target = APP_ALIASES.get(re.sub(r'\s+', '', requested).lower())
+        if target:
+            matches = [a for a in apps if a['name'] == target]
+            if not matches:
+                raise ValueError(f'{target} is not installed on the projector')
     if len(matches) != 1:
         raise ValueError('App not installed or name ambiguous; use an exact label or package from list_apps')
     return matches[0]

@@ -3,6 +3,7 @@ from homeassistant.components.select import SelectEntity
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from . import DOMAIN
+from .api import APP_ALIASES
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -30,7 +31,8 @@ class AppsSelect(CoordinatorEntity, SelectEntity):
 
     @property
     def extra_state_attributes(self):
-        return {'apps': self.coordinator.data or [], 'selection_means': 'last_requested_app', 'launch_confirmed': False}
+        return {'apps': self.coordinator.data or [], 'selection_means': 'last_requested_app', 'launch_confirmed': False,
+                'aliases': APP_ALIASES}
 
     async def async_select_option(self, option):
         await self.coordinator.open_app(option)

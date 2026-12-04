@@ -189,7 +189,10 @@ async fn command(bridge: &Bridge, name: &str, args: &Value) -> Result<String> {
         },
         "teacher_memory" => {
             let label = argument(args, "label")?.trim();
-            ensure!(!label.chars().any(char::is_control), "记忆标签不能包含控制字符");
+            ensure!(
+                !label.chars().any(char::is_control),
+                "记忆标签不能包含控制字符"
+            );
             match action {
                 "save" => format!("/memory save {}", json!([label, argument(args, "value")?])),
                 "forget" => format!("/memory forget {label}"),

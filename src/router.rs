@@ -105,7 +105,10 @@ pub enum RouteDecision {
 fn router_url() -> Option<String> {
     let val = std::env::var("MR_LI_LOCAL_ROUTER_URL").ok()?;
     let trimmed = val.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
         None
     } else {
         Some(trimmed.to_string())
@@ -122,33 +125,52 @@ fn router_timeout() -> Duration {
 
 /// Layer 1: Zero-latency exact/short-phrase rule matching (< 1ms).
 pub fn match_rule(text: &str) -> Option<(LocalIntent, Option<String>)> {
-    let t = text
-        .trim()
-        .trim_matches(|c: char| matches!(c, '。' | '！' | '!' | '，' | ',' | '？' | '?' | ' ' | '\n'));
+    let t = text.trim().trim_matches(|c: char| {
+        matches!(c, '。' | '！' | '!' | '，' | ',' | '？' | '?' | ' ' | '\n')
+    });
     if t.is_empty() || t.chars().count() > 18 {
         return None;
     }
     let exact = match t {
-        "下一首" | "下一首歌" | "切歌" | "换一首" | "换一首歌" => Some(LocalIntent::MusicNext),
+        "下一首" | "下一首歌" | "切歌" | "换一首" | "换一首歌" => {
+            Some(LocalIntent::MusicNext)
+        }
         "上一首" | "上一首歌" => Some(LocalIntent::MusicPrev),
-        "暂停音乐" | "停止音乐" | "别放歌了" | "暂停播放" => Some(LocalIntent::MusicPause),
+        "暂停音乐" | "停止音乐" | "别放歌了" | "暂停播放" => {
+            Some(LocalIntent::MusicPause)
+        }
         "继续播放" | "播放音乐" | "放音乐" => Some(LocalIntent::MusicPlay),
-        "随便放首歌" | "随便放一首" | "放首歌" | "来首歌" => Some(LocalIntent::MusicRandom),
+        "随便放首歌" | "随便放一首" | "放首歌" | "来首歌" => {
+            Some(LocalIntent::MusicRandom)
+        }
         "现在放的什么歌" | "音乐状态" => Some(LocalIntent::MusicStatus),
         "开灯" | "开台灯" | "打开台灯" | "把台灯打开" => Some(LocalIntent::LampOn),
-        "关灯" | "关台灯" | "关闭台灯" | "把台灯关了" | "把台灯关掉" => Some(LocalIntent::LampOff),
+        "关灯" | "关台灯" | "关闭台灯" | "把台灯关了" | "把台灯关掉" => {
+            Some(LocalIntent::LampOff)
+        }
         "台灯状态" | "查台灯" | "查台灯状态" | "看看台灯" | "台灯开着吗" | "台灯开了吗" => {
             Some(LocalIntent::LampStatus)
         }
-        "阅读模式" | "台灯阅读模式" | "切阅读模式" | "切换阅读模式" | "开阅读灯" | "开台灯阅读模式" => {
-            Some(LocalIntent::LampModeReading)
+        "阅读模式"
+        | "台灯阅读模式"
+        | "切阅读模式"
+        | "切换阅读模式"
+        | "开阅读灯"
+        | "开台灯阅读模式" => Some(LocalIntent::LampModeReading),
+        "音乐模式"
+        | "音乐律动"
+        | "音乐律动模式"
+        | "台灯音乐模式"
+        | "切音乐模式"
+        | "切换音乐模式"
+        | "开台灯音乐模式" => Some(LocalIntent::LampModeMusic),
+        "闭嘴" | "别说了" | "别说话了" | "停止播报" | "停一下" | "别念了" => {
+            Some(LocalIntent::SpeakStop)
         }
-        "音乐模式" | "音乐律动" | "音乐律动模式" | "台灯音乐模式" | "切音乐模式" | "切换音乐模式" | "开台灯音乐模式" => {
-            Some(LocalIntent::LampModeMusic)
-        }
-        "闭嘴" | "别说了" | "别说话了" | "停止播报" | "停一下" | "别念了" => Some(LocalIntent::SpeakStop),
         "拍照" | "拍张照" | "拍一张" | "拍张照片" => Some(LocalIntent::CameraPhoto),
-        "查坐姿" | "查一下坐姿" | "看看坐姿" | "检测坐姿" => Some(LocalIntent::PostureCheck),
+        "查坐姿" | "查一下坐姿" | "看看坐姿" | "检测坐姿" => {
+            Some(LocalIntent::PostureCheck)
+        }
         _ => None,
     };
     if let Some(intent) = exact {
@@ -196,8 +218,21 @@ fn valid_ha_device(name: &str) -> Option<String> {
         return None;
     }
     const REJECT: &[&str] = &[
-        "怎么", "什么", "为什么", "为何", "帮我", "一下", "电脑", "网页", "软件", "应用", "文件",
-        "作业", "数学", "语文", "英语",
+        "怎么",
+        "什么",
+        "为什么",
+        "为何",
+        "帮我",
+        "一下",
+        "电脑",
+        "网页",
+        "软件",
+        "应用",
+        "文件",
+        "作业",
+        "数学",
+        "语文",
+        "英语",
     ];
     if REJECT.iter().any(|w| name.contains(w)) {
         return None;
@@ -260,8 +295,22 @@ fn should_force_cloud(text: &str) -> Option<&'static str> {
         return Some("too_long");
     }
     const CLOUD_HINTS: &[&str] = &[
-        "怎么", "为什么", "为何", "帮我讲", "解释", "什么意思", "怎么办",
-        "作业", "数学", "语文", "英语", "翻译", "总结", "写一", "?", "？",
+        "怎么",
+        "为什么",
+        "为何",
+        "帮我讲",
+        "解释",
+        "什么意思",
+        "怎么办",
+        "作业",
+        "数学",
+        "语文",
+        "英语",
+        "翻译",
+        "总结",
+        "写一",
+        "?",
+        "？",
     ];
     for hint in CLOUD_HINTS {
         if trimmed.contains(hint) {
@@ -489,7 +538,10 @@ mod tests {
             Some((LocalIntent::HaStatus, Some("投影仪".into())))
         );
         assert_eq!(match_rule("打开台灯"), Some((LocalIntent::LampOn, None)));
-        assert_eq!(match_rule("台灯状态"), Some((LocalIntent::LampStatus, None)));
+        assert_eq!(
+            match_rule("台灯状态"),
+            Some((LocalIntent::LampStatus, None))
+        );
         assert_eq!(match_rule("打开电脑帮我写作业"), None);
     }
 }

@@ -9,9 +9,9 @@ mod files;
 mod forms;
 mod home_assistant;
 mod inbox;
+mod lamp;
 mod memory;
 mod models;
-mod lamp;
 mod music;
 mod news;
 mod notices;
@@ -56,7 +56,16 @@ async fn main() -> Result<()> {
         let storefront = music::local_setting(music::STOREFRONT_KEY, music::DEFAULT_STOREFRONT);
         let media_dir = music::local_setting(music::MEDIA_DIR_KEY, "");
         let data_dir = music::local_setting("MR_LI_DATA_DIR", ".data");
-        println!("{}", music::command(&args, &storefront, &media_dir, std::path::Path::new(&data_dir)).await?);
+        println!(
+            "{}",
+            music::command(
+                &args,
+                &storefront,
+                &media_dir,
+                std::path::Path::new(&data_dir)
+            )
+            .await?
+        );
         return Ok(());
     }
     if mode == "reply-check" {
@@ -91,8 +100,13 @@ async fn main() -> Result<()> {
     }
     let cfg = Arc::new(config::Config::load(mode == "enroll")?);
     if mode == "memory-import" {
-        let path = std::env::args_os().nth(2).context("用法：memory-import <Memory.md>")?;
-        println!("已导入 {} 条旧小李记忆。", memory::import(&cfg, std::path::Path::new(&path))?);
+        let path = std::env::args_os()
+            .nth(2)
+            .context("用法：memory-import <Memory.md>")?;
+        println!(
+            "已导入 {} 条旧小李记忆。",
+            memory::import(&cfg, std::path::Path::new(&path))?
+        );
         return Ok(());
     }
     if mode == "enroll" {

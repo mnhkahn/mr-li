@@ -310,6 +310,7 @@ async fn capture_answer(cfg: &Config, question: &str) -> Result<String> {
         _ => anyhow::bail!("麦克风返回了意外的准备状态"),
     }
     let _quiet = speech::ask_aloud(cfg, question).await?;
+    let _voice_lamp = (!cfg.voice.esp32_config.is_empty()).then(crate::lamp::enter_voice);
     listen(&mut input, true).await?;
     match tokio::time::timeout(Duration::from_secs(40), read_event(&mut output, &mut line))
         .await
@@ -372,10 +373,10 @@ async fn esp32_dialogue(
 ) -> Result<()> {
     let mut line = Vec::new();
     let mut pending: Option<Job> = None;
-    let mut capturing = false;
+    let mut voice_lamp: Option<crate::lamp::VoiceGuard> = None;
     loop {
         let mut playing_final = false;
-        let event = if let Some(job) = pending.as_ref().filter(|_| !capturing) {
+        let event = if let Some(job) = pending.as_ref().filter(|_| voice_lamp.is_none()) {
             tokio::select! { biased;
                 event = read_event(output, &mut line) => event?,
                 reply = reply_to_voice(cfg, store, job, &mut playing_final) => {
@@ -385,7 +386,7 @@ async fn esp32_dialogue(
                             // Brief pause to avoid capturing speaker tail audio.
                             tokio::time::sleep(Duration::from_millis(250)).await;
                             trigger_capture(input).await?;
-                            capturing = true;
+                            voice_lamp.get_or_insert_with(crate::lamp::enter_voice);
                         }
                         Ok(_) => {}
                         Err(error) => {
@@ -405,25 +406,21 @@ async fn esp32_dialogue(
         match event {
             Event::Ready { wake_word } => ready(wake_word.as_deref()),
             Event::Wake => {
-                capturing = true;
+                voice_lamp.get_or_insert_with(crate::lamp::enter_voice);
                 // A busy shared speaker must not consume the board's entire wake window.
                 if !matches!(
-                    tokio::time::timeout(
-                        ESP32_PROMPT_TIMEOUT,
-                        speech::speak_wake(cfg),
-                    )
-                    .await,
+                    tokio::time::timeout(ESP32_PROMPT_TIMEOUT, speech::speak_wake(cfg),).await,
                     Ok(Ok(()))
                 ) {
                     tracing::info!("唤醒提示音未能及时播完，直接开始录音");
                 }
                 listen(input, true).await?;
             }
-            Event::CaptureEnd => capturing = false,
+            Event::CaptureEnd => voice_lamp = None,
             Event::CaptureError { message } => anyhow::bail!("{message}"),
             Event::Text { text } => {
                 println!("你：{text}");
-                capturing = false;
+                voice_lamp = None;
                 // Acknowledge the clip immediately so the helper can poll the next wake.
                 listen(input, !goodbye(&text)).await?;
                 if goodbye(&text) {

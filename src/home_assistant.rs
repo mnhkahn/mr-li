@@ -162,7 +162,8 @@ impl Settings {
         bail!("HA 维护锁被占用（可能有组件同步进行中），请稍后重试")
     }
 
-    pub(crate) async fn states(&self) -> Result<Vec<Value>> {        tokio::time::timeout(Duration::from_secs(5), async {
+    pub(crate) async fn states(&self) -> Result<Vec<Value>> {
+        tokio::time::timeout(Duration::from_secs(5), async {
             let mut conn = Connection::open(self).await?;
             let states = conn.call("get_states", json!({})).await?;
             Ok(serde_json::from_value(states)?)
@@ -206,7 +207,10 @@ impl Settings {
     }
     async fn execute(&self, name: &str, args: Value, hardware_only: bool) -> Result<Value> {
         ensure!(
-            matches!(name, "ha_devices" | "ha_commands" | "ha_control" | "ha_reload"),
+            matches!(
+                name,
+                "ha_devices" | "ha_commands" | "ha_control" | "ha_reload"
+            ),
             "未知 HA 工具"
         );
         let control = name == "ha_control";
@@ -253,7 +257,9 @@ impl Settings {
                 "entity_id 必须是准确的 domain.name"
             );
             ensure!(
-                entry.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                entry
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
                 "entry_id 格式错误"
             );
             // auto-deploy 的 HA 组件同步共用这把锁，避免同时换组件、重启 HA。
@@ -812,7 +818,10 @@ async fn sync_toolbox(command: &str) -> Result<Sync> {
     .context("同步 esp32-toolbox 超时，未重新加载 HA")?
     .context("无法运行同步命令")?;
     let text = String::from_utf8_lossy(&output.stdout);
-    ensure!(output.status.success(), "同步 esp32-toolbox 失败，未重新加载 HA");
+    ensure!(
+        output.status.success(),
+        "同步 esp32-toolbox 失败，未重新加载 HA"
+    );
     let line = text
         .lines()
         .rev()
@@ -840,7 +849,9 @@ async fn reload_entry(
                 json!({"domain":"homeassistant","service":"restart","service_data":{}}),
             )
             .await?;
-            return Ok(json!({"accepted":true,"command":"homeassistant.restart","reason":"自定义集成代码已更新，HA 正在重启"}));
+            return Ok(
+                json!({"accepted":true,"command":"homeassistant.restart","reason":"自定义集成代码已更新，HA 正在重启"}),
+            );
         }
         if sync.packages_changed {
             conn.call(
@@ -1003,7 +1014,9 @@ enum LocalHaAction {
 fn parse_local_ha_intent(text: &str) -> Option<(LocalHaAction, String)> {
     let mut s = text
         .trim()
-        .trim_matches(|c: char| matches!(c, '。' | '！' | '!' | '，' | ',' | '？' | '?' | ' ' | '\n'))
+        .trim_matches(|c: char| {
+            matches!(c, '。' | '！' | '!' | '，' | ',' | '？' | '?' | ' ' | '\n')
+        })
         .to_string();
     if s.is_empty() || s.chars().count() > 18 {
         return None;
@@ -1037,7 +1050,16 @@ fn parse_local_ha_intent(text: &str) -> Option<(LocalHaAction, String)> {
             }
         }
     }
-    for prefix in ["关闭", "关掉", "关上", "拉上", "拉下", "合上", "关一下", "关"] {
+    for prefix in [
+        "关闭",
+        "关掉",
+        "关上",
+        "拉上",
+        "拉下",
+        "合上",
+        "关一下",
+        "关",
+    ] {
         if let Some(rest) = s.strip_prefix(prefix) {
             let clean = clean_device_name(rest);
             if !clean.is_empty() {
@@ -1054,7 +1076,8 @@ fn parse_local_ha_intent(text: &str) -> Option<(LocalHaAction, String)> {
                 }
             }
         }
-        for suffix in ["关闭", "关掉", "关上", "拉上", "拉下", "合上", "关了", "关"] {
+        for suffix in ["关闭", "关掉", "关上", "拉上", "拉下", "合上", "关了", "关"]
+        {
             if let Some(target) = rest.strip_suffix(suffix) {
                 let clean = clean_device_name(target);
                 if !clean.is_empty() {
@@ -1209,7 +1232,11 @@ impl Settings {
         .await?;
 
         let verb = if action == LocalHaAction::On {
-            if domain == "cover" { "拉开" } else { "打开" }
+            if domain == "cover" {
+                "拉开"
+            } else {
+                "打开"
+            }
         } else if domain == "cover" {
             "拉上"
         } else {

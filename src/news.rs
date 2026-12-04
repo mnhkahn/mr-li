@@ -80,7 +80,8 @@ pub async fn maintain(cfg: &Config) {
                 tracing::warn!(%error, "早间新闻任务异常退出");
             }
         }
-        let Some((day, job)) = scheduled_job(beijing_now()).filter(|job| Some(*job) != last_started)
+        let Some((day, job)) =
+            scheduled_job(beijing_now()).filter(|job| Some(*job) != last_started)
         else {
             continue;
         };

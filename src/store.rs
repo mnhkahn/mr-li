@@ -841,28 +841,37 @@ impl Store {
     }
     pub fn forget_memory(&self, scope: &str, label: &str) -> Result<bool> {
         Ok(self.0.lock().unwrap().execute(
-            "DELETE FROM memories WHERE scope=?1 AND label=?2", params![scope,label],
+            "DELETE FROM memories WHERE scope=?1 AND label=?2",
+            params![scope, label],
         )? == 1)
     }
     pub fn import_memories(
-        &self, scope: &str, records: &std::collections::BTreeMap<String, String>,
+        &self,
+        scope: &str,
+        records: &std::collections::BTreeMap<String, String>,
     ) -> Result<usize> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
         let marker = format!("xiaoli-memory-import:{scope}");
-        if tx.execute("INSERT OR IGNORE INTO runtime_meta VALUES (?1,'done')", [&marker])? == 0 {
+        if tx.execute(
+            "INSERT OR IGNORE INTO runtime_meta VALUES (?1,'done')",
+            [&marker],
+        )? == 0
+        {
             return Ok(0);
         }
         let mut imported = 0;
         for (label, value) in records {
             imported += tx.execute(
                 "INSERT OR IGNORE INTO memories (scope,label,value) VALUES (?1,?2,?3)",
-                params![scope,label,value],
+                params![scope, label, value],
             )?;
         }
         let size: usize = tx.query_row(
             "SELECT coalesce(sum(length(CAST(label AS BLOB)) + length(CAST(value AS BLOB))),0)
-             FROM memories WHERE scope=?1", [scope], |r| r.get(0),
+             FROM memories WHERE scope=?1",
+            [scope],
+            |r| r.get(0),
         )?;
         anyhow::ensure!(size <= crate::memory::MAX_BYTES, "旧记忆导入后将超过容量");
         tx.commit()?;
@@ -1266,9 +1275,10 @@ mod tests {
     }
     #[test]
     fn daily_posture_framing_resets_at_beijing_midnight_and_survives_restart() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("mr-li-framing-{}.sqlite3", uuid::Uuid::new_v4()));
-        let midnight = chrono::DateTime::parse_from_rfc3339("2026-11-23T00:00:00+08:00")?
-            .timestamp() as u64;
+        let path =
+            std::env::temp_dir().join(format!("mr-li-framing-{}.sqlite3", uuid::Uuid::new_v4()));
+        let midnight =
+            chrono::DateTime::parse_from_rfc3339("2026-11-23T00:00:00+08:00")?.timestamp() as u64;
         let result = (|| -> Result<()> {
             let first = Store::open(&path)?;
             let concurrent = Store::open(&path)?;

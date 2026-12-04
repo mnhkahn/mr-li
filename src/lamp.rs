@@ -3,7 +3,15 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, FixedOffset, NaiveDate, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Mutex, Notify};
 
 const OFF: &str = "off";
 const ON: &str = "on";
@@ -91,6 +99,47 @@ impl<'a> Lamp<'a> {
     }
 }
 
+static VOICE_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static VOICE_NOTIFY: OnceLock<Notify> = OnceLock::new();
+static CONTROL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static MANUAL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn voice_notify() -> &'static Notify {
+    VOICE_NOTIFY.get_or_init(Notify::new)
+}
+
+fn control_lock() -> &'static Mutex<()> {
+    CONTROL_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn is_voice_active() -> bool {
+    VOICE_ACTIVE_COUNT.load(Ordering::SeqCst) > 0
+}
+
+fn manual_epoch() -> u64 {
+    MANUAL_EPOCH.load(Ordering::SeqCst)
+}
+
+/// RAII guard marking that ESP32 is in wake (blue LED) or recording (green LED) state.
+/// While at least one guard is alive, the desk lamp switches to 音乐律动 (mode 5) and
+/// restores the previous mode once all guards are dropped.
+pub struct VoiceGuard;
+
+pub fn enter_voice() -> VoiceGuard {
+    if VOICE_ACTIVE_COUNT.fetch_add(1, Ordering::SeqCst) == 0 {
+        voice_notify().notify_one();
+    }
+    VoiceGuard
+}
+
+impl Drop for VoiceGuard {
+    fn drop(&mut self) {
+        if VOICE_ACTIVE_COUNT.fetch_sub(1, Ordering::SeqCst) == 1 {
+            voice_notify().notify_one();
+        }
+    }
+}
+
 // Save an outstanding change before calling HA. A restart or a lost
 // service reply can then be reconciled against the actual mode on the next poll.
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +149,8 @@ struct State {
     before_music: Option<String>,
     #[serde(default)]
     music_applied: bool,
+    #[serde(default)]
+    before_voice: Option<String>,
 }
 
 impl State {
@@ -117,15 +168,46 @@ impl State {
         if quiet {
             self.before_music = None;
             self.music_applied = false;
+            self.before_voice = None;
             if entering_quiet || self.pending.is_some() {
                 self.pending = Some(OFF.into());
             }
         }
     }
 
-    fn target(&mut self, current: &str, quiet: bool, playing: Option<bool>) -> Option<String> {
+    fn target(
+        &mut self,
+        current: &str,
+        quiet: bool,
+        playing: Option<bool>,
+        voice_active: bool,
+    ) -> Option<String> {
         if quiet {
             return Some(OFF.into());
+        }
+        if voice_active {
+            if let Some(pending) = self.pending.take() {
+                self.before_voice = Some(pending);
+            } else if self.before_voice.is_none() {
+                let previous = if self.music_applied && current == MUSIC {
+                    MUSIC.to_owned()
+                } else {
+                    current.to_owned()
+                };
+                self.before_voice = Some(previous);
+            }
+            return Some(MUSIC.into());
+        }
+        if let Some(previous) = self.before_voice.take()
+            && current == MUSIC
+            && previous != MUSIC
+        {
+            if playing == Some(true) && self.music_applied {
+                // Restore a manual override that existed before voice wake.
+                self.pending.get_or_insert(previous);
+                return self.pending.clone();
+            }
+            self.pending.get_or_insert(previous);
         }
         if playing == Some(true) {
             // An external light command during this track takes precedence.
@@ -179,25 +261,41 @@ async fn run(cfg: &Config, ha: &Settings) -> Result<()> {
     let mut saved = state.clone();
     let mut was_quiet = false;
     let mut last_error = None;
+    let mut seen_manual_epoch = manual_epoch();
     loop {
-        let playing = if inbox::focus(cfg).allows_speech() {
+        let voice_active = is_voice_active();
+        let quiet = !inbox::focus(cfg).allows_speech();
+        let playing = if !quiet && !voice_active {
             music::is_playing(&cfg.music_media_dir, &cfg.data_dir)
                 .await
                 .ok()
         } else {
             None
         };
-        let quiet = !inbox::focus(cfg).allows_speech();
         state.update(beijing_now(), quiet, quiet && !was_quiet);
         was_quiet = quiet;
         state.save_if_changed(&path, &mut saved)?;
-        if quiet || playing == Some(true) || state.pending.is_some() || state.before_music.is_some()
+        if quiet
+            || voice_active
+            || playing == Some(true)
+            || state.pending.is_some()
+            || state.before_music.is_some()
+            || state.before_voice.is_some()
         {
             let result: Result<()> = async {
+                let _lock = control_lock().lock().await;
+                let current_epoch = manual_epoch();
+                if current_epoch != seen_manual_epoch {
+                    seen_manual_epoch = current_epoch;
+                    if !voice_active {
+                        state.before_voice = None;
+                        state.pending = None;
+                    }
+                }
                 let states = ha.states().await?;
                 let lamp = Lamp::locate(&states, &cfg.desk_lamp_entity)?;
                 let current = lamp.current;
-                let target = state.target(current, quiet, playing);
+                let target = state.target(current, quiet, playing, voice_active);
                 state.save_if_changed(&path, &mut saved)?;
                 if let Some(mode) = target {
                     if mode != current {
@@ -205,9 +303,9 @@ async fn run(cfg: &Config, ha: &Settings) -> Result<()> {
                             return Ok(());
                         }
                         ha.run("ha_control", lamp.command(&mode)?).await?;
-                        tracing::info!(mode, "HA 已接受台灯控制");
+                        tracing::info!(mode, voice_active, "HA 已接受台灯控制");
                     }
-                    if mode == MUSIC && playing == Some(true) && !quiet {
+                    if mode == MUSIC && playing == Some(true) && !quiet && !voice_active {
                         state.music_applied = true;
                     }
                     state.pending = None;
@@ -224,7 +322,16 @@ async fn run(cfg: &Config, ha: &Settings) -> Result<()> {
             }
             last_error = error;
         }
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        let notified = voice_notify().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if is_voice_active() != voice_active {
+            continue;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+            _ = notified => {}
+        }
     }
 }
 
@@ -249,6 +356,8 @@ pub async fn set_mode(cfg: &Config, target: &str) -> Result<String> {
         .home_assistant
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("未配置 Home Assistant"))?;
+    let _lock = control_lock().lock().await;
+    MANUAL_EPOCH.fetch_add(1, Ordering::SeqCst);
     let states = ha.states().await?;
     let lamp = Lamp::locate(&states, &cfg.desk_lamp_entity)?;
     let normalized = canonical(target);
@@ -271,9 +380,15 @@ pub async fn toggle(cfg: &Config, on: bool) -> Result<String> {
         .home_assistant
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("未配置 Home Assistant"))?;
+    let _lock = control_lock().lock().await;
+    MANUAL_EPOCH.fetch_add(1, Ordering::SeqCst);
     let states = ha.states().await?;
     let lamp = Lamp::locate(&states, &cfg.desk_lamp_entity)?;
-    let command = if on { "light.turn_on" } else { "light.turn_off" };
+    let command = if on {
+        "light.turn_on"
+    } else {
+        "light.turn_off"
+    };
     ha.run(
         "ha_control",
         json!({"entity_id": lamp.id, "command": command}),
@@ -302,6 +417,24 @@ pub async fn maintain(cfg: &Config) {
 mod tests {
     use super::*;
 
+    fn tick_voice(
+        state: &mut State,
+        time: &str,
+        quiet: bool,
+        playing: bool,
+        voice_active: bool,
+        current: &str,
+    ) -> Option<String> {
+        let now = DateTime::parse_from_rfc3339(time).unwrap();
+        state.update(now, quiet, quiet);
+        let target = state.target(current, quiet, Some(playing), voice_active);
+        if target.as_deref() == Some(MUSIC) && playing && !quiet && !voice_active {
+            state.music_applied = true;
+        }
+        state.pending = None;
+        target
+    }
+
     fn tick(
         state: &mut State,
         time: &str,
@@ -309,14 +442,7 @@ mod tests {
         playing: bool,
         current: &str,
     ) -> Option<String> {
-        let now = DateTime::parse_from_rfc3339(time).unwrap();
-        state.update(now, quiet, quiet);
-        let target = state.target(current, quiet, Some(playing));
-        if target.as_deref() == Some(MUSIC) && playing && !quiet {
-            state.music_applied = true;
-        }
-        state.pending = None;
-        target
+        tick_voice(state, time, quiet, playing, false, current)
     }
 
     #[test]
@@ -398,5 +524,96 @@ mod tests {
         let night = "2026-11-30T22:00:00+08:00";
         assert_eq!(tick(&mut s, night, true, true, "夜灯"), Some(OFF.into()));
         assert_eq!(tick(&mut s, night, false, false, OFF), None);
+    }
+
+    #[test]
+    fn voice_wake_switches_to_music_mode_and_restores_previous_state() {
+        let mut s = State::default();
+        let t = "2026-11-30T21:00:00+08:00";
+        // Off -> wake -> mode 5 (音乐律动) -> end -> off
+        assert_eq!(
+            tick_voice(&mut s, t, false, false, true, OFF),
+            Some(MUSIC.into())
+        );
+        assert_eq!(
+            tick_voice(&mut s, t, false, false, true, MUSIC),
+            Some(MUSIC.into())
+        );
+        assert_eq!(
+            tick_voice(&mut s, t, false, false, false, MUSIC),
+            Some(OFF.into())
+        );
+        assert_eq!(tick_voice(&mut s, t, false, false, false, OFF), None);
+
+        // Night light -> wake -> 22:00 arrives during wake -> end -> reading
+        assert_eq!(
+            tick_voice(&mut s, t, false, false, true, "夜灯"),
+            Some(MUSIC.into())
+        );
+        let night = "2026-11-30T22:00:00+08:00";
+        assert_eq!(
+            tick_voice(&mut s, night, false, false, true, MUSIC),
+            Some(MUSIC.into())
+        );
+        assert_eq!(
+            tick_voice(&mut s, night, false, false, false, MUSIC),
+            Some(READING.into())
+        );
+    }
+
+    #[test]
+    fn voice_wake_interoperates_with_music_and_manual_override() {
+        let mut s = State::default();
+        let t = "2026-11-30T20:00:00+08:00";
+        // Music playing (before_music = "夜灯") -> wake -> end -> stays MUSIC -> music stops -> "夜灯"
+        assert_eq!(tick(&mut s, t, false, true, "夜灯"), Some(MUSIC.into()));
+        assert_eq!(
+            tick_voice(&mut s, t, false, true, true, MUSIC),
+            Some(MUSIC.into())
+        );
+        assert_eq!(
+            tick_voice(&mut s, t, false, true, false, MUSIC),
+            Some(MUSIC.into())
+        );
+        assert_eq!(tick(&mut s, t, false, false, MUSIC), Some("夜灯".into()));
+
+        // Music playing + manual override to READING -> wake -> MUSIC -> end -> restores READING
+        assert_eq!(tick(&mut s, t, false, true, OFF), Some(MUSIC.into()));
+        assert_eq!(tick(&mut s, t, false, true, READING), None);
+        assert_eq!(
+            tick_voice(&mut s, t, false, true, true, READING),
+            Some(MUSIC.into())
+        );
+        assert_eq!(
+            tick_voice(&mut s, t, false, true, false, MUSIC),
+            Some(READING.into())
+        );
+        assert_eq!(tick(&mut s, t, false, true, READING), None);
+    }
+
+    #[test]
+    fn quiet_overrides_voice_wake() {
+        let mut s = State::default();
+        let t = "2026-11-30T21:00:00+08:00";
+        assert_eq!(
+            tick_voice(&mut s, t, false, false, true, "夜灯"),
+            Some(MUSIC.into())
+        );
+        assert_eq!(
+            tick_voice(&mut s, t, true, false, true, MUSIC),
+            Some(OFF.into())
+        );
+        assert_eq!(tick_voice(&mut s, t, false, false, false, OFF), None);
+    }
+
+    #[test]
+    fn voice_guard_refcounts_active_state() {
+        let g1 = enter_voice();
+        assert!(is_voice_active());
+        let g2 = enter_voice();
+        assert!(is_voice_active());
+        drop(g1);
+        assert!(is_voice_active());
+        drop(g2);
     }
 }

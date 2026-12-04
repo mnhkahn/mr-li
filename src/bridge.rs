@@ -370,7 +370,11 @@ impl Bridge {
     }
     async fn execute(&self, j: &Job) -> Result<()> {
         let exec_start = std::time::Instant::now();
-        let source = if crate::voice::is_job(j) { "voice" } else { "feishu" };
+        let source = if crate::voice::is_job(j) {
+            "voice"
+        } else {
+            "feishu"
+        };
         if crate::voice::is_job(j)
             && let Some(args) = crate::music::voice_command(&j.text)
         {
@@ -530,15 +534,17 @@ impl Bridge {
                     crate::router::LocalIntent::LampOn => {
                         ("light.turn_on", crate::lamp::toggle(&self.cfg, true).await)
                     }
-                    crate::router::LocalIntent::LampOff => {
-                        ("light.turn_off", crate::lamp::toggle(&self.cfg, false).await)
-                    }
+                    crate::router::LocalIntent::LampOff => (
+                        "light.turn_off",
+                        crate::lamp::toggle(&self.cfg, false).await,
+                    ),
                     crate::router::LocalIntent::LampStatus => {
                         ("status", crate::lamp::status(&self.cfg).await)
                     }
-                    crate::router::LocalIntent::LampModeReading => {
-                        ("effect:阅读", crate::lamp::set_mode(&self.cfg, "阅读").await)
-                    }
+                    crate::router::LocalIntent::LampModeReading => (
+                        "effect:阅读",
+                        crate::lamp::set_mode(&self.cfg, "阅读").await,
+                    ),
                     crate::router::LocalIntent::LampModeMusic => (
                         "effect:音乐律动",
                         crate::lamp::set_mode(&self.cfg, "音乐律动").await,
@@ -863,7 +869,11 @@ impl Bridge {
                     [] | ["list"] => Ok(format!(
                         "Mac mini 定时任务：早间新闻播报（ID：news，每天北京时间 07:10 准备，08:00 播放）\n{}\n阅读灯（每天北京时间 22:00 点亮，勿扰时关闭）\n{}\n\n当前聊天的定时任务：坐姿监测（ID：posture，每 10 分钟图文汇总）\n{}\n/cron run posture 立即检测一次",
                         crate::news::status(&self.cfg),
-                        if self.cfg.home_assistant.is_some() { "通过 Home Assistant 控制" } else { "未配置 Home Assistant" },
+                        if self.cfg.home_assistant.is_some() {
+                            "通过 Home Assistant 控制"
+                        } else {
+                            "未配置 Home Assistant"
+                        },
                         self.store.posture_watch_status(&models::scope(&j.key)?)?
                     )),
                     ["run", id] => anyhow::bail!("未找到定时任务：{id}。用 /cron list 查看。"),

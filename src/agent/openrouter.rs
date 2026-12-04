@@ -177,12 +177,7 @@ impl OpenRouterBackend {
                     let _ = rpc.kill().await;
                     continue;
                 };
-                register_mcp_tools(
-                    &mut pool,
-                    server_name,
-                    &listed,
-                    McpTransport::Stdio(rpc),
-                );
+                register_mcp_tools(&mut pool, server_name, &listed, McpTransport::Stdio(rpc));
             }
         }
         let amap_key = self.cfg.amap_api_key.trim();
@@ -215,10 +210,12 @@ impl OpenRouterBackend {
             }
         };
         let list_body = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
-        let Ok((listed, sid2)) =
-            http_mcp_post(&http, url, session_id.as_deref(), &list_body).await
+        let Ok((listed, sid2)) = http_mcp_post(&http, url, session_id.as_deref(), &list_body).await
         else {
-            tracing::warn!(server = server_name, "OpenRouter HTTP MCP 获取工具列表失败，已跳过");
+            tracing::warn!(
+                server = server_name,
+                "OpenRouter HTTP MCP 获取工具列表失败，已跳过"
+            );
             return;
         };
         register_mcp_tools(
@@ -642,13 +639,7 @@ async fn run_shell_command(workspace: &Path, command: &str) -> String {
     }
     let lower = command.to_lowercase();
     const BLOCKED: &[&str] = &[
-        "rm -rf /",
-        "rm -fr /",
-        "sudo ",
-        "shutdown",
-        "reboot",
-        "mkfs",
-        ":(){",
+        "rm -rf /", "rm -fr /", "sudo ", "shutdown", "reboot", "mkfs", ":(){",
     ];
     if BLOCKED.iter().any(|b| lower.contains(b)) {
         return "已拒绝执行高风险系统命令".into();
@@ -817,7 +808,9 @@ fn build_system_prompt(skills: &[SkillEntry], has_tools: bool) -> Option<String>
         prompt.push_str("需要查询设备、家居、拍照、提醒或执行特定技能时，请优先调用提供的工具。");
     }
     if !skills.is_empty() {
-        prompt.push_str("\n\n可用 Skills（如需遵循某个 skill 的流程，请先调用 read_skill 工具读取详情）：\n");
+        prompt.push_str(
+            "\n\n可用 Skills（如需遵循某个 skill 的流程，请先调用 read_skill 工具读取详情）：\n",
+        );
         for skill in skills {
             if skill.description.is_empty() {
                 prompt.push_str(&format!("- {}\n", skill.name));
@@ -903,7 +896,13 @@ mod tests {
         let backend = OpenRouterBackend::new(Arc::new(cfg));
         let id = backend.create(Some("openrouter/free")).await?;
         let reply = backend
-            .prompt_with_progress(&id, "Reply with OK only.", Some("openrouter/free"), &[], None)
+            .prompt_with_progress(
+                &id,
+                "Reply with OK only.",
+                Some("openrouter/free"),
+                &[],
+                None,
+            )
             .await?;
         assert!(!reply.trim().is_empty());
         Ok(())

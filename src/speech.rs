@@ -13,7 +13,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SYSTEM_PROGRAM: &str = "/usr/bin/say";
 const CLONE_SCRIPT: &str = "local-voice.sh";
-const RESOURCE_VOICE_DIR: &str = "resource/voice";
 
 // Phrases that repeat verbatim every session speak through pre-generated
 // clone-voice audio under resource/voice/ (scripts/generate-voice-assets.sh);
@@ -370,7 +369,7 @@ async fn speak_with_selection(cfg: &Config, text: &str, timeout: Duration) -> Re
     if let Some(file) = canned_asset(text)
         && !matches!(selection(cfg)?, Some(Voice::TingTing))
     {
-        let asset = Path::new(RESOURCE_VOICE_DIR).join(file);
+        let asset = cfg.resource_dir.join("voice").join(file);
         if asset.is_file() {
             return play_asset(&asset, timeout).await;
         }

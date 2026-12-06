@@ -41,6 +41,7 @@ pub struct Config {
     pub pose_detector: Option<PathBuf>,
     pub pose_roi: String,
     pub photo_archive_dir: PathBuf,
+    pub resource_dir: PathBuf,
     pub speech_program: String,
     pub focus_assertions: Option<PathBuf>,
     pub news_enabled: bool,
@@ -190,6 +191,7 @@ impl Config {
             .map(PathBuf::from),
             pose_roi: get("MR_LI_POSE_ROI", ""),
             photo_archive_dir: PathBuf::from(get("MR_LI_PHOTO_ARCHIVE_DIR", "photos")),
+            resource_dir: PathBuf::from(get("MR_LI_RESOURCE_DIR", "resource")),
             speech_program: get("MR_LI_SPEECH_PROGRAM", "/usr/bin/say"),
             focus_assertions: std::env::var_os("HOME")
                 .filter(|_| cfg!(target_os = "macos"))
@@ -272,6 +274,7 @@ impl Config {
             pose_detector: None,
             pose_roi: String::new(),
             photo_archive_dir: std::env::temp_dir().join("mr-li-test-photo-archive"),
+            resource_dir: std::env::temp_dir().join(format!("mr-li-test-resource-{}", uuid::Uuid::new_v4())),
             speech_program: "/usr/bin/say".into(),
             focus_assertions: None,
             news_enabled: false,

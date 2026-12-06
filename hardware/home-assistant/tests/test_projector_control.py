@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, call, Mock
 
 HAS_HA = importlib.util.find_spec('homeassistant') is not None
 if HAS_HA:
@@ -17,7 +17,7 @@ if HAS_HA:
 class ProjectorControlTests(unittest.IsolatedAsyncioTestCase):
     def make_control(self, options=None):
         apps = [{'name':'云视听小电视','label':'云视听小电视','package':'com.xiaodianshi.tv.yst'}]
-        coordinator = SimpleNamespace(data=apps, last_update_success=False, last_requested=None, open_app=AsyncMock())
+        coordinator = SimpleNamespace(data=apps, last_update_success=False, last_requested=None, open_app=AsyncMock(), note_wake=Mock())
         entry = SimpleNamespace(runtime_data=coordinator, unique_id='192.168.1.11', title='投影', options=options if options is not None else {'remote_entity':'remote.projector','wake_script':'script.ble_wake'})
         entity = ProjectorControl(entry)
         entity.hass = SimpleNamespace(states=SimpleNamespace(get=lambda _: SimpleNamespace(state='off')), services=SimpleNamespace(async_call=AsyncMock()))
@@ -30,6 +30,7 @@ class ProjectorControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(e.supported_features & MediaPlayerEntityFeature.TURN_ON)
         await e.async_turn_on()
         e.hass.services.async_call.assert_awaited_once_with('script','ble_wake',{},blocking=True)
+        e.coordinator.note_wake.assert_called_once()
 
     async def test_power_off_and_volume_use_existing_wifi_remote(self):
         e = self.make_control()

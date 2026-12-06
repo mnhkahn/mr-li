@@ -2,8 +2,10 @@
 from datetime import timedelta
 import logging
 import json
+import time
 import aiohttp
 import voluptuous as vol
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import Platform
 from homeassistant.core import SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
@@ -12,9 +14,13 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from .api import AppApi, resolve_app, parse_apps
+from .discover import scan_subnet, subnet_of
 
 DOMAIN = 'xgimi_apps'
 _LOGGER = logging.getLogger(__name__)
+
+RESCAN_INTERVAL = 60
+WAKE_WINDOW = 240
 
 
 class AppsCoordinator(DataUpdateCoordinator):
@@ -23,17 +29,62 @@ class AppsCoordinator(DataUpdateCoordinator):
         self.api = AppApi(async_get_clientsession(hass), entry.data['host'])
         self.last_requested = None
         self.store = Store(hass, 1, f"xgimi_apps.{entry.entry_id}.apps")
+        self._config_host = entry.data['host']
+        self._last_scan = 0.0
+        self._wake_until = 0.0
+
+    def note_wake(self):
+        # DHCP moves the projector around, so right after a BLE wake is exactly
+        # when discovery must run even if a rate-limited scan just happened.
+        self._wake_until = time.monotonic() + WAKE_WINDOW
+
+    async def _read_apps(self):
+        apps = await self.api.apps()
+        self.update_interval = timedelta(seconds=30)
+        if apps != self.data:
+            self.store.async_delay_save(lambda: {"apps": apps}, 5)
+        return apps
+
+    async def _async_rediscover(self):
+        # The projector's address changes with DHCP; the catalog fingerprint on
+        # the probe port is the only stable identifier it exposes.
+        now = time.monotonic()
+        if now > self._wake_until and now < self._last_scan + RESCAN_INTERVAL:
+            return None
+        self._last_scan = now
+        subnet = subnet_of(self._config_host)
+        if not subnet:
+            _LOGGER.debug('No sweep subnet derived from configured host %s', self._config_host)
+            return None
+        _LOGGER.debug('Scanning %s for the projector', subnet)
+        found = await scan_subnet(subnet)
+        if not found:
+            _LOGGER.debug('Sweep found no projector')
+            return None
+        host = found[0][0]
+        if host != self.api.host:
+            _LOGGER.info('Projector discovered at %s (was %s)', host, self.api.host)
+            self.api.host = host
+            self._async_follow_xgimi_entry(host)
+        return host
+
+    def _async_follow_xgimi_entry(self, host):
+        for entry in self.hass.config_entries.async_entries('xgimi'):
+            if entry.data.get('host') == host or entry.state is not ConfigEntryState.LOADED:
+                continue
+            self.hass.config_entries.async_update_entry(entry, data={**entry.data, 'host': host})
+            self.hass.async_create_task(self.hass.config_entries.async_reload(entry.entry_id))
 
     async def _async_update_data(self):
         try:
-            apps = await self.api.apps()
-            self.update_interval = timedelta(seconds=30)
-            if apps != self.data:
-                self.store.async_delay_save(lambda: {"apps": apps}, 5)
-            return apps
-        except (aiohttp.ClientError, TimeoutError, ValueError, UnicodeError) as e:
-            self.update_interval = timedelta(seconds=30)
-            raise UpdateFailed(f'Cannot read projector applications: {e}') from e
+            return await self._read_apps()
+        except (aiohttp.ClientError, TimeoutError, ValueError, UnicodeError) as first_error:
+            if await self._async_rediscover() is not None:
+                try:
+                    return await self._read_apps()
+                except (aiohttp.ClientError, TimeoutError, ValueError, UnicodeError) as e:
+                    raise UpdateFailed(f'Cannot read projector applications: {e}') from e
+            raise UpdateFailed(f'Cannot read projector applications: {first_error}') from first_error
 
     async def open_app(self, requested):
         # Check reachability and current installation before sending. Do not wake

@@ -1,13 +1,62 @@
 use crate::config::Config;
-use chrono::{DateTime, FixedOffset, NaiveDate, Timelike, Utc};
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{
-    path::Path,
+    collections::{HashMap, HashSet},
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    process::Stdio,
     time::{Duration, SystemTime},
 };
+use tokio::io::AsyncWriteExt;
+
+const DEFAULT_MUSIC: &str = "morning-mood.wav";
+const WIND_GUST_THRESHOLD: f64 = 40.0;
+const GEEK_URL: &str = "https://www.cyeam.com/geek";
+const GEEK_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const PLAYBACK_HOUR: u32 = 8;
+const PLAYBACK_LABEL: &str = "08:00";
+const STANDARD_SYNTH_BUDGET_SECS: i64 = 270;
+const WEATHER_URL: &str = "https://api.open-meteo.com/v1/forecast";
+const TODO_MAX_LEAD_DAYS: i64 = 7;
+const TODO_LEAD_BASE_DAYS: i64 = 90;
+const MAIL_MAX_SUBJECTS: usize = 2;
+const TODO_MAX_ITEMS: usize = 3;
+const MAX_SCRIPT_CHARS: usize = 500;
+const CHINESE_DIGITS: [char; 10] = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewsItem {
+    pub title: String,
+    #[serde(default)]
+    pub link: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewsSection {
+    #[serde(default)]
+    pub news: Vec<NewsItem>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewsData {
+    pub date: String,
+    #[serde(default)]
+    pub ai_news: NewsSection,
+    #[serde(default)]
+    pub news: NewsSection,
+}
+
+pub(crate) fn beijing_offset() -> FixedOffset {
+    FixedOffset::east_opt(8 * 3600).unwrap()
+}
 
 pub(crate) fn beijing_now() -> DateTime<FixedOffset> {
-    DateTime::<Utc>::from(SystemTime::now())
-        .with_timezone(&FixedOffset::east_opt(8 * 3600).unwrap())
+    DateTime::<Utc>::from(SystemTime::now()).with_timezone(&beijing_offset())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,16 +78,13 @@ pub fn status(cfg: &Config) -> &'static str {
     if !cfg.news_enabled {
         return "未启用";
     }
-    if !Path::new("scripts/news-broadcast.py").is_file() {
-        return "新闻脚本未安装";
-    }
     let today = beijing_now().date_naive();
     let path = cfg
         .data_dir
         .join("news-broadcast")
         .join(format!("{today}.json"));
-    match std::fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+    match fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(record) => match record["status"].as_str() {
                 Some("preparing") => "今日正在准备日期、天气和新闻音频",
                 Some("ready") => "今日音频已就绪，等待 08:00 播放",
@@ -86,31 +132,1383 @@ pub async fn maintain(cfg: &Config) {
             continue;
         };
         last_started = Some((day, job));
-        let state_dir = cfg.data_dir.join("news-broadcast");
+        let cfg = cfg.clone();
         jobs.spawn(async move {
-            let flag = match job {
-                Job::Prepare => "--prepare",
-                Job::Play => "--play",
-            };
             tracing::info!(%day, ?job, "启动早间新闻任务");
-            let result = tokio::process::Command::new("/usr/bin/python3")
-                .args(["scripts/news-broadcast.py", flag, "--state-dir"])
-                .arg(state_dir)
-                .kill_on_drop(true)
-                .status()
-                .await;
-            match result {
-                Ok(status) if status.success() => {}
-                Ok(status) => tracing::warn!(%status, ?job, "早间新闻任务执行失败"),
-                Err(error) => tracing::warn!(%error, ?job, "无法启动早间新闻任务"),
+            let result = match job {
+                Job::Prepare => run_prepare(&cfg, day, false).await.map(|_| ()),
+                Job::Play => run_play(&cfg, day).await,
+            };
+            if let Err(error) = result {
+                tracing::warn!(%error, ?job, "早间新闻任务执行失败");
             }
         });
+    }
+}
+
+pub async fn command(cfg: &Config, mode: &str) -> Result<()> {
+    let today = beijing_now().date_naive();
+    match mode {
+        "news-preview" => {
+            let text = run_prepare(cfg, today, true).await?;
+            println!("{text}");
+            Ok(())
+        }
+        "news-prepare" => {
+            run_prepare(cfg, today, false).await?;
+            println!("{today}: news audio ready");
+            Ok(())
+        }
+        "news-play" => run_play(cfg, today).await,
+        _ => bail!("未知的早间新闻命令：{mode}"),
+    }
+}
+
+fn save_json(path: &Path, value: &Value) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temp = path.with_extension("tmp");
+    let data = serde_json::to_vec_pretty(value)?;
+    let mut file = File::create(&temp)?;
+    file.write_all(&data)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temp, path)?;
+    Ok(())
+}
+
+fn lock_state(state_dir: &Path, preview: bool) -> Result<File> {
+    fs::create_dir_all(state_dir)?;
+    let lock_path = state_dir.join(if preview {
+        "preview.lock"
+    } else {
+        "broadcast.lock"
+    });
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&lock_path)?;
+    file.try_lock_exclusive()
+        .context("早间播报任务正在运行中")?;
+    Ok(file)
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" | "#39" => Some('\''),
+                "nbsp" => Some(' '),
+                s if s.starts_with("#x") || s.starts_with("#X") => {
+                    u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32)
+                }
+                s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_query_params(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    map
+}
+
+fn extract_attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{name}=");
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find(&needle) {
+        let idx = search_from + rel;
+        let prev_ok = idx == 0
+            || tag.as_bytes()[idx - 1].is_ascii_whitespace()
+            || tag.as_bytes()[idx - 1] == b'<';
+        if !prev_ok {
+            search_from = idx + needle.len();
+            continue;
+        }
+        let val_start = idx + needle.len();
+        let bytes = tag.as_bytes();
+        if val_start >= bytes.len() {
+            return None;
+        }
+        let quote = bytes[val_start];
+        if quote == b'"' || quote == b'\'' {
+            let rest = &tag[val_start + 1..];
+            if let Some(end) = rest.find(quote as char) {
+                return Some(decode_html_entities(&rest[..end]));
+            }
+            return None;
+        } else {
+            let rest = &tag[val_start..];
+            let end = rest
+                .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                .unwrap_or(rest.len());
+            return Some(decode_html_entities(&rest[..end]));
+        }
+    }
+    None
+}
+
+fn strip_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    decode_html_entities(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn decode_news(page: &str, date: &str) -> Result<NewsData> {
+    let mut ai_items = Vec::new();
+    let mut tech_items = Vec::new();
+    let mut wrong_date = false;
+    let mut pos = 0;
+    let lower = page.to_ascii_lowercase();
+
+    while let Some(rel_start) = lower[pos..].find("<a") {
+        let start = pos + rel_start;
+        let after_a = start + 2;
+        if after_a < lower.len() {
+            let next = lower.as_bytes()[after_a];
+            if !next.is_ascii_whitespace() && next != b'>' {
+                pos = after_a;
+                continue;
+            }
+        }
+        let Some(rel_gt) = page[start..].find('>') else {
+            break;
+        };
+        let open_end = start + rel_gt + 1;
+        let Some(rel_close) = lower[open_end..].find("</a>") else {
+            break;
+        };
+        let close_start = open_end + rel_close;
+        let open_tag = &page[start..open_end];
+        let inner = &page[open_end..close_start];
+        pos = close_start + 4;
+
+        let Some(href) = extract_attr(open_tag, "href") else {
+            continue;
+        };
+        let Some(query_str) = href.strip_prefix("/geek/click?") else {
+            continue;
+        };
+        let query = parse_query_params(query_str);
+        let section = match query.get("c").map(String::as_str) {
+            Some("ai") => "ai",
+            Some("tech") => "tech",
+            _ => continue,
+        };
+        if query.get("d").map(String::as_str) != Some(date) {
+            wrong_date = true;
+            continue;
+        }
+        let title = strip_tags(inner);
+        if title.is_empty() {
+            continue;
+        }
+        let item = NewsItem {
+            title,
+            link: format!("https://www.cyeam.com{href}"),
+        };
+        if section == "ai" {
+            ai_items.push(item);
+        } else {
+            tech_items.push(item);
+        }
+    }
+
+    if ai_items.is_empty() && tech_items.is_empty() {
+        if wrong_date {
+            bail!("Geek 头条日期与播报日期不一致");
+        }
+        bail!("当天 Geek 头条尚未发布");
+    }
+
+    Ok(NewsData {
+        date: date.to_string(),
+        ai_news: NewsSection { news: ai_items },
+        news: NewsSection { news: tech_items },
+    })
+}
+
+async fn fetch_news(date: &str, timeout: Duration) -> Result<NewsData> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .build()?;
+    let url = format!("{GEEK_URL}?d={date}");
+    let page = client.get(&url).send().await?.error_for_status()?.text().await?;
+    decode_news(&page, date)
+}
+
+async fn fetch_with_backoff(date: &str, deadline: DateTime<FixedOffset>) -> Result<NewsData> {
+    let mut delay_secs: u64 = 20;
+    let final_probe = deadline - chrono::Duration::seconds(15);
+    let mut partial: Option<NewsData> = None;
+    let mut last_error = anyhow!("已到取稿截止时间，未能取得当天 Geek 头条");
+
+    loop {
+        let started = beijing_now();
+        let remaining_ms = (deadline - started).num_milliseconds();
+        if remaining_ms <= 0 {
+            break;
+        }
+        let timeout = GEEK_FETCH_TIMEOUT.min(Duration::from_millis(remaining_ms as u64));
+        match fetch_news(date, timeout).await {
+            Err(error) => {
+                last_error = error;
+            }
+            Ok(data) => {
+                if beijing_now() > deadline {
+                    break;
+                }
+                match &mut partial {
+                    None => partial = Some(data),
+                    Some(existing) => {
+                        if !data.ai_news.news.is_empty() {
+                            existing.ai_news = data.ai_news;
+                        }
+                        if !data.news.news.is_empty() {
+                            existing.news = data.news;
+                        }
+                    }
+                }
+                if let Some(ref p) = partial
+                    && !p.ai_news.news.is_empty()
+                    && !p.news.news.is_empty()
+                {
+                    return Ok(p.clone());
+                }
+            }
+        }
+        let now = beijing_now();
+        if started >= final_probe || now >= deadline {
+            break;
+        }
+        let until_probe = (final_probe - now).num_milliseconds().max(0) as u64;
+        let sleep_ms = (delay_secs * 1000).min(until_probe);
+        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+        delay_secs = (delay_secs * 2).min(60);
+    }
+
+    if let Some(data) = partial {
+        return Ok(data);
+    }
+    Err(last_error)
+}
+
+fn weather_condition(code: i64) -> Option<&'static str> {
+    Some(match code {
+        0 => "晴",
+        1 => "以晴为主",
+        2 => "多云",
+        3 => "阴",
+        45 | 48 => "有雾",
+        51 | 53 | 55 => "有毛毛雨",
+        56 | 57 => "有冻毛毛雨",
+        61 => "小雨",
+        63 => "中雨",
+        65 => "大雨",
+        66 | 67 => "有冻雨",
+        71 => "小雪",
+        73 => "中雪",
+        75 => "大雪",
+        77 => "有雪粒",
+        80 | 81 => "有阵雨",
+        82 => "有强阵雨",
+        85 => "有阵雪",
+        86 => "有强阵雪",
+        95 => "有雷暴",
+        96 | 99 => "有雷暴和冰雹",
+        97 => "有强雷暴",
+        _ => return None,
+    })
+}
+
+fn music_for_weather(code: i64, snowfall: f64, gust: f64) -> &'static str {
+    if snowfall > 0.0 || matches!(code, 71 | 73 | 75 | 77 | 85 | 86) {
+        return "morning-snow.wav";
+    }
+    if matches!(
+        code,
+        51 | 53 | 55 | 56 | 57 | 61 | 63 | 65 | 66 | 67 | 80 | 81 | 82 | 95 | 96 | 97 | 99
+    ) {
+        return "morning-rain.wav";
+    }
+    if gust >= WIND_GUST_THRESHOLD {
+        return "morning-wind.wav";
+    }
+    DEFAULT_MUSIC
+}
+
+async fn fetch_weather(date: &str) -> Result<(String, &'static str)> {
+    let url = format!(
+        "{WEATHER_URL}?latitude=39.9042&longitude=116.4074&timezone=Asia%2FShanghai\
+         &daily=weather_code,temperature_2m_min,temperature_2m_max,snowfall_sum,wind_gusts_10m_max\
+         &wind_speed_unit=kmh&forecast_days=1"
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()?;
+    let body: Value = match client.get(&url).send().await {
+        Ok(resp) => resp.error_for_status()?.json().await?,
+        Err(_) => {
+            let direct = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(15))
+                .build()?;
+            direct.get(&url).send().await?.error_for_status()?.json().await?
+        }
+    };
+    let daily = body.get("daily").context("天气响应缺少 daily 字段")?;
+    let times = daily["time"].as_array().context("天气响应缺少 time")?;
+    let index = times
+        .iter()
+        .position(|v| v.as_str() == Some(date))
+        .context("天气响应缺少当天日期")?;
+    let code = daily["weather_code"][index]
+        .as_i64()
+        .context("天气响应缺少 weather_code")?;
+    let conditions = weather_condition(code).context("未知天气代码")?;
+    let low = daily["temperature_2m_min"][index]
+        .as_f64()
+        .context("缺少最低温度")?
+        .round() as i64;
+    let high = daily["temperature_2m_max"][index]
+        .as_f64()
+        .context("缺少最高温度")?
+        .round() as i64;
+    let gust = daily
+        .get("wind_gusts_10m_max")
+        .and_then(|v| v.get(index))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let snowfall = daily
+        .get("snowfall_sum")
+        .and_then(|v| v.get(index))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let mut text = format!("北京今天{conditions}，最低{low}度，最高{high}度。");
+    if gust >= WIND_GUST_THRESHOLD {
+        text.push_str(&format!("最大阵风预计每小时{}公里。", gust.round() as i64));
+    }
+    Ok((text, music_for_weather(code, snowfall, gust)))
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn cyeam_cli() -> PathBuf {
+    let preferred = home_dir().join(".local/bin/cyeam");
+    if preferred.is_file() {
+        return preferred;
+    }
+    let usr_local = PathBuf::from("/usr/local/bin/cyeam");
+    if usr_local.is_file() {
+        return usr_local;
+    }
+    PathBuf::from("cyeam")
+}
+
+async fn run_cyeam(args: &[&str], timeout: Duration) -> Result<Value> {
+    let mut cmd = tokio::process::Command::new(cyeam_cli());
+    cmd.arg("--no-analytics")
+        .args(args)
+        .env("CYEAM_CLI_NO_UPDATE_NOTIFIER", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .context("cyeam 命令超时")??;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let result: Value = serde_json::from_str(&stdout).with_context(|| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        format!("cyeam 输出非 JSON (exit={}): {stderr}", output.status)
+    })?;
+    if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        let msg = result
+            .get("error")
+            .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+            .unwrap_or("cyeam 命令返回失败");
+        bail!("{msg}");
+    }
+    Ok(result.get("data").cloned().unwrap_or(Value::Null))
+}
+
+async fn fetch_calendar(date: &str) -> Result<String> {
+    let data = run_cyeam(&["date", "holiday", date, "--json"], Duration::from_secs(15)).await?;
+    if data.get("date").and_then(Value::as_str) != Some(date) {
+        bail!("日历日期不一致");
+    }
+    let mut parts = Vec::new();
+    if let Some(lunar) = data.get("lunar").and_then(Value::as_str)
+        && !lunar.is_empty()
+    {
+        parts.push(format!("农历{lunar}"));
+    }
+    let mut seen = HashSet::new();
+    if let Some(term) = data.get("term").and_then(Value::as_str)
+        && !term.is_empty()
+        && seen.insert(term.to_string())
+    {
+        parts.push(term.to_string());
+    }
+    if let Some(festivals) = data.get("festivals").and_then(Value::as_array) {
+        for f in festivals.iter().filter_map(Value::as_str) {
+            if !f.is_empty() && seen.insert(f.to_string()) {
+                parts.push(f.to_string());
+            }
+        }
+    }
+    Ok(if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{}。", parts.join("，"))
+    })
+}
+
+fn strip_mail_prefixes(input: &str) -> &str {
+    let mut s = input.trim();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let stripped = ["re:", "fwd:", "fw:", "回复:", "答复:", "转发:", "回复：", "答复：", "转发："]
+            .iter()
+            .find_map(|prefix| {
+                if lower.starts_with(prefix) {
+                    Some(s[prefix.len()..].trim_start())
+                } else if s.starts_with(prefix) {
+                    Some(s[prefix.len()..].trim_start())
+                } else {
+                    None
+                }
+            });
+        match stripped {
+            Some(next) if next.len() < s.len() => s = next,
+            _ => return s,
+        }
+    }
+}
+
+fn clean_spoken(text: &str, limit: usize, strip_mail_prefix: bool) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let base = if strip_mail_prefix {
+        strip_mail_prefixes(&collapsed)
+    } else {
+        collapsed.as_str()
+    };
+    let mut out: String = base.chars().take(limit).collect();
+    if base.chars().count() > limit {
+        out = out
+            .trim_end_matches([' ', ',', '，', '、', ';', '；', ':', '：', '-', '—'])
+            .to_string();
+    }
+    out
+}
+
+pub(crate) fn extract_mail_messages(data: &Value) -> Vec<&Value> {
+    let mut out = Vec::new();
+    if let Some(arr) = data.as_array() {
+        out.extend(arr.iter().filter(|v| v.is_object()));
+        return out;
+    }
+    if let Some(arr) = data.get("messages").and_then(Value::as_array) {
+        out.extend(arr.iter().filter(|v| v.is_object()));
+    }
+    for container in ["results", "accounts"] {
+        if let Some(items) = data.get(container).and_then(Value::as_array) {
+            for item in items {
+                if let Some(arr) = item.get("messages").and_then(Value::as_array) {
+                    out.extend(arr.iter().filter(|v| v.is_object()));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn format_unread_mail(messages: &[&Value]) -> String {
+    let unread: Vec<&Value> = messages
+        .iter()
+        .copied()
+        .filter(|m| m.get("unread").and_then(Value::as_bool) == Some(true))
+        .collect();
+    if unread.is_empty() {
+        return String::new();
+    }
+    let mut subjects = Vec::new();
+    for msg in &unread {
+        if let Some(raw) = msg.get("subject").and_then(Value::as_str) {
+            let subject = clean_spoken(raw, 24, true);
+            if !subject.is_empty() && !subjects.contains(&subject) {
+                subjects.push(subject);
+                if subjects.len() >= MAIL_MAX_SUBJECTS {
+                    break;
+                }
+            }
+        }
+    }
+    let count = unread.len();
+    if subjects.is_empty() {
+        return format!("你有{count}封未读邮件。");
+    }
+    if count == 1 {
+        return format!("你有1封未读邮件，主题是：{}。", subjects[0]);
+    }
+    if count <= subjects.len() {
+        return format!("你有{count}封未读邮件，主题是：{}。", subjects.join("；"));
+    }
+    format!(
+        "你有{count}封未读邮件，最新{}封是：{}。",
+        subjects.len(),
+        subjects.join("；")
+    )
+}
+
+async fn fetch_unread_mail() -> Result<String> {
+    let all_cmd = ["mail", "list", "--all", "--limit", "20"];
+    let local_cmd = ["mail", "local", "list", "--limit", "20"];
+    let mut last_error = anyhow!("无法读取未读邮件");
+    for cmd in [&all_cmd[..], &local_cmd[..]] {
+        match run_cyeam(cmd, Duration::from_secs(20)).await {
+            Ok(data) => {
+                let messages = extract_mail_messages(&data);
+                return Ok(format_unread_mail(&messages));
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+fn parse_iso_date(value: Option<&Value>) -> Option<NaiveDate> {
+    let value = value?;
+    let (raw, tz_name) = if let Some(obj) = value.as_object() {
+        (
+            obj.get("dateTime").and_then(Value::as_str)?,
+            obj.get("timeZone").and_then(Value::as_str).unwrap_or(""),
+        )
+    } else {
+        (value.as_str()?, "")
+    };
+    let raw = raw.trim();
+    if raw.len() < 10 {
+        return None;
+    }
+    let date = NaiveDate::parse_from_str(&raw[..10], "%Y-%m-%d").ok()?;
+    if raw.len() == 10 {
+        return Some(date);
+    }
+    // Parse RFC3339 or UTC Graph datetime to Beijing date.
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.with_timezone(&beijing_offset()).date_naive());
+    }
+    let is_utc = tz_name.eq_ignore_ascii_case("UTC")
+        || tz_name.eq_ignore_ascii_case("GMT")
+        || tz_name.eq_ignore_ascii_case("Etc/UTC");
+    if is_utc {
+        let base = raw.split('.').next().unwrap_or(raw).trim_end_matches('Z');
+        if let Ok(naive) = NaiveDateTime::parse_from_str(base, "%Y-%m-%dT%H:%M:%S")
+            .or_else(|_| NaiveDateTime::parse_from_str(base, "%Y-%m-%d %H:%M:%S"))
+        {
+            return Some(
+                Utc.from_utc_datetime(&naive)
+                    .with_timezone(&beijing_offset())
+                    .date_naive(),
+            );
+        }
+    }
+    Some(date)
+}
+
+fn todo_period_days(task: &Value, due_day: NaiveDate) -> i64 {
+    if let Some(pattern) = task
+        .get("recurrence")
+        .and_then(|r| r.get("pattern"))
+        .and_then(Value::as_object)
+    {
+        let kind = pattern
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let interval = pattern
+            .get("interval")
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+            .max(1);
+        match kind.as_str() {
+            "daily" => return interval,
+            "weekly" => {
+                let days = pattern
+                    .get("daysOfWeek")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                if days > 1 {
+                    return (((7 * interval) as f64) / (days as f64)).round().max(1.0) as i64;
+                }
+                return 7 * interval;
+            }
+            "absolutemonthly" | "relativemonthly" | "monthly" => return 30 * interval,
+            "absoluteyearly" | "relativeyearly" | "yearly" => return 365 * interval,
+            _ => {}
+        }
+    }
+    if let Some(created_day) = parse_iso_date(task.get("createdDateTime"))
+        && due_day > created_day
+    {
+        return (due_day - created_day).num_days();
+    }
+    1
+}
+
+pub(crate) fn todo_lead_days(period_days: i64) -> i64 {
+    if period_days <= 1 {
+        return 0;
+    }
+    let scaled = ((period_days * TODO_MAX_LEAD_DAYS) as f64 / TODO_LEAD_BASE_DAYS as f64).round() as i64;
+    scaled.min(TODO_MAX_LEAD_DAYS)
+}
+
+pub(crate) fn format_todos(tasks: &[Value], today: NaiveDate) -> String {
+    let mut due_items: Vec<(i64, String)> = Vec::new();
+    for task in tasks {
+        if !task.is_object() {
+            continue;
+        }
+        if task
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("completed"))
+        {
+            continue;
+        }
+        let Some(target_day) =
+            parse_iso_date(task.get("dueDateTime")).or_else(|| parse_iso_date(task.get("reminderDateTime")))
+        else {
+            continue;
+        };
+        let delta = (target_day - today).num_days();
+        let lead = todo_lead_days(todo_period_days(task, target_day));
+        if delta > 0 && delta != lead {
+            continue;
+        }
+        let title = task
+            .get("title")
+            .and_then(Value::as_str)
+            .map(|t| clean_spoken(t, 24, false))
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        due_items.push((delta, title));
+    }
+    if due_items.is_empty() {
+        return String::new();
+    }
+    due_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let count = due_items.len();
+    if count == 1 && due_items[0].0 == 0 {
+        return format!("今天有1项待办：{}。", due_items[0].1);
+    }
+    let shown: Vec<String> = due_items
+        .iter()
+        .take(TODO_MAX_ITEMS)
+        .map(|(delta, title)| {
+            if *delta < 0 {
+                format!("{title}，已逾期")
+            } else if *delta == 0 {
+                format!("{title}，今天到期")
+            } else {
+                format!("{title}，{delta}天后到期")
+            }
+        })
+        .collect();
+    let prefix = if count > 1 {
+        format!("待办提醒，共{count}项：")
+    } else {
+        "待办提醒：".to_string()
+    };
+    let suffix = if count > shown.len() { "等。" } else { "。" };
+    format!("{prefix}{}{suffix}", shown.join("；"))
+}
+
+async fn fetch_todos(today: NaiveDate) -> Result<String> {
+    let mut tasks = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let list_ids: Vec<String> = match run_cyeam(&["todo", "lists"], Duration::from_secs(15)).await {
+        Ok(data) => data
+            .get("lists")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|item| {
+                        item.get("wellknownListName").and_then(Value::as_str)
+                            != Some("flaggedEmails")
+                    })
+                    .filter_map(|item| item.get("id").and_then(Value::as_str).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+
+    if list_ids.is_empty() {
+        let data = run_cyeam(&["todo", "list"], Duration::from_secs(15)).await?;
+        if let Some(arr) = data.get("tasks").and_then(Value::as_array) {
+            tasks.extend(arr.iter().cloned());
+        }
+    } else {
+        for list_id in &list_ids {
+            let data =
+                run_cyeam(&["todo", "list", "--list", list_id], Duration::from_secs(15)).await?;
+            if let Some(arr) = data.get("tasks").and_then(Value::as_array) {
+                for task in arr {
+                    if let Some(id) = task.get("id").and_then(Value::as_str)
+                        && !seen_ids.insert(id.to_string())
+                    {
+                        continue;
+                    }
+                    tasks.push(task.clone());
+                }
+            }
+        }
+    }
+
+    Ok(format_todos(&tasks, today))
+}
+
+fn chinese_integer(value: u128, leading: bool) -> String {
+    if value < 10 {
+        return CHINESE_DIGITS[value as usize].to_string();
+    }
+    for (scale, unit) in [
+        (1_000_000_000_000u128, "万亿"),
+        (100_000_000, "亿"),
+        (10_000, "万"),
+        (1_000, "千"),
+        (100, "百"),
+        (10, "十"),
+    ] {
+        if value >= scale {
+            let head = value / scale;
+            let tail = value % scale;
+            let mut words = if leading && value < 20 {
+                unit.to_string()
+            } else {
+                format!("{}{unit}", chinese_integer(head, true))
+            };
+            if tail > 0 {
+                if tail < scale / 10 {
+                    words.push('零');
+                }
+                words.push_str(&chinese_integer(tail, false));
+            }
+            return words;
+        }
+    }
+    String::new()
+}
+
+fn digits_to_chinese(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            c.to_digit(10)
+                .map(|d| CHINESE_DIGITS[d as usize])
+                .unwrap_or(c)
+        })
+        .collect()
+}
+
+fn normalize_halfwidth(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '０'..='９' => char::from_u32((c as u32) - ('０' as u32) + ('0' as u32)).unwrap_or(c),
+            '％' => '%',
+            '．' => '.',
+            '＋' => '+',
+            '－' | '−' => '-',
+            _ => c,
+        })
+        .collect()
+}
+
+pub(crate) fn spoken_numbers(text: &str) -> String {
+    let norm = normalize_halfwidth(text);
+    let chars: Vec<char> = norm.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(norm.len());
+    let mut i = 0;
+
+    while i < n {
+        let mut sign = None;
+        let num_start;
+        if (chars[i] == '+' || chars[i] == '-')
+            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric())
+            && i + 1 < n
+            && chars[i + 1].is_ascii_digit()
+        {
+            sign = Some(chars[i]);
+            num_start = i + 1;
+        } else if chars[i].is_ascii_digit() {
+            num_start = i;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+
+        // Parse integer part (either comma-grouped or plain digits).
+        let mut j = num_start;
+        while j < n && chars[j].is_ascii_digit() {
+            j += 1;
+        }
+        // Check comma-grouped continuation: ,ddd
+        while j + 3 < n
+            && chars[j] == ','
+            && chars[j + 1].is_ascii_digit()
+            && chars[j + 2].is_ascii_digit()
+            && chars[j + 3].is_ascii_digit()
+            && (j - num_start <= 3 || chars[num_start..j].contains(&','))
+        {
+            j += 4;
+        }
+        let integer: String = chars[num_start..j]
+            .iter()
+            .filter(|&&c| c != ',')
+            .collect();
+
+        // Parse optional fractional parts (.digits)+
+        let mut fractions = Vec::new();
+        while j + 1 < n && chars[j] == '.' && chars[j + 1].is_ascii_digit() {
+            let f_start = j + 1;
+            let mut f_end = f_start;
+            while f_end < n && chars[f_end].is_ascii_digit() {
+                f_end += 1;
+            }
+            fractions.push(chars[f_start..f_end].iter().collect::<String>());
+            j = f_end;
+        }
+
+        // Parse optional percent suffix
+        let mut k = j;
+        while k < n && (chars[k] == ' ' || chars[k] == '\t') {
+            k += 1;
+        }
+        let percent = if k < n && chars[k] == '%' {
+            j = k + 1;
+            true
+        } else {
+            false
+        };
+
+        let is_year = integer.len() == 4
+            && fractions.is_empty()
+            && j < n
+            && chars[j] == '年';
+        let mut words = if is_year
+            || integer.len() > 16
+            || (integer.len() > 1 && integer.starts_with('0'))
+        {
+            digits_to_chinese(&integer)
+        } else {
+            integer
+                .parse::<u128>()
+                .map(|v| chinese_integer(v, true))
+                .unwrap_or_else(|_| digits_to_chinese(&integer))
+        };
+        for part in fractions {
+            words.push('点');
+            words.push_str(&digits_to_chinese(&part));
+        }
+        if let Some(s) = sign {
+            out.push(if s == '-' { '负' } else { '正' });
+        }
+        if percent {
+            out.push_str("百分之");
+        }
+        out.push_str(&words);
+        i = j;
+    }
+
+    out
+}
+
+pub(crate) fn make_script(
+    data: Option<&NewsData>,
+    day: NaiveDate,
+    calendar_text: &str,
+    weather_text: &str,
+    mail_text: &str,
+    todo_text: &str,
+) -> String {
+    let weekdays = ['一', '二', '三', '四', '五', '六', '日'];
+    let weekday = weekdays[day.weekday().num_days_from_monday() as usize];
+    let intro = spoken_numbers(&format!(
+        "早上好，该起床啦。今天是{}年{}月{}日，星期{}。{}{}",
+        day.format("%Y"),
+        day.format("%-m"),
+        day.format("%-d"),
+        weekday,
+        calendar_text,
+        weather_text
+    ));
+    let mut prefix = vec![intro.clone()];
+    let mut prefix_len = intro.chars().count();
+    for extra in [mail_text, todo_text] {
+        let spoken = spoken_numbers(extra).trim().to_string();
+        let spoken_len = spoken.chars().count();
+        if !spoken.is_empty() && prefix_len + spoken_len + 1 <= MAX_SCRIPT_CHARS {
+            prefix.push(spoken);
+            prefix_len += spoken_len + 1;
+        }
+    }
+
+    let closing = "以上是今天的早间头条。";
+    let header = "接下来是早间 Geek 头条。";
+    let ai: &[NewsItem] = data.map(|d| d.ai_news.news.as_slice()).unwrap_or(&[]);
+    let tech: &[NewsItem] = data.map(|d| d.news.news.as_slice()).unwrap_or(&[]);
+    let ai_limit = 3usize.max(5usize.saturating_sub(tech.len()));
+    let tech_limit = 2usize.max(5usize.saturating_sub(ai.len()));
+    let choices = [
+        ("AI 前沿", &ai[..ai.len().min(ai_limit)]),
+        ("技术雷达", &tech[..tech.len().min(tech_limit)]),
+    ];
+
+    let mut news_lines = Vec::new();
+    let mut length = prefix_len + 1 + header.chars().count() + 1 + closing.chars().count();
+    for (label, items) in choices {
+        let mut headline = format!("{label}。");
+        for item in items {
+            let title = spoken_numbers(&item.title);
+            let punct = if title.ends_with(['。', '！', '？', '!', '?']) {
+                ""
+            } else {
+                "。"
+            };
+            let line = format!("{headline}{title}{punct}");
+            let line_len = line.chars().count();
+            if length + line_len + 1 <= MAX_SCRIPT_CHARS {
+                news_lines.push(line);
+                length += line_len + 1;
+                headline.clear();
+            }
+        }
+    }
+
+    if news_lines.is_empty() {
+        return prefix.join("\n");
+    }
+    let mut all = prefix;
+    all.push(header.to_string());
+    all.extend(news_lines);
+    all.push(closing.to_string());
+    all.join("\n")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WavFormat {
+    audio_format: u16,
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+}
+
+fn read_wav(path: &Path) -> Result<(WavFormat, Vec<u8>)> {
+    let bytes = fs::read(path).with_context(|| format!("读取 WAV 失败: {}", path.display()))?;
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        bail!("不是合法的 WAV 文件: {}", path.display());
+    }
+    let mut pos = 12;
+    let mut fmt = None;
+    let mut data = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let chunk_start = pos + 8;
+        let chunk_end = chunk_start.saturating_add(size);
+        if chunk_end > bytes.len() {
+            bail!("WAV 块长度越界: {}", path.display());
+        }
+        if id == b"fmt " && size >= 16 {
+            fmt = Some(WavFormat {
+                audio_format: u16::from_le_bytes([bytes[chunk_start], bytes[chunk_start + 1]]),
+                channels: u16::from_le_bytes([bytes[chunk_start + 2], bytes[chunk_start + 3]]),
+                sample_rate: u32::from_le_bytes(
+                    bytes[chunk_start + 4..chunk_start + 8].try_into().unwrap(),
+                ),
+                bits_per_sample: u16::from_le_bytes([
+                    bytes[chunk_start + 14],
+                    bytes[chunk_start + 15],
+                ]),
+            });
+        } else if id == b"data" {
+            data = Some(bytes[chunk_start..chunk_end].to_vec());
+        }
+        pos = chunk_end + (size % 2);
+    }
+    let fmt = fmt.context("WAV 缺少 fmt 块")?;
+    let data = data.context("WAV 缺少 data 块")?;
+    if data.is_empty() {
+        bail!("WAV 音频内容为空: {}", path.display());
+    }
+    Ok((fmt, data))
+}
+
+fn write_wav(path: &Path, fmt: WavFormat, pcm: &[u8]) -> Result<()> {
+    let block_align = fmt.channels * (fmt.bits_per_sample / 8);
+    let byte_rate = fmt.sample_rate * u32::from(block_align);
+    let data_len: u32 = pcm.len().try_into().context("WAV 文件超过 4GB 限制")?;
+    let riff_len = 36u32.checked_add(data_len).context("WAV 长度溢出")?;
+    let temp = path.with_extension("wav.tmp");
+    let mut file = File::create(&temp)?;
+    file.write_all(b"RIFF")?;
+    file.write_all(&riff_len.to_le_bytes())?;
+    file.write_all(b"WAVE")?;
+    file.write_all(b"fmt ")?;
+    file.write_all(&16u32.to_le_bytes())?;
+    file.write_all(&fmt.audio_format.to_le_bytes())?;
+    file.write_all(&fmt.channels.to_le_bytes())?;
+    file.write_all(&fmt.sample_rate.to_le_bytes())?;
+    file.write_all(&byte_rate.to_le_bytes())?;
+    file.write_all(&block_align.to_le_bytes())?;
+    file.write_all(&fmt.bits_per_sample.to_le_bytes())?;
+    file.write_all(b"data")?;
+    file.write_all(&data_len.to_le_bytes())?;
+    file.write_all(pcm)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temp, path)?;
+    Ok(())
+}
+
+fn write_audio(speech: &Path, output: &Path, music_name: &'static str) -> Result<&'static str> {
+    let (voice_fmt, voice_pcm) = read_wav(speech)?;
+    let load_music = |name: &str| -> Result<Vec<u8>> {
+        let path = Path::new("resource").join(name);
+        let (music_fmt, music_pcm) = read_wav(&path)?;
+        if music_fmt != voice_fmt {
+            bail!("起床音乐与克隆语音须为格式一致的非空 WAV");
+        }
+        Ok(music_pcm)
+    };
+    let (chosen, mut combined) = match load_music(music_name) {
+        Ok(pcm) => (music_name, pcm),
+        Err(error) if music_name != DEFAULT_MUSIC => {
+            tracing::warn!(%error, music_name, "起床音乐不可用，使用默认起床音乐");
+            (DEFAULT_MUSIC, load_music(DEFAULT_MUSIC)?)
+        }
+        Err(error) => return Err(error),
+    };
+    combined.extend_from_slice(&voice_pcm);
+    write_wav(output, voice_fmt, &combined)?;
+    Ok(chosen)
+}
+
+async fn synthesize_speech(text: &str, max_steps: Option<u32>, timeout: Duration) -> Result<PathBuf> {
+    let mut cmd = tokio::process::Command::new("scripts/local-voice.sh");
+    cmd.arg("--cache-only");
+    if let Some(steps) = max_steps {
+        cmd.args(["--max-steps", &steps.to_string()]);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().context("无法启动 scripts/local-voice.sh")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes()).await?;
+        drop(stdin);
+    }
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .context("语音合成超时")??;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("语音合成失败 ({}): {}", output.status, stderr.trim());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let path = stdout
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .context("语音合成未返回音频路径")?
+        .trim();
+    Ok(PathBuf::from(path))
+}
+
+async fn run_prepare(cfg: &Config, day: NaiveDate, preview: bool) -> Result<String> {
+    let state = cfg.data_dir.join("news-broadcast");
+    let _lock = lock_state(&state, preview)?;
+    let date = day.format("%Y-%m-%d").to_string();
+    let record_path = state.join(format!("{date}.json"));
+    if !preview && record_path.exists() {
+        let prev: Value = serde_json::from_slice(&fs::read(&record_path)?)?;
+        if matches!(
+            prev.get("status").and_then(Value::as_str),
+            Some("ready" | "sending" | "done" | "queued" | "uncertain" | "failed")
+        ) {
+            return Ok(prev
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string());
+        }
+    }
+
+    let mut record = json!({"date": date, "status": "preparing"});
+    if !preview {
+        save_json(&record_path, &record)?;
+    }
+
+    let result: Result<String> = async {
+        let now = beijing_now();
+        let deadline = now
+            .date_naive()
+            .and_hms_opt(PLAYBACK_HOUR, 0, 0)
+            .unwrap()
+            .and_local_timezone(beijing_offset())
+            .single()
+            .unwrap();
+        let fetch_deadline = deadline - chrono::Duration::minutes(3);
+
+        let calendar_text = match fetch_calendar(&date).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(%e, %date, "calendar 查询失败");
+                String::new()
+            }
+        };
+        let (weather_text, music_name) = match fetch_weather(&date).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(%e, %date, "weather 查询失败");
+                (String::new(), DEFAULT_MUSIC)
+            }
+        };
+        let mail_text = match fetch_unread_mail().await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(%e, %date, "unread_mail 查询失败");
+                String::new()
+            }
+        };
+        let todo_text = match fetch_todos(day).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(%e, %date, "todos 查询失败");
+                String::new()
+            }
+        };
+        let data = if preview {
+            fetch_news(&date, GEEK_FETCH_TIMEOUT).await.ok()
+        } else {
+            fetch_with_backoff(&date, fetch_deadline).await.ok()
+        };
+
+        let suffix = if preview { "-preview" } else { "" };
+        let snapshot = data
+            .as_ref()
+            .map(|d| serde_json::to_value(d).unwrap_or_else(|_| json!({})))
+            .unwrap_or_else(|| json!({"date": date, "ai_news": {"news": []}, "news": {"news": []}}));
+        save_json(&state.join(format!("{date}{suffix}-news.json")), &snapshot)?;
+
+        let text = make_script(
+            data.as_ref(),
+            day,
+            &calendar_text,
+            &weather_text,
+            &mail_text,
+            &todo_text,
+        );
+        let budget_secs = if preview {
+            540
+        } else {
+            (deadline - beijing_now()).num_seconds()
+        };
+        if budget_secs <= 0 {
+            bail!("已到 {PLAYBACK_LABEL}，未能提前完成备播");
+        }
+        let max_steps = if !preview && budget_secs < STANDARD_SYNTH_BUDGET_SECS {
+            record["tts_max_steps"] = json!(4);
+            Some(4)
+        } else {
+            None
+        };
+
+        let speech = synthesize_speech(&text, max_steps, Duration::from_secs(budget_secs as u64)).await?;
+        let audio_dir = if preview {
+            state.join("audio/previews")
+        } else {
+            state.join("audio")
+        };
+        fs::create_dir_all(&audio_dir)?;
+        let out_wav = audio_dir.join(format!("{date}{suffix}.wav"));
+        let used_music = write_audio(&speech, &out_wav, music_name)?;
+
+        let finished = beijing_now();
+        if !preview && finished >= deadline {
+            bail!("已到 {PLAYBACK_LABEL}，未能提前完成备播");
+        }
+        record["status"] = json!("ready");
+        record["text"] = json!(text);
+        record["intro_music"] = json!(used_music);
+        record["prepared_at"] = json!(finished.to_rfc3339());
+        save_json(&state.join(format!("{date}{suffix}.json")), &record)?;
+        Ok(text)
+    }
+    .await;
+
+    match result {
+        Ok(text) => Ok(text),
+        Err(error) => {
+            record["status"] = json!("failed");
+            record["error"] = json!(error.to_string());
+            let err_path = if preview {
+                state.join(format!("{date}-preview-error.json"))
+            } else {
+                record_path
+            };
+            let _ = save_json(&err_path, &record);
+            Err(error)
+        }
+    }
+}
+
+async fn run_play(cfg: &Config, day: NaiveDate) -> Result<()> {
+    let state = cfg.data_dir.join("news-broadcast");
+    let _lock = lock_state(&state, false)?;
+    let date = day.format("%Y-%m-%d").to_string();
+    let path = state.join(format!("{date}.json"));
+    let audio = state.join("audio").join(format!("{date}.wav"));
+    let mut record: Value = if path.exists() {
+        serde_json::from_slice(&fs::read(&path)?)?
+    } else {
+        json!({"date": date})
+    };
+    if matches!(
+        record.get("status").and_then(Value::as_str),
+        Some("sending" | "done" | "queued" | "uncertain")
+    ) {
+        return Ok(());
+    }
+    let legacy_audio = state.join(format!("{date}.wav"));
+    if record.get("status").and_then(Value::as_str) == Some("ready")
+        && !audio.exists()
+        && legacy_audio.is_file()
+    {
+        if let Some(parent) = audio.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(&legacy_audio, &audio)?;
+    }
+    if record.get("status").and_then(Value::as_str) != Some("ready") || !audio.is_file() {
+        if record.get("status").and_then(Value::as_str) != Some("failed") {
+            record["status"] = json!("failed");
+            record["error"] = json!(format!("{PLAYBACK_LABEL} 未找到当天准备好的音频"));
+            save_json(&path, &record)?;
+        }
+        bail!("{PLAYBACK_LABEL} 未找到当天准备好的音频");
+    }
+
+    let text = record
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    record["status"] = json!("sending");
+    record["started_at"] = json!(beijing_now().to_rfc3339());
+    save_json(&path, &record)?;
+
+    match crate::speech::play_news_audio(cfg, &audio, &text).await {
+        Ok(crate::speech::Delivery::Queued(id)) => {
+            record["status"] = json!("queued");
+            record["inbox_id"] = json!(id);
+            save_json(&path, &record)?;
+            Ok(())
+        }
+        Ok(crate::speech::Delivery::Played) => {
+            record["status"] = json!("done");
+            record["finished_at"] = json!(beijing_now().to_rfc3339());
+            save_json(&path, &record)?;
+            Ok(())
+        }
+        Err(error) => {
+            record["status"] = json!("uncertain");
+            record["error"] = json!(error.to_string());
+            save_json(&path, &record)?;
+            Err(error)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_news(date: &str, ai: &str, tech: &str) -> NewsData {
+        NewsData {
+            date: date.to_string(),
+            ai_news: NewsSection {
+                news: if ai.is_empty() {
+                    vec![]
+                } else {
+                    vec![NewsItem {
+                        title: ai.to_string(),
+                        link: String::new(),
+                    }]
+                },
+            },
+            news: NewsSection {
+                news: if tech.is_empty() {
+                    vec![]
+                } else {
+                    vec![NewsItem {
+                        title: tech.to_string(),
+                        link: String::new(),
+                    }]
+                },
+            },
+        }
+    }
 
     #[test]
     fn prepares_before_playback_and_does_not_play_late() {
@@ -126,5 +1524,174 @@ mod tests {
                 DateTime::parse_from_rfc3339(&format!("2026-11-23T{time}+08:00")).unwrap();
             assert_eq!(scheduled_job(timestamp).map(|(_, job)| job), expected);
         }
+    }
+
+    #[test]
+    fn decodes_news_ignoring_stale_dates() {
+        let page = r#"<a href="/geek/click?d=2026-11-23&amp;c=ai&amp;i=0">昨日稿</a><a href="/geek/click?d=2026-11-24&amp;c=tech&amp;i=0">技术今日稿</a>"#;
+        let data = decode_news(page, "2026-11-24").unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 11, 24).unwrap();
+        let text = make_script(Some(&data), day, "", "", "", "");
+        assert!(text.contains("技术雷达。技术今日稿。"));
+        assert!(!text.contains("昨日稿"));
+        assert!(!text.contains("AI 前沿"));
+    }
+
+    #[test]
+    fn todo_lead_days_formula_and_7_day_cap() {
+        for (period, expected) in [
+            (1, 0),
+            (3, 0),
+            (7, 1),
+            (14, 1),
+            (30, 2),
+            (60, 5),
+            (84, 7),
+            (90, 7),
+            (180, 7),
+            (365, 7),
+        ] {
+            assert_eq!(todo_lead_days(period), expected, "period={period}");
+        }
+    }
+
+    #[test]
+    fn format_todos_triggers_only_on_lead_day_due_day_and_overdue() {
+        let daily = json!({
+            "id": "1", "title": "每日打卡", "status": "notStarted",
+            "dueDateTime": {"dateTime": "2026-12-07T00:00:00.0000000", "timeZone": "UTC"},
+            "recurrence": {"pattern": {"type": "daily", "interval": 1}}
+        });
+        let quarterly = json!({
+            "id": "2", "title": "换净水器滤芯", "status": "notStarted",
+            "dueDateTime": {"dateTime": "2026-12-13T00:00:00.0000000", "timeZone": "UTC"},
+            "recurrence": {"pattern": {"type": "absoluteMonthly", "interval": 3}}
+        });
+        let one_off_long = json!({
+            "id": "3", "title": "买药", "status": "notStarted",
+            "createdDateTime": "2026-12-04T10:48:47.0704734Z",
+            "dueDateTime": {"dateTime": "2027-02-26T00:00:00.0000000", "timeZone": "UTC"}
+        });
+        let completed = json!({
+            "id": "4", "title": "已完成项", "status": "completed",
+            "dueDateTime": {"dateTime": "2026-12-06T00:00:00.0000000", "timeZone": "UTC"}
+        });
+        let overdue = json!({
+            "id": "5", "title": "交水费", "status": "notStarted",
+            "dueDateTime": {"dateTime": "2026-12-05T00:00:00.0000000", "timeZone": "UTC"}
+        });
+        let all = vec![daily.clone(), quarterly, one_off_long.clone(), completed, overdue];
+        let text = format_todos(&all, NaiveDate::from_ymd_opt(2026, 12, 6).unwrap());
+        assert!(text.contains("待办提醒，共2项"));
+        assert!(text.contains("交水费，已逾期"));
+        assert!(text.contains("换净水器滤芯，7天后到期"));
+        assert!(!text.contains("每日打卡"));
+        assert!(!text.contains("买药"));
+        assert!(!text.contains("已完成项"));
+
+        assert_eq!(
+            format_todos(&[daily], NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()),
+            "今天有1项待办：每日打卡。"
+        );
+        // 84-day one-off: only on 7 days before (2027-02-19) and due day (2027-02-26).
+        assert_eq!(
+            format_todos(&[one_off_long.clone()], NaiveDate::from_ymd_opt(2027, 2, 18).unwrap()),
+            ""
+        );
+        assert_eq!(
+            format_todos(&[one_off_long.clone()], NaiveDate::from_ymd_opt(2027, 2, 19).unwrap()),
+            "待办提醒：买药，7天后到期。"
+        );
+        assert_eq!(
+            format_todos(&[one_off_long.clone()], NaiveDate::from_ymd_opt(2027, 2, 20).unwrap()),
+            ""
+        );
+        assert_eq!(
+            format_todos(&[one_off_long.clone()], NaiveDate::from_ymd_opt(2027, 2, 25).unwrap()),
+            ""
+        );
+        assert_eq!(
+            format_todos(&[one_off_long], NaiveDate::from_ymd_opt(2027, 2, 26).unwrap()),
+            "今天有1项待办：买药。"
+        );
+
+        let weekly = json!({
+            "id": "6", "title": "周例会", "status": "notStarted",
+            "dueDateTime": {"dateTime": "2026-12-10T00:00:00.0000000", "timeZone": "UTC"},
+            "recurrence": {"pattern": {"type": "weekly", "interval": 1}}
+        });
+        assert_eq!(
+            format_todos(&[weekly.clone()], NaiveDate::from_ymd_opt(2026, 12, 8).unwrap()),
+            ""
+        );
+        assert_eq!(
+            format_todos(&[weekly.clone()], NaiveDate::from_ymd_opt(2026, 12, 9).unwrap()),
+            "待办提醒：周例会，1天后到期。"
+        );
+        assert_eq!(
+            format_todos(&[weekly], NaiveDate::from_ymd_opt(2026, 12, 10).unwrap()),
+            "今天有1项待办：周例会。"
+        );
+    }
+
+    #[test]
+    fn format_unread_mail_extracts_and_summarizes() {
+        let none = json!({"messages": [{"subject": "已读", "unread": false}]});
+        assert_eq!(format_unread_mail(&extract_mail_messages(&none)), "");
+
+        let single = json!({"messages": [{"subject": "Re: 周报确认", "unread": true}]});
+        assert_eq!(
+            format_unread_mail(&extract_mail_messages(&single)),
+            "你有1封未读邮件，主题是：周报确认。"
+        );
+
+        let multi = json!({
+            "accounts": [
+                {"messages": [{"subject": "Fwd: 航班变更提醒", "unread": true}, {"subject": "已读", "unread": false}]},
+                {"messages": [{"subject": "账单通知", "unread": true}, {"subject": "第三封邮件", "unread": true}]}
+            ]
+        });
+        assert_eq!(
+            format_unread_mail(&extract_mail_messages(&multi)),
+            "你有3封未读邮件，最新2封是：航班变更提醒；账单通知。"
+        );
+    }
+
+    #[test]
+    fn make_script_includes_mail_todo_and_spoken_numbers() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let data = sample_news("2026-12-06", "AI 头条", "技术头条");
+        let text = make_script(
+            Some(&data),
+            day,
+            "农历十月廿八。",
+            "北京今天有阵雪，最低-1度，最高4度。",
+            "你有2封未读邮件，主题是：账单通知；周报确认。",
+            "今天有1项待办：买药。",
+        );
+        assert!(text.contains("今天是二零二六年十二月六日，星期日。"));
+        assert!(text.contains("最低负一度，最高四度。"));
+        assert!(text.contains("你有二封未读邮件，主题是：账单通知；周报确认。"));
+        assert!(text.contains("今天有一项待办：买药。"));
+        assert!(text.contains("AI 前沿。AI 头条。"));
+        assert!(text.chars().count() <= MAX_SCRIPT_CHARS);
+
+        let no_news = make_script(
+            None,
+            day,
+            "",
+            "",
+            "你有1封未读邮件，主题是：账单通知。",
+            "今天有1项待办：买药。",
+        );
+        assert!(no_news.contains("你有一封未读邮件"));
+        assert!(no_news.contains("今天有一项待办：买药。"));
+        assert!(!no_news.contains("Geek 头条"));
+    }
+
+    #[test]
+    fn spoken_numbers_handles_years_decimals_and_percents() {
+        assert_eq!(spoken_numbers("2026年12月6日"), "二零二六年十二月六日");
+        assert_eq!(spoken_numbers("-1.5度，增长12.5%"), "负一点五度，增长百分之十二点五");
     }
 }

@@ -21,23 +21,34 @@ fi
 if [[ "$ACTION" == render ]]; then PLIST_DIR="$(mktemp -d /tmp/mr-li-plists.XXXXXX)"; fi
 label() { echo "com.cyeam.mr-li.$1"; }
 plist() { echo "$PLIST_DIR/$(label "$1").plist"; }
+service_bin() {
+  local bin="${MR_LI_BIN:-$ROOT/bin/mr-li}"
+  if [[ ! -x "$bin" && -x "$ROOT/target/release/mr-li" ]]; then
+    bin="$ROOT/target/release/mr-li"
+  fi
+  echo "$bin"
+}
 make_plist() {
-  local name="$1" p
+  local name="$1" p bin path_env
+  bin="$(service_bin)"
+  path_env="$OWNER_HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$OWNER_HOME/.opencode/bin:/usr/bin:/bin:/usr/sbin:/sbin"
   p="$(mktemp "$PLIST_DIR/.mr-li.XXXXXX")"
   /usr/bin/plutil -create xml1 "$p"
   /usr/bin/plutil -insert Label -string "$(label "$name")" "$p"
   /usr/bin/plutil -insert ProgramArguments -xml '<array/>' "$p"
-  /usr/bin/plutil -insert ProgramArguments.0 -string /bin/bash "$p"
-  /usr/bin/plutil -insert ProgramArguments.1 -string "$ROOT/scripts/run.sh" "$p"
-  /usr/bin/plutil -insert ProgramArguments.2 -string "$name" "$p"
-  if [[ "$name" == watchdog ]]; then
-    if [[ "$MODE" == system ]]; then
-      /usr/bin/plutil -replace ProgramArguments.1 -string '/Library/Application Support/com.cyeam.mr-li/watchdog.sh' "$p"
-      /usr/bin/plutil -replace ProgramArguments.2 -string "$ROOT" "$p"
-      /usr/bin/plutil -insert ProgramArguments.3 -string "$OWNER" "$p"
-    else
-      /usr/bin/plutil -insert ProgramArguments.3 -string "$DOMAIN" "$p"
+  if [[ "$name" == watchdog && "$MODE" == system ]]; then
+    /usr/bin/plutil -insert ProgramArguments.0 -string /bin/bash "$p"
+    /usr/bin/plutil -insert ProgramArguments.1 -string '/Library/Application Support/com.cyeam.mr-li/watchdog.sh' "$p"
+    /usr/bin/plutil -insert ProgramArguments.2 -string "$ROOT" "$p"
+    /usr/bin/plutil -insert ProgramArguments.3 -string "$OWNER" "$p"
+  else
+    /usr/bin/plutil -insert ProgramArguments.0 -string "$bin" "$p"
+    /usr/bin/plutil -insert ProgramArguments.1 -string "$name" "$p"
+    if [[ "$name" == watchdog ]]; then
+      /usr/bin/plutil -insert ProgramArguments.2 -string "$DOMAIN" "$p"
     fi
+  fi
+  if [[ "$name" == watchdog ]]; then
     /usr/bin/plutil -insert StartInterval -integer 60 "$p"
   else
     /usr/bin/plutil -insert KeepAlive -bool true "$p"
@@ -45,9 +56,12 @@ make_plist() {
     /usr/bin/plutil -insert ExitTimeOut -integer 30 "$p"
   fi
   /usr/bin/plutil -insert RunAtLoad -bool true "$p"
+  /usr/bin/plutil -insert Umask -integer 63 "$p"
   /usr/bin/plutil -insert WorkingDirectory -string "$ROOT" "$p"
   /usr/bin/plutil -insert EnvironmentVariables -xml '<dict/>' "$p"
   /usr/bin/plutil -insert EnvironmentVariables.HOME -string "$OWNER_HOME" "$p"
+  /usr/bin/plutil -insert EnvironmentVariables.PATH -string "$path_env" "$p"
+  /usr/bin/plutil -insert EnvironmentVariables.MR_LI_ENV -string "${MR_LI_ENV:-$ROOT/.env}" "$p"
   /usr/bin/plutil -insert StandardOutPath -string "$ROOT/logs/$name.log" "$p"
   /usr/bin/plutil -insert StandardErrorPath -string "$ROOT/logs/$name.error.log" "$p"
   /usr/bin/plutil -insert ProcessType -string Background "$p"

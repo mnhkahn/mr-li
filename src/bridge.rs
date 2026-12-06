@@ -243,10 +243,21 @@ impl Bridge {
         {
             match camera::reframe(&self.cfg).await {
                 Ok((media, note)) => {
+                    if note.starts_with("画面中未找到人体")
+                        || note.starts_with("人体目标太小")
+                        || note.starts_with("画面中有多个人")
+                    {
+                        let _ = self
+                            .store
+                            .release_daily_posture_framing(crate::posture::now_epoch(), 300);
+                    }
                     framing_note = Some(note);
                     media
                 }
                 Err(error) => {
+                    let _ = self
+                        .store
+                        .release_daily_posture_framing(crate::posture::now_epoch(), 300);
                     tracing::warn!(%error, "作业自动构图失败，继续抓取坐姿照片");
                     framing_note = Some(format!("云台构图失败：{error}。"));
                     camera::capture(&self.cfg, camera::Capture::Photo).await?

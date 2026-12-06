@@ -489,13 +489,53 @@ impl Store {
     }
     pub fn claim_daily_posture_framing(&self, now: u64) -> Result<bool> {
         // The bridge controls one study camera. Claim the day before any motor command.
-        Ok(self.0.lock().unwrap().execute(
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        let retry_after = tx
+            .query_row(
+                "SELECT value FROM runtime_meta WHERE key='posture_framing_retry_after'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        if now < retry_after {
+            return Ok(false);
+        }
+        let claimed = tx.execute(
             "INSERT INTO runtime_meta(key,value)
              VALUES ('posture_framing_day',date(?1,'unixepoch','+8 hours'))
              ON CONFLICT(key) DO UPDATE SET value=excluded.value
              WHERE runtime_meta.value < excluded.value",
             [now],
-        )? == 1)
+        )? == 1;
+        if claimed {
+            tx.execute(
+                "DELETE FROM runtime_meta WHERE key='posture_framing_retry_after'",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(claimed)
+    }
+    pub fn release_daily_posture_framing(&self, now: u64, cooldown_secs: u64) -> Result<()> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        tx.execute(
+            "DELETE FROM runtime_meta
+             WHERE key='posture_framing_day' AND value=date(?1,'unixepoch','+8 hours')",
+            [now],
+        )?;
+        let retry_after = now.saturating_add(cooldown_secs).to_string();
+        tx.execute(
+            "INSERT INTO runtime_meta(key,value)
+             VALUES ('posture_framing_retry_after',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [retry_after],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
     pub fn posture_enabled(&self, key: &str) -> Result<bool> {
         if !self.homework_active() {
@@ -1289,6 +1329,10 @@ mod tests {
             assert!(!reopened.claim_daily_posture_framing(midnight - 1)?);
             assert!(reopened.claim_daily_posture_framing(midnight)?);
             assert!(!reopened.claim_daily_posture_framing(midnight + 60)?);
+            reopened.release_daily_posture_framing(midnight + 60, 300)?;
+            assert!(!reopened.claim_daily_posture_framing(midnight + 120)?);
+            assert!(reopened.claim_daily_posture_framing(midnight + 360)?);
+            assert!(!reopened.claim_daily_posture_framing(midnight + 420)?);
             Ok(())
         })();
         let _ = std::fs::remove_file(path);

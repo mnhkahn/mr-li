@@ -209,9 +209,9 @@ fn decode_html_entities(input: &str) -> String {
                 "quot" => Some('"'),
                 "apos" | "#39" => Some('\''),
                 "nbsp" => Some(' '),
-                s if s.starts_with("#x") || s.starts_with("#X") => {
-                    u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32)
-                }
+                s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32),
                 s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
                 _ => None,
             };
@@ -371,7 +371,13 @@ async fn fetch_news(date: &str, timeout: Duration) -> Result<NewsData> {
         .timeout(timeout)
         .build()?;
     let url = format!("{GEEK_URL}?d={date}");
-    let page = client.get(&url).send().await?.error_for_status()?.text().await?;
+    let page = client
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
     decode_news(&page, date)
 }
 
@@ -491,7 +497,13 @@ async fn fetch_weather(date: &str) -> Result<(String, &'static str)> {
                 .no_proxy()
                 .timeout(Duration::from_secs(15))
                 .build()?;
-            direct.get(&url).send().await?.error_for_status()?.json().await?
+            direct
+                .get(&url)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?
         }
     };
     let daily = body.get("daily").context("天气响应缺少 daily 字段")?;
@@ -566,7 +578,11 @@ async fn run_cyeam(args: &[&str], timeout: Duration) -> Result<Value> {
     if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
         let msg = result
             .get("error")
-            .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+            .and_then(|e| {
+                e.get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| e.as_str())
+            })
             .unwrap_or("cyeam 命令返回失败");
         bail!("{msg}");
     }
@@ -574,7 +590,11 @@ async fn run_cyeam(args: &[&str], timeout: Duration) -> Result<Value> {
 }
 
 async fn fetch_calendar(date: &str) -> Result<String> {
-    let data = run_cyeam(&["date", "holiday", date, "--json"], Duration::from_secs(15)).await?;
+    let data = run_cyeam(
+        &["date", "holiday", date, "--json"],
+        Duration::from_secs(15),
+    )
+    .await?;
     if data.get("date").and_then(Value::as_str) != Some(date) {
         bail!("日历日期不一致");
     }
@@ -609,17 +629,27 @@ fn strip_mail_prefixes(input: &str) -> &str {
     let mut s = input.trim();
     loop {
         let lower = s.to_ascii_lowercase();
-        let stripped = ["re:", "fwd:", "fw:", "回复:", "答复:", "转发:", "回复：", "答复：", "转发："]
-            .iter()
-            .find_map(|prefix| {
-                if lower.starts_with(prefix) {
-                    Some(s[prefix.len()..].trim_start())
-                } else if s.starts_with(prefix) {
-                    Some(s[prefix.len()..].trim_start())
-                } else {
-                    None
-                }
-            });
+        let stripped = [
+            "re:",
+            "fwd:",
+            "fw:",
+            "回复:",
+            "答复:",
+            "转发:",
+            "回复：",
+            "答复：",
+            "转发：",
+        ]
+        .iter()
+        .find_map(|prefix| {
+            if lower.starts_with(prefix) {
+                Some(s[prefix.len()..].trim_start())
+            } else if s.starts_with(prefix) {
+                Some(s[prefix.len()..].trim_start())
+            } else {
+                None
+            }
+        });
         match stripped {
             Some(next) if next.len() < s.len() => s = next,
             _ => return s,
@@ -804,7 +834,8 @@ pub(crate) fn todo_lead_days(period_days: i64) -> i64 {
     if period_days <= 1 {
         return 0;
     }
-    let scaled = ((period_days * TODO_MAX_LEAD_DAYS) as f64 / TODO_LEAD_BASE_DAYS as f64).round() as i64;
+    let scaled =
+        ((period_days * TODO_MAX_LEAD_DAYS) as f64 / TODO_LEAD_BASE_DAYS as f64).round() as i64;
     scaled.min(TODO_MAX_LEAD_DAYS)
 }
 
@@ -821,8 +852,8 @@ pub(crate) fn format_todos(tasks: &[Value], today: NaiveDate) -> String {
         {
             continue;
         }
-        let Some(target_day) =
-            parse_iso_date(task.get("dueDateTime")).or_else(|| parse_iso_date(task.get("reminderDateTime")))
+        let Some(target_day) = parse_iso_date(task.get("dueDateTime"))
+            .or_else(|| parse_iso_date(task.get("reminderDateTime")))
         else {
             continue;
         };
@@ -898,8 +929,11 @@ async fn fetch_todos(today: NaiveDate) -> Result<String> {
         }
     } else {
         for list_id in &list_ids {
-            let data =
-                run_cyeam(&["todo", "list", "--list", list_id], Duration::from_secs(15)).await?;
+            let data = run_cyeam(
+                &["todo", "list", "--list", list_id],
+                Duration::from_secs(15),
+            )
+            .await?;
             if let Some(arr) = data.get("tasks").and_then(Value::as_array) {
                 for task in arr {
                     if let Some(id) = task.get("id").and_then(Value::as_str)
@@ -1011,10 +1045,7 @@ pub(crate) fn spoken_numbers(text: &str) -> String {
         {
             j += 4;
         }
-        let integer: String = chars[num_start..j]
-            .iter()
-            .filter(|&&c| c != ',')
-            .collect();
+        let integer: String = chars[num_start..j].iter().filter(|&&c| c != ',').collect();
 
         // Parse optional fractional parts (.digits)+
         let mut fractions = Vec::new();
@@ -1040,21 +1071,16 @@ pub(crate) fn spoken_numbers(text: &str) -> String {
             false
         };
 
-        let is_year = integer.len() == 4
-            && fractions.is_empty()
-            && j < n
-            && chars[j] == '年';
-        let mut words = if is_year
-            || integer.len() > 16
-            || (integer.len() > 1 && integer.starts_with('0'))
-        {
-            digits_to_chinese(&integer)
-        } else {
-            integer
-                .parse::<u128>()
-                .map(|v| chinese_integer(v, true))
-                .unwrap_or_else(|_| digits_to_chinese(&integer))
-        };
+        let is_year = integer.len() == 4 && fractions.is_empty() && j < n && chars[j] == '年';
+        let mut words =
+            if is_year || integer.len() > 16 || (integer.len() > 1 && integer.starts_with('0')) {
+                digits_to_chinese(&integer)
+            } else {
+                integer
+                    .parse::<u128>()
+                    .map(|v| chinese_integer(v, true))
+                    .unwrap_or_else(|_| digits_to_chinese(&integer))
+            };
         for part in fractions {
             words.push('点');
             words.push_str(&digits_to_chinese(&part));
@@ -1243,7 +1269,11 @@ fn write_audio(speech: &Path, output: &Path, music_name: &'static str) -> Result
     Ok(chosen)
 }
 
-async fn synthesize_speech(text: &str, max_steps: Option<u32>, timeout: Duration) -> Result<PathBuf> {
+async fn synthesize_speech(
+    text: &str,
+    max_steps: Option<u32>,
+    timeout: Duration,
+) -> Result<PathBuf> {
     let mut cmd = tokio::process::Command::new("scripts/local-voice.sh");
     cmd.arg("--cache-only");
     if let Some(steps) = max_steps {
@@ -1348,7 +1378,9 @@ async fn run_prepare(cfg: &Config, day: NaiveDate, preview: bool) -> Result<Stri
         let snapshot = data
             .as_ref()
             .map(|d| serde_json::to_value(d).unwrap_or_else(|_| json!({})))
-            .unwrap_or_else(|| json!({"date": date, "ai_news": {"news": []}, "news": {"news": []}}));
+            .unwrap_or_else(
+                || json!({"date": date, "ai_news": {"news": []}, "news": {"news": []}}),
+            );
         save_json(&state.join(format!("{date}{suffix}-news.json")), &snapshot)?;
 
         let text = make_script(
@@ -1374,7 +1406,8 @@ async fn run_prepare(cfg: &Config, day: NaiveDate, preview: bool) -> Result<Stri
             None
         };
 
-        let speech = synthesize_speech(&text, max_steps, Duration::from_secs(budget_secs as u64)).await?;
+        let speech =
+            synthesize_speech(&text, max_steps, Duration::from_secs(budget_secs as u64)).await?;
         let audio_dir = if preview {
             state.join("audio/previews")
         } else {
@@ -1580,7 +1613,13 @@ mod tests {
             "id": "5", "title": "交水费", "status": "notStarted",
             "dueDateTime": {"dateTime": "2026-12-05T00:00:00.0000000", "timeZone": "UTC"}
         });
-        let all = vec![daily.clone(), quarterly, one_off_long.clone(), completed, overdue];
+        let all = vec![
+            daily.clone(),
+            quarterly,
+            one_off_long.clone(),
+            completed,
+            overdue,
+        ];
         let text = format_todos(&all, NaiveDate::from_ymd_opt(2026, 12, 6).unwrap());
         assert!(text.contains("待办提醒，共2项"));
         assert!(text.contains("交水费，已逾期"));
@@ -1595,23 +1634,38 @@ mod tests {
         );
         // 84-day one-off: only on 7 days before (2027-02-19) and due day (2027-02-26).
         assert_eq!(
-            format_todos(&[one_off_long.clone()], NaiveDate::from_ymd_opt(2027, 2, 18).unwrap()),
+            format_todos(
+                &[one_off_long.clone()],
+                NaiveDate::from_ymd_opt(2027, 2, 18).unwrap()
+            ),
             ""
         );
         assert_eq!(
-            format_todos(&[one_off_long.clone()], NaiveDate::from_ymd_opt(2027, 2, 19).unwrap()),
+            format_todos(
+                &[one_off_long.clone()],
+                NaiveDate::from_ymd_opt(2027, 2, 19).unwrap()
+            ),
             "待办提醒：买药，7天后到期。"
         );
         assert_eq!(
-            format_todos(&[one_off_long.clone()], NaiveDate::from_ymd_opt(2027, 2, 20).unwrap()),
+            format_todos(
+                &[one_off_long.clone()],
+                NaiveDate::from_ymd_opt(2027, 2, 20).unwrap()
+            ),
             ""
         );
         assert_eq!(
-            format_todos(&[one_off_long.clone()], NaiveDate::from_ymd_opt(2027, 2, 25).unwrap()),
+            format_todos(
+                &[one_off_long.clone()],
+                NaiveDate::from_ymd_opt(2027, 2, 25).unwrap()
+            ),
             ""
         );
         assert_eq!(
-            format_todos(&[one_off_long], NaiveDate::from_ymd_opt(2027, 2, 26).unwrap()),
+            format_todos(
+                &[one_off_long],
+                NaiveDate::from_ymd_opt(2027, 2, 26).unwrap()
+            ),
             "今天有1项待办：买药。"
         );
 
@@ -1621,11 +1675,17 @@ mod tests {
             "recurrence": {"pattern": {"type": "weekly", "interval": 1}}
         });
         assert_eq!(
-            format_todos(&[weekly.clone()], NaiveDate::from_ymd_opt(2026, 12, 8).unwrap()),
+            format_todos(
+                &[weekly.clone()],
+                NaiveDate::from_ymd_opt(2026, 12, 8).unwrap()
+            ),
             ""
         );
         assert_eq!(
-            format_todos(&[weekly.clone()], NaiveDate::from_ymd_opt(2026, 12, 9).unwrap()),
+            format_todos(
+                &[weekly.clone()],
+                NaiveDate::from_ymd_opt(2026, 12, 9).unwrap()
+            ),
             "待办提醒：周例会，1天后到期。"
         );
         assert_eq!(
@@ -1692,6 +1752,9 @@ mod tests {
     #[test]
     fn spoken_numbers_handles_years_decimals_and_percents() {
         assert_eq!(spoken_numbers("2026年12月6日"), "二零二六年十二月六日");
-        assert_eq!(spoken_numbers("-1.5度，增长12.5%"), "负一点五度，增长百分之十二点五");
+        assert_eq!(
+            spoken_numbers("-1.5度，增长12.5%"),
+            "负一点五度，增长百分之十二点五"
+        );
     }
 }

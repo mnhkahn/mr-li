@@ -427,9 +427,14 @@ pub(crate) async fn play_if_allowed(
         tokio::select! {
             result = &mut player => return result.map(|_| Some(true)),
             _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                if playback_interrupted(cfg, generation) || !inbox::focus(cfg).allows_speech() {
-                    // Dropping the player kills its audio child, freeing the lock at once.
+                if playback_interrupted(cfg, generation) {
+                    // A wake superseded this playback; dropping the player kills its
+                    // audio child at once and the content must not resurface.
                     return Ok(None);
+                }
+                if !inbox::focus(cfg).allows_speech() {
+                    // Focus (sleep/quiet) still queues the message for later replay.
+                    return Ok(Some(false));
                 }
             }
         }

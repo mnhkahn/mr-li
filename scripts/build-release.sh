@@ -3,7 +3,9 @@ set -euo pipefail
 umask 077
 ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT"
-cargo test --locked
+# 部署构建在 mini 上跑：并行测试会因 CPU 和端口争抢把时序敏感的语音/HA 用例误报成失败，
+# 挡住发布并误播升级失败，所以这里单线程跑全套。
+cargo test --locked -- --test-threads=1
 cargo build --locked --release
 if [[ "${MR_LI_BUILD_POSE:-0}" == 1 ]]; then
   cargo test --locked --features pose --bin mr-li-pose

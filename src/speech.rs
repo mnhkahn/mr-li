@@ -13,6 +13,29 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SYSTEM_PROGRAM: &str = "/usr/bin/say";
 const CLONE_SCRIPT: &str = "local-voice.sh";
+const RESOURCE_VOICE_DIR: &str = "resource/voice";
+
+// Phrases that repeat verbatim every session speak through pre-generated
+// clone-voice audio under resource/voice/ (scripts/generate-voice-assets.sh);
+// everything else takes the system voice, which needs no per-utterance synthesis.
+pub(crate) const RATE_LIMIT_REPLY: &str = "我听到了，但当前模型限流了，请稍后再试。";
+pub(crate) const FAILURE_REPLY: &str = "我听到了，但这次处理失败了，请稍后再试。";
+
+fn canned_asset(text: &str) -> Option<&'static str> {
+    const PHRASES: &[(&str, &str)] = &[
+        ("我在，请说。", "wake.wav"),
+        ("好的，再见。", "goodbye.wav"),
+        (RATE_LIMIT_REPLY, "rate-limited.wav"),
+        (FAILURE_REPLY, "failure.wav"),
+        ("私人通知。", "private-notice.wav"),
+        ("系统新闻。", "system-news.wav"),
+    ];
+    let trimmed = text.trim();
+    PHRASES
+        .iter()
+        .find(|(phrase, _)| *phrase == trimmed)
+        .map(|(_, file)| *file)
+}
 
 #[derive(Clone, Copy)]
 enum Voice {
@@ -117,7 +140,7 @@ fn select(cfg: &Config, voice: Voice) -> Result<()> {
 }
 
 pub fn voice_command(cfg: &Config, args: &str) -> Result<String> {
-    const USAGE: &str = "/voice tingting 切换到系统 Ting-Ting\n/voice clone 切换到本地克隆音色";
+    const USAGE: &str = "/voice tingting 全部使用系统 Ting-Ting\n/voice clone 克隆音色：固定短语播预生成音频，动态文字离线合成较慢";
     let voice = match args {
         "" | "status" => {
             let current = match selection(cfg)? {
@@ -342,12 +365,41 @@ pub(crate) async fn play_if_allowed(cfg: &Config, text: &str, timeout: Duration)
 }
 
 async fn speak_with_selection(cfg: &Config, text: &str, timeout: Duration) -> Result<()> {
+    // Fixed phrases replay pre-generated clone audio from resource/voice;
+    // dynamic replies keep the configured voice so they stay interactive.
+    if let Some(file) = canned_asset(text)
+        && !matches!(selection(cfg)?, Some(Voice::TingTing))
+    {
+        let asset = Path::new(RESOURCE_VOICE_DIR).join(file);
+        if asset.is_file() {
+            return play_asset(&asset, timeout).await;
+        }
+    }
     let (program, voice) = match selection(cfg)? {
         Some(Voice::TingTing) => (Voice::TingTing.program(cfg), "Ting-Ting"),
         Some(voice) => (voice.program(cfg), cfg.speak_voice.as_str()),
         None => (Path::new(&cfg.speech_program), cfg.speak_voice.as_str()),
     };
     play(program, voice, cfg, text, timeout).await
+}
+
+async fn play_asset(path: &Path, timeout: Duration) -> Result<()> {
+    let mut child = tokio::process::Command::new("/usr/bin/afplay")
+        .arg(path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("无法播放预生成语音")?;
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => ensure!(status.context("等待预生成语音播放失败")?.success(), "预生成语音播放失败"),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            anyhow::bail!("播报超过 {} 秒，已停止", timeout.as_secs());
+        }
+    }
+    Ok(())
 }
 fn validate_text(text: &str) -> Result<()> {
     ensure!(!text.trim().is_empty(), "用法：/speak 要播报的文字");
@@ -443,6 +495,23 @@ mod tests {
         assert_eq!(text("/speak"), None);
         assert_eq!(text("/speaker hello"), None);
         assert_eq!(text("/speak stop talking"), Some("stop talking"));
+    }
+    #[test]
+    fn fixed_phrases_resolve_to_pregenerated_assets_while_dynamic_text_does_not() {
+        let canned = [
+            ("我在，请说。", "wake.wav"),
+            ("好的，再见。", "goodbye.wav"),
+            (RATE_LIMIT_REPLY, "rate-limited.wav"),
+            (FAILURE_REPLY, "failure.wav"),
+            ("私人通知。", "private-notice.wav"),
+            ("系统新闻。", "system-news.wav"),
+        ];
+        for (phrase, file) in canned {
+            assert_eq!(canned_asset(phrase), Some(file));
+            assert_eq!(canned_asset(&format!("  {phrase} ")), Some(file));
+        }
+        assert_eq!(canned_asset("我在，请说"), None);
+        assert_eq!(canned_asset("今天天气不错，适合出去玩。"), None);
     }
     #[tokio::test]
     async fn text_is_literal_stdin_and_not_options_or_shell() -> Result<()> {

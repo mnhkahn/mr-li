@@ -149,8 +149,8 @@ fn enqueue(store: &Store, origin: &Job, text: &str) -> Result<Job> {
     store.insert(&job)?;
     Ok(job)
 }
-const RATE_LIMIT_REPLY: &str = "我听到了，但当前模型限流了，请稍后再试。";
-const FAILURE_REPLY: &str = "我听到了，但这次处理失败了，请稍后再试。";
+
+use crate::speech::{FAILURE_REPLY, RATE_LIMIT_REPLY};
 
 fn spoken_result(value: &Value) -> Result<String> {
     let raw = value["result"].as_str().context("缺少任务结果")?;

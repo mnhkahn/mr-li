@@ -44,6 +44,8 @@ fi
 mkdir -p "$DEST/resource"
 cp resource/feishu-replies.txt "$DEST/resource/"
 cp resource/morning-mood.wav resource/morning-rain.wav resource/morning-snow.wav resource/morning-wind.wav "$DEST/resource/"
+mkdir -p "$DEST/resource/voice"
+cp resource/voice/*.wav "$DEST/resource/voice/"
 cp scripts/smoke-builtin.py "$DEST/scripts/"
 cp scripts/smoke-home-assistant.py scripts/ha-sync-toolbox.sh "$DEST/scripts/"
 cp scripts/voice-clone.py scripts/voice-clone.sh "$DEST/scripts/"

@@ -225,7 +225,10 @@ async fn flush(cfg: &Config) -> Result<()> {
     };
     let _lock = lock?;
     if let Some((last, text)) = next_batch(cfg)?
-        && speech::play_if_allowed(cfg, &text, Duration::from_secs(360)).await?
+        && matches!(
+            speech::play_if_allowed(cfg, &text, Duration::from_secs(360)).await?,
+            Some(true)
+        )
     {
         acknowledge(cfg, last)?;
     }

@@ -2,14 +2,43 @@
 use crate::{config::Config, inbox};
 use anyhow::{Context, Result, ensure};
 use std::{
+    collections::HashMap,
     fs,
     io::{ErrorKind, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+// Bumping the generation of a speaker (keyed by its data dir, like the audio
+// lock) tells every in-process playback loop on that speaker to stop, so a wake
+// prompt can never queue behind a long broadcast holding the speaker lock.
+fn generations() -> &'static Mutex<HashMap<PathBuf, u64>> {
+    static PLAYBACK_GENERATIONS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    PLAYBACK_GENERATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn interrupt_playback(cfg: &Config) {
+    let mut map = generations().lock().expect("playback generations");
+    let next = map.get(&cfg.data_dir).copied().unwrap_or(0) + 1;
+    map.insert(cfg.data_dir.clone(), next);
+}
+
+fn capture_playback_generation(cfg: &Config) -> u64 {
+    generations()
+        .lock()
+        .expect("playback generations")
+        .get(&cfg.data_dir)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn playback_interrupted(cfg: &Config, started: u64) -> bool {
+    capture_playback_generation(cfg) != started
+}
 
 const SYSTEM_PROGRAM: &str = "/usr/bin/say";
 const CLONE_SCRIPT: &str = "local-voice.sh";
@@ -238,14 +267,31 @@ pub async fn play_news_audio(cfg: &Config, audio: &Path, text: &str) -> Result<D
     if !inbox::focus(cfg).allows_speech() {
         return queue();
     }
+    let generation = capture_playback_generation(cfg);
     let mut child = tokio::process::Command::new("/usr/bin/afplay")
         .arg(audio)
         .kill_on_drop(true)
         .spawn()
         .context("无法播放早间新闻音频")?;
-    let status = tokio::time::timeout(Duration::from_secs(240), child.wait())
-        .await
-        .context("早间新闻播放超时")??;
+    let status = tokio::time::timeout(Duration::from_secs(240), async {
+        loop {
+            tokio::select! {
+                status = child.wait() => break status.map(Some),
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    if playback_interrupted(cfg, generation) {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        break Ok(None);
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .context("早间新闻播放超时")??;
+    let Some(status) = status else {
+        return Ok(Delivery::Played);
+    };
     ensure!(status.success(), "早间新闻播放器退出：{status}");
     Ok(Delivery::Played)
 }
@@ -270,7 +316,23 @@ pub async fn speak_posture(cfg: &Config, text: &str, scope: &str) -> Result<()> 
     Ok(())
 }
 pub async fn speak_wake(cfg: &Config) -> Result<()> {
-    speak_progress(&posture_audio(cfg), "我在，请说。").await
+    let cfg = posture_audio(cfg);
+    if !inbox::focus(&cfg).allows_speech() {
+        return Ok(());
+    }
+    // The wake prompt is a barge-in: cut whatever plays, then never queue behind
+    // a stale lock holder (an external CLI speak) — overlap for one phrase instead.
+    interrupt_playback(&cfg);
+    let lock = match tokio::time::timeout(Duration::from_millis(800), audio_lock(&cfg, false)).await
+    {
+        Ok(result) => Some(result?),
+        Err(_) => None,
+    };
+    // 800ms of lock patience plus this playback cap keeps the whole prompt
+    // inside the ESP32_PROMPT_TIMEOUT budget, so the phrase is never clipped.
+    let outcome = play_if_allowed(&cfg, "我在，请说。", Duration::from_secs(2)).await;
+    drop(lock);
+    outcome.map(|_| ())
 }
 
 pub(crate) async fn audio_lock(cfg: &Config, exclusive: bool) -> Result<fs::File> {
@@ -304,17 +366,18 @@ async fn broadcast(
     scope: Option<&str>,
     timeout: Duration,
 ) -> Result<Delivery> {
-    if speak_shared(cfg, text, timeout).await? {
-        Ok(Delivery::Played)
-    } else {
-        Ok(Delivery::Queued(inbox::enqueue(cfg, scope, text)?))
+    match speak_shared(cfg, text, timeout).await? {
+        // An interrupted playback was superseded by a wake; it must not resurface
+        // from the inbox, so it still counts as played.
+        None | Some(true) => Ok(Delivery::Played),
+        Some(false) => Ok(Delivery::Queued(inbox::enqueue(cfg, scope, text)?)),
     }
 }
 
-async fn speak_shared(cfg: &Config, text: &str, timeout: Duration) -> Result<bool> {
+async fn speak_shared(cfg: &Config, text: &str, timeout: Duration) -> Result<Option<bool>> {
     validate_text(text)?;
     if !inbox::focus(cfg).allows_speech() {
-        return Ok(false);
+        return Ok(Some(false));
     }
     let deadline = tokio::time::Instant::now() + timeout;
     let _lock = tokio::time::timeout_at(deadline, audio_lock(cfg, false))
@@ -336,8 +399,12 @@ pub async fn ask_aloud(cfg: &Config, question: &str) -> Result<fs::File> {
     let lock = tokio::time::timeout(Duration::from_secs(20), audio_lock(cfg, true))
         .await
         .context("喇叭忙，无法播报问题")??;
+    // A wake interrupting the question still lets the caller proceed to record.
     ensure!(
-        play_if_allowed(cfg, &format!("请回答。{question}"), Duration::from_secs(95)).await?,
+        !matches!(
+            play_if_allowed(cfg, &format!("请回答。{question}"), Duration::from_secs(95)).await?,
+            Some(false)
+        ),
         "当前禁止语音播报，请用文字询问"
     );
     // Keep ordinary broadcasts quiet until the caller finishes recording.
@@ -345,18 +412,24 @@ pub async fn ask_aloud(cfg: &Config, question: &str) -> Result<fs::File> {
 }
 
 // The caller holds the audio lock. Dropping the player stops its audio child.
-pub(crate) async fn play_if_allowed(cfg: &Config, text: &str, timeout: Duration) -> Result<bool> {
+pub(crate) async fn play_if_allowed(
+    cfg: &Config,
+    text: &str,
+    timeout: Duration,
+) -> Result<Option<bool>> {
     if !inbox::focus(cfg).allows_speech() {
-        return Ok(false);
+        return Ok(Some(false));
     }
+    let generation = capture_playback_generation(cfg);
     let player = speak_with_selection(cfg, text, timeout);
     tokio::pin!(player);
     loop {
         tokio::select! {
-            result = &mut player => return result.map(|_| true),
+            result = &mut player => return result.map(|_| Some(true)),
             _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                if !inbox::focus(cfg).allows_speech() {
-                    return Ok(false);
+                if playback_interrupted(cfg, generation) || !inbox::focus(cfg).allows_speech() {
+                    // Dropping the player kills its audio child, freeing the lock at once.
+                    return Ok(None);
                 }
             }
         }
@@ -391,7 +464,10 @@ async fn play_asset(path: &Path, timeout: Duration) -> Result<()> {
         .spawn()
         .context("无法播放预生成语音")?;
     match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(status) => ensure!(status.context("等待预生成语音播放失败")?.success(), "预生成语音播放失败"),
+        Ok(status) => ensure!(
+            status.context("等待预生成语音播放失败")?.success(),
+            "预生成语音播放失败"
+        ),
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -494,6 +570,50 @@ mod tests {
         assert_eq!(text("/speak"), None);
         assert_eq!(text("/speaker hello"), None);
         assert_eq!(text("/speak stop talking"), Some("stop talking"));
+    }
+    #[tokio::test]
+    async fn wake_cuts_a_running_playback_and_never_queues_behind_a_busy_speaker() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("mr-li-speech-wake-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let mut cfg = Config::fixture();
+        cfg.data_dir = dir.join("data");
+        cfg.speech_program = dir.join("worker").display().to_string();
+        let spoken = dir.join("spoken");
+        std::fs::write(
+            &dir.join("worker"),
+            format!(
+                "#!/bin/sh\ntext=$(cat)\ncase \"$text\" in *很长*) sleep 30 ;; esac\necho \"$text\" >> '{}'\n",
+                spoken.display()
+            ),
+        )?;
+        std::fs::set_permissions(&dir.join("worker"), std::fs::Permissions::from_mode(0o700))?;
+
+        let playback_cfg = cfg.clone();
+        let playback = tokio::spawn(async move {
+            play_if_allowed(&playback_cfg, "早间新闻正文很长", Duration::from_secs(120)).await
+        });
+        let holder = tokio::spawn({
+            let cfg = cfg.clone();
+            async move {
+                let _lock = audio_lock(&cfg, true).await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let started = std::time::Instant::now();
+        speak_wake(&cfg).await?;
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(3), "wake took {elapsed:?}");
+
+        let interrupted = playback.await.expect("playback task")?;
+        assert_eq!(interrupted, None, "interrupted playback must not complete");
+        let spoken = std::fs::read_to_string(dir.join("spoken"))?;
+        assert!(spoken.contains("我在，请说。"));
+        assert!(!spoken.contains("很长"));
+        holder.abort();
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
     #[test]
     fn fixed_phrases_resolve_to_pregenerated_assets_while_dynamic_text_does_not() {

@@ -274,7 +274,8 @@ impl Config {
             pose_detector: None,
             pose_roi: String::new(),
             photo_archive_dir: std::env::temp_dir().join("mr-li-test-photo-archive"),
-            resource_dir: std::env::temp_dir().join(format!("mr-li-test-resource-{}", uuid::Uuid::new_v4())),
+            resource_dir: std::env::temp_dir()
+                .join(format!("mr-li-test-resource-{}", uuid::Uuid::new_v4())),
             speech_program: "/usr/bin/say".into(),
             focus_assertions: None,
             news_enabled: false,

@@ -119,6 +119,7 @@ def fail_revision(root, state, revision, error):
 
 
 SKIP_MESSAGE = '程序内容与当前版本相同，本次已跳过升级。'
+START_MESSAGE = '检测到新版本，开始升级。'
 
 
 def run(args, **kwargs):
@@ -475,6 +476,24 @@ def deploy(root, package, domain, data_dir=None):
     announce_upgrade(root, value, previous)
 
 
+def announce_start(root, state, revision):
+    # Say it once per revision: backoff retries and rebuilds of the same commit stay silent.
+    record = state / 'start-announced.json'
+    try:
+        if record.exists() and json.loads(record.read_text()).get('revision') == revision:
+            return
+    except (OSError, ValueError):
+        pass
+    try:
+        write_json(record, {'revision': revision})
+    except OSError:
+        return
+    try:
+        speak(root, START_MESSAGE, timeout=60)
+    except Exception as error:
+        print('Start announcement failed: ' + str(error), flush=True)
+
+
 def remote_package(root, config):
     """Fetch origin and build a package when a new revision is found.
 
@@ -508,6 +527,7 @@ def remote_package(root, config):
     # Dedicated checkout; never reset the user's working tree or deployment data.
     run(['git', '-C', source, 'reset', '--hard', revision])
     run(['git', '-C', source, 'clean', '-fd'])
+    announce_start(root, state, revision)
     build_env = dict(os.environ)
     build_env['PATH'] = str(Path.home() / '.cargo/bin') + os.pathsep + os.environ.get('PATH', '')
     if config.get('pose'):

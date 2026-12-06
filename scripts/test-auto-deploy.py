@@ -176,7 +176,8 @@ class DeploymentTests(unittest.TestCase):
 
         def fake_build(args, **kwargs):
             if str(args[0]) == '/bin/bash':
-                self.assertFalse((self.root / '.data/utterances').exists())
+                self.assertEqual(
+                    (self.root / '.data/utterances').read_text().splitlines(), [auto.START_MESSAGE])
                 self.assertEqual(kwargs['cwd'], remote)
                 self.assertEqual(auto.output(['git', '-C', remote, 'rev-parse', 'HEAD']), revision)
                 auto.shutil.copytree(self.package, built)
@@ -189,7 +190,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(auto.validate(built)['revision'], revision)
         self.assertEqual(self.old_binary.read_text(), 'old executable')
 
-    def test_build_failure_is_announced_once_and_never_says_start(self):
+    def test_build_failure_announces_start_once_then_failure_once(self):
         _, config = self.prepare_remote(self.value['revision'])
         (self.source / 'scripts').mkdir()
         (self.source / 'scripts/build-release.sh').write_text('exit 1\n')
@@ -198,13 +199,13 @@ class DeploymentTests(unittest.TestCase):
         with patch.object(auto, 'speak') as speak:
             with self.assertRaisesRegex(subprocess.CalledProcessError, 'build-release.sh'):
                 auto.remote_package(self.root, config)
-            speak.assert_called_once()
-            text = speak.call_args[0][1]
-            self.assertTrue(text.startswith('升级失败：'))
-            self.assertNotIn('开始', text)
+            texts = [call.args[1] for call in speak.call_args_list]
+            self.assertEqual(texts[0], auto.START_MESSAGE)
+            self.assertTrue(texts[1].startswith('升级失败：'))
+            self.assertNotIn('开始', texts[1])
             # Within the cooldown the same revision is skipped silently.
             self.assertEqual(auto.remote_package(self.root, config), (None, None))
-            speak.assert_called_once()
+            self.assertEqual(speak.call_count, 2)
 
     def test_failure_announcement_error_does_not_hide_build_failure(self):
         _, config = self.prepare_remote(self.value['revision'])

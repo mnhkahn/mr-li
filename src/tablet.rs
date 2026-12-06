@@ -144,6 +144,19 @@ impl IntoResponse for ApiError {
 fn error(status: StatusCode, e: impl std::fmt::Display) -> ApiError {
     ApiError(status, e.to_string())
 }
+fn parse_homework_cli_json(output: &std::process::Output) -> Option<Value> {
+    serde_json::from_slice(&output.stdout)
+        .ok()
+        .or_else(|| serde_json::from_slice(&output.stderr).ok())
+}
+
+fn homework_cli_error(value: &Value, fallback: &str) -> String {
+    match value["error"]["message"].as_str().map(str::trim) {
+        Some(message) if !message.is_empty() => format!("{fallback}：{message}"),
+        _ => fallback.into(),
+    }
+}
+
 impl Gateway {
     pub fn open(cfg: Arc<Config>) -> Result<Arc<Self>> {
         let dir = cfg.data_dir.join("tablet");
@@ -238,7 +251,6 @@ impl Gateway {
             )
             .env("CYEAM_CLI_NO_UPDATE_NOTIFIER", "1")
             .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
         if let Some(device) = device {
             command.args(["--device", device]);
@@ -246,12 +258,12 @@ impl Gateway {
         let output = tokio::time::timeout(Duration::from_secs(65), command.output())
             .await
             .context("平板网关采集超时")??;
-        let value: Value = serde_json::from_slice(&output.stdout).context("平板网关响应无效")?;
+        let value = parse_homework_cli_json(&output).context("平板网关响应无效")?;
         if !output.status.success() || value["ok"] != true {
             if value["error"]["code"] == "SCREEN_CAPTURE_UNAVAILABLE" {
                 bail!("平板截屏不可用，请检查截屏权限和屏幕状态");
             }
-            bail!("平板网关采集失败");
+            bail!("{}", homework_cli_error(&value, "平板网关采集失败"));
         }
         self.validate_cloud_report_image(id, &path)?;
         let returned_device = value["data"]["device_id"]
@@ -747,16 +759,14 @@ impl Gateway {
             .args(["--no-analytics", "device", "list"])
             .env("CYEAM_CLI_NO_UPDATE_NOTIFIER", "1")
             .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(5), command.output())
             .await
             .context("作业平板连接查询超时")??;
-        let response: Value = serde_json::from_slice(&output.stdout).context("作业网关响应无效")?;
-        ensure!(
-            output.status.success() && response["ok"] == true,
-            "作业网关查询失败"
-        );
+        let response = parse_homework_cli_json(&output).context("作业网关响应无效")?;
+        if !output.status.success() || response["ok"] != true {
+            bail!("{}", homework_cli_error(&response, "作业网关查询失败"));
+        }
         response["data"]["devices"]
             .as_array()
             .cloned()
@@ -1544,7 +1554,7 @@ printf '%s\n' '{"ok":true,"data":{"devices":[{"name":"学习平板","online":tru
             r#"#!/bin/sh
 printf '%s\n' "$3" >> "$(dirname "$0")/calls"
 if [ "$3" = screenshot ]; then
-    printf '%s\n' '{"ok":false,"error":{"code":"SCREEN_CAPTURE_UNAVAILABLE"}}'
+    printf '%s\n' '{"ok":false,"error":{"code":"SCREEN_CAPTURE_UNAVAILABLE","message":"请在家长设置中启用屏幕截图无障碍服务"}}' >&2
     exit 1
 fi
 printf '\377\330\377' > "$5"

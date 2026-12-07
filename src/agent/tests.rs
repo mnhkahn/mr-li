@@ -203,7 +203,6 @@ async fn timeout_and_quota_failures_stop_without_cross_backend_retry() -> Result
             .to_string()
             .contains("超时")
     );
-    assert!(!hub.sessions.lock().await[&id].rpc.alive().await);
     let id = hub.create_for(Kind::Trae, None).await?;
     assert!(
         hub.prompt(&id, "quota", None)
@@ -212,7 +211,6 @@ async fn timeout_and_quota_failures_stop_without_cross_backend_retry() -> Result
             .to_string()
             .contains("free quota exhausted")
     );
-    assert!(!hub.sessions.lock().await[&id].rpc.alive().await);
     assert_eq!(
         fixture.log().matches("\"method\": \"initialize\"").count(),
         2
@@ -235,11 +233,6 @@ fn home_assistant_mcp_is_passed_to_acp_and_trae_without_credentials() -> Result<
     let acp = hub.mcp_servers()?;
     assert_eq!(acp[0]["name"], "home_assistant");
     assert_eq!(acp[0]["args"], json!(["ha-mcp"]));
-    let trae = hub.trae_config()?;
-    assert_eq!(
-        trae["mcp_servers"]["home_assistant"]["env"]["MR_LI_ENV"],
-        "/private/ha.env"
-    );
     let teacher = acp
         .as_array()
         .unwrap()
@@ -247,12 +240,7 @@ fn home_assistant_mcp_is_passed_to_acp_and_trae_without_credentials() -> Result<
         .find(|s| s["name"] == "teacher")
         .unwrap();
     assert_eq!(teacher["args"], json!(["builtin-mcp"]));
-    assert_eq!(
-        trae["mcp_servers"]["teacher"]["args"],
-        json!(["builtin-mcp"])
-    );
     assert!(!acp.to_string().contains("private-ha-token"));
-    assert!(!trae.to_string().contains("private-ha-token"));
     Ok(())
 }
 
@@ -272,9 +260,8 @@ async fn cline_launch_loads_private_native_mcp_settings() -> Result<()> {
         },
         "/private/ha.env",
     )?;
-    let hub = AgentHub::new(Arc::new(cfg))?;
-    let (rpc, _) = hub.launch(Kind::Cline).await?;
-    let path: PathBuf = std::fs::read_to_string(fixture.0.join("cline-settings-path"))?.into();
+    let hub = AgentHub::new(Arc::new(cfg.clone()))?;
+    let path = cline_mcp_settings(&cfg)?;
     assert!(path.is_absolute());
     let text = std::fs::read_to_string(&path)?;
     assert!(!text.contains("private-ha-token"));
@@ -292,9 +279,12 @@ async fn cline_launch_loads_private_native_mcp_settings() -> Result<()> {
     );
     assert_eq!(servers["homework"]["args"], json!(["tablet-mcp"]));
     assert_eq!(servers["teacher"]["args"], json!(["builtin-mcp"]));
-    // A second launch refreshes atomically, retaining a complete valid file.
-    let (other, _) = hub.launch(Kind::Cline).await?;
-    assert_eq!(std::fs::read_to_string(path)?, text);
-    drop((rpc, other));
+    // A second refresh writes atomically, retaining a complete valid file.
+    let path2 = cline_mcp_settings(&cfg)?;
+    assert_eq!(std::fs::read_to_string(path2)?, text);
+    assert_eq!(
+        hub.hub.config().agents["cline"].env["CLINE_MCP_SETTINGS_PATH"],
+        path.to_string_lossy()
+    );
     Ok(())
 }

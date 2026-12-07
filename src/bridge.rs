@@ -827,7 +827,11 @@ impl Bridge {
                     action => commands::ha_result(action.unwrap_or(""), &value),
                 }
             }
-            "/skills" | "/mcp" if self.selected_agent(&j.key)? != Kind::OpenCode => Ok(
+            "/hub" => crate::hub::command(&self.agents.hub, args).await,
+            "/skills" if self.selected_agent(&j.key)? != Kind::OpenCode => {
+                crate::hub::format_skills(&self.agents.hub)
+            }
+            "/mcp" if self.selected_agent(&j.key)? != Kind::OpenCode => Ok(
                 "此 Agent 的技能和 MCP 由其 CLI 配置及会话管理；平板 MCP 会在创建会话时传入。"
                     .into(),
             ),

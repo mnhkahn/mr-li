@@ -8,6 +8,7 @@ mod feishu;
 mod files;
 mod forms;
 mod home_assistant;
+mod hub;
 mod inbox;
 mod lamp;
 mod memory;
@@ -187,6 +188,12 @@ async fn main() -> Result<()> {
         println!("{}", agent::AgentHub::new(cfg.clone())?.diagnostics());
         return Ok(());
     }
+    if mode == "hub" {
+        let args = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
+        let agents = agent::AgentHub::new(cfg.clone())?;
+        println!("{}", hub::command(&agents.hub, &args).await?);
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("check") {
         println!("配置检查通过（未连接飞书或调用模型）");
         return Ok(());
@@ -204,6 +211,18 @@ async fn main() -> Result<()> {
         tracing::warn!(error=%e,"OpenCode 暂不可用；其他 Agent 仍可通过 /model 选择");
     }
     let agents = Arc::new(agent::AgentHub::new(cfg.clone())?);
+    match agents.hub.skills().sync(None) {
+        Ok(report) => {
+            let created: usize = report.agents.iter().map(|a| a.created.len()).sum();
+            let updated: usize = report.agents.iter().map(|a| a.updated.len()).sum();
+            if created > 0 || updated > 0 {
+                tracing::info!(created, updated, "cli-hub 已同步 Skill 符号链接");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "cli-hub 启动同步 Skill 失败，继续运行桥接服务");
+        }
+    }
     store.use_v2_sessions()?;
     let mut feishu_identified = match feishu.identify().await {
         Ok(()) => true,

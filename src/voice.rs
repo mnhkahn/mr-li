@@ -183,7 +183,9 @@ enum Event {
 
 const PROGRESS_OPEN: &str = "<voice-progress>";
 const PROGRESS_CLOSE: &str = "</voice-progress>";
-const ESP32_PROMPT_TIMEOUT: Duration = Duration::from_secs(3);
+// Must clear speak_wake's worst case (0.8s lock patience + asset duration +
+// ASSET_PLAYBACK_ALLOWANCE), otherwise this timeout clips the phrase instead.
+const ESP32_PROMPT_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub fn progress_updates(output: &str) -> impl Iterator<Item = &str> {
     output.split(PROGRESS_OPEN).skip(1).filter_map(|part| {
@@ -408,11 +410,12 @@ async fn esp32_dialogue(
             Event::Wake => {
                 voice_lamp.get_or_insert_with(crate::lamp::enter_voice);
                 // A busy shared speaker must not consume the board's entire wake window.
-                if !matches!(
-                    tokio::time::timeout(ESP32_PROMPT_TIMEOUT, speech::speak_wake(cfg),).await,
-                    Ok(Ok(()))
-                ) {
-                    tracing::info!("唤醒提示音未能及时播完，直接开始录音");
+                match tokio::time::timeout(ESP32_PROMPT_TIMEOUT, speech::speak_wake(cfg)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::info!(%error, "唤醒提示音没播完，直接开始录音");
+                    }
+                    Err(_) => tracing::info!("唤醒提示音未能及时播完，直接开始录音"),
                 }
                 listen(input, true).await?;
             }

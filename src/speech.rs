@@ -328,8 +328,7 @@ pub async fn speak_wake(cfg: &Config) -> Result<()> {
         Ok(result) => Some(result?),
         Err(_) => None,
     };
-    // 800ms of lock patience plus this playback cap keeps the whole prompt
-    // inside the ESP32_PROMPT_TIMEOUT budget, so the phrase is never clipped.
+    // A floor only: play_asset grants the asset's real duration plus a startup allowance.
     let outcome = play_if_allowed(&cfg, "我在，请说。", Duration::from_secs(2)).await;
     drop(lock);
     outcome.map(|_| ())
@@ -449,7 +448,7 @@ async fn speak_with_selection(cfg: &Config, text: &str, timeout: Duration) -> Re
     {
         let asset = cfg.resource_dir.join("voice").join(file);
         if asset.is_file() {
-            return play_asset(&asset, timeout).await;
+            return play_asset(Path::new("/usr/bin/afplay"), &asset, timeout).await;
         }
     }
     let (program, voice) = match selection(cfg)? {
@@ -460,15 +459,52 @@ async fn speak_with_selection(cfg: &Config, text: &str, timeout: Duration) -> Re
     play(program, voice, cfg, text, timeout).await
 }
 
-async fn play_asset(path: &Path, timeout: Duration) -> Result<()> {
-    let mut child = tokio::process::Command::new("/usr/bin/afplay")
+fn wav_duration(path: &Path) -> Result<Duration> {
+    let bytes = fs::read(path).context("无法读取预生成语音")?;
+    let word = |at: usize| -> Result<u32> {
+        Ok(u32::from_le_bytes(
+            bytes
+                .get(at..at + 4)
+                .context("预生成语音不是有效的 WAV")?
+                .try_into()?,
+        ))
+    };
+    ensure!(
+        bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE".as_slice()),
+        "预生成语音不是有效的 WAV"
+    );
+    let (mut byte_rate, mut data_size) = (0, 0);
+    let mut at = 12;
+    while at + 8 <= bytes.len() {
+        let size = word(at + 4)? as usize;
+        let id = bytes.get(at..at + 4).context("预生成语音不是有效的 WAV")?;
+        if id == b"fmt " {
+            byte_rate = word(at + 16)?;
+        } else if id == b"data" {
+            data_size = size;
+        }
+        at += 8 + size + size % 2;
+    }
+    ensure!(byte_rate > 0 && data_size > 0, "预生成语音不是有效的 WAV");
+    Ok(Duration::from_secs_f64(data_size as f64 / byte_rate as f64))
+}
+
+// afplay spends roughly 0.3s beyond the audio itself on startup and output drain,
+// and more while the Mac mini is busy.
+const ASSET_PLAYBACK_ALLOWANCE: Duration = Duration::from_millis(1500);
+
+async fn play_asset(program: &Path, path: &Path, timeout: Duration) -> Result<()> {
+    let cap = wav_duration(path).map_or(timeout, |duration| {
+        timeout.max(duration + ASSET_PLAYBACK_ALLOWANCE)
+    });
+    let mut child = tokio::process::Command::new(program)
         .arg(path)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .context("无法播放预生成语音")?;
-    match tokio::time::timeout(timeout, child.wait()).await {
+    match tokio::time::timeout(cap, child.wait()).await {
         Ok(status) => ensure!(
             status.context("等待预生成语音播放失败")?.success(),
             "预生成语音播放失败"
@@ -476,7 +512,7 @@ async fn play_asset(path: &Path, timeout: Duration) -> Result<()> {
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            anyhow::bail!("播报超过 {} 秒，已停止", timeout.as_secs());
+            anyhow::bail!("播报超过 {} 秒，已停止", cap.as_secs());
         }
     }
     Ok(())
@@ -617,6 +653,109 @@ mod tests {
         assert!(spoken.contains("我在，请说。"));
         assert!(!spoken.contains("很长"));
         holder.abort();
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    fn wav(
+        sample_rate: u32,
+        channels: u16,
+        data_bytes: usize,
+        odd_chunk_before_data: bool,
+    ) -> Vec<u8> {
+        fn le16(out: &mut Vec<u8>, value: u16) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        fn le32(out: &mut Vec<u8>, value: u32) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        let block_align = channels * 2;
+        let mut body = Vec::new();
+        body.extend_from_slice(b"fmt ");
+        le32(&mut body, 16);
+        le16(&mut body, 1);
+        le16(&mut body, channels);
+        le32(&mut body, sample_rate);
+        le32(&mut body, sample_rate * block_align as u32);
+        le16(&mut body, block_align);
+        le16(&mut body, 16);
+        if odd_chunk_before_data {
+            body.extend_from_slice(b"LIST");
+            le32(&mut body, 5);
+            body.extend_from_slice(b"INFO\0");
+            body.push(0); // RIFF pads odd-sized chunks to an even offset.
+        }
+        body.extend_from_slice(b"data");
+        le32(&mut body, data_bytes as u32);
+        body.resize(body.len() + data_bytes, 0);
+        let mut bytes = b"RIFF".to_vec();
+        le32(&mut bytes, body.len() as u32 + 4);
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(&body);
+        bytes
+    }
+    #[test]
+    fn wav_duration_is_the_data_chunk_size_over_the_header_byte_rate() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("mr-li-speech-wav-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let stereo = dir.join("stereo.wav");
+        std::fs::write(&stereo, wav(44100, 2, 88_200, false))?;
+        assert_eq!(wav_duration(&stereo)?, Duration::from_millis(500));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn wav_duration_skips_odd_sized_chunks_before_the_data_chunk() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("mr-li-speech-wav-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let listed = dir.join("listed.wav");
+        std::fs::write(&listed, wav(24000, 1, 96_000, true))?;
+        assert_eq!(wav_duration(&listed)?, Duration::from_secs(2));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn wav_duration_rejects_a_file_that_is_not_a_wav() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("mr-li-speech-wav-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let broken = dir.join("broken.wav");
+        std::fs::write(&broken, b"RIFF\0\0\0\0WAVEfmt ")?;
+        assert!(wav_duration(&broken).is_err());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn canned_audio_is_not_cut_off_by_a_cap_shorter_than_its_playback() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("mr-li-speech-asset-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let asset = dir.join("prompt.wav");
+        std::fs::write(&asset, wav(24000, 1, 96_000, false))?;
+        let player = dir.join("player");
+        std::fs::write(&player, "#!/bin/sh\nsleep 0.3\n")?;
+        std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o700))?;
+        let started = std::time::Instant::now();
+        play_asset(&player, &asset, Duration::from_millis(100)).await?;
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn stuck_canned_player_is_stopped_after_duration_plus_allowance() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("mr-li-speech-stuck-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let asset = dir.join("prompt.wav");
+        std::fs::write(&asset, wav(24000, 1, 14_400, false))?;
+        let player = dir.join("player");
+        std::fs::write(&player, "#!/bin/sh\nexec sleep 30\n")?;
+        std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o700))?;
+        let started = std::time::Instant::now();
+        let error = play_asset(&player, &asset, Duration::from_millis(500))
+            .await
+            .unwrap_err()
+            .to_string();
+        let elapsed = started.elapsed();
+        assert!(error.contains("已停止"));
+        assert!(elapsed >= Duration::from_millis(1700), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

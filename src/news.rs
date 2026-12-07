@@ -1451,7 +1451,8 @@ async fn run_play(cfg: &Config, day: NaiveDate) -> Result<()> {
     let _lock = lock_state(&state, false)?;
     let date = day.format("%Y-%m-%d").to_string();
     let path = state.join(format!("{date}.json"));
-    let audio = state.join("audio").join(format!("{date}.wav"));
+    // speech::play_news_audio only accepts an absolute path, and data_dir may be relative.
+    let audio = std::path::absolute(state.join("audio").join(format!("{date}.wav")))?;
     let mut record: Value = if path.exists() {
         serde_json::from_slice(&fs::read(&path)?)?
     } else {
@@ -1559,6 +1560,41 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn playback_is_delivered_from_a_relative_data_dir() -> Result<()> {
+        // The service runs with MR_LI_DATA_DIR=.data, so keep this dir relative.
+        let dir = Path::new("target").join(format!("mr-li-news-play-{}", uuid::Uuid::new_v4()));
+        let state = dir.join("news-broadcast");
+        let date = "2026-12-07";
+        fs::create_dir_all(state.join("audio"))?;
+        fs::write(state.join("audio").join(format!("{date}.wav")), b"RIFF")?;
+        save_json(
+            &state.join(format!("{date}.json")),
+            &json!({"date": date, "status": "ready", "text": "早上好"}),
+        )?;
+        let focus = dir.join("focus.json");
+        fs::write(
+            &focus,
+            json!({"data":[{"storeAssertionRecords":[{"assertionDetails":{
+                "assertionDetailsModeIdentifier": "com.apple.sleep.sleep-mode"
+            }}]}]})
+            .to_string(),
+        )?;
+        let mut cfg = Config::fixture();
+        cfg.data_dir = dir.clone();
+        cfg.focus_assertions = Some(focus);
+
+        run_play(&cfg, NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()).await?;
+
+        let record: Value = serde_json::from_slice(&fs::read(state.join(format!("{date}.json")))?)?;
+        assert_eq!(record["status"], "queued");
+        assert!(crate::inbox::contains(
+            &cfg,
+            record["inbox_id"].as_i64().unwrap()
+        )?);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
     #[test]
     fn decodes_news_ignoring_stale_dates() {
         let page = r#"<a href="/geek/click?d=2026-11-23&amp;c=ai&amp;i=0">昨日稿</a><a href="/geek/click?d=2026-11-24&amp;c=tech&amp;i=0">技术今日稿</a>"#;

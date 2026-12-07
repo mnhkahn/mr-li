@@ -524,6 +524,7 @@ impl Bridge {
                             total_latency_ms: exec_start.elapsed().as_millis() as u64,
                             status: "ok".into(),
                         });
+                        crate::lamp::notify_external_command(&res.entity_id, &res.command);
                         return crate::reply::finish(&self.store, j, &res.reply);
                     }
                     Ok(None) => {}
@@ -622,6 +623,7 @@ impl Bridge {
                         total_latency_ms: exec_start.elapsed().as_millis() as u64,
                         status: "ok".into(),
                     });
+                    crate::lamp::notify_external_command(&res.entity_id, &res.command);
                     return crate::reply::finish(&self.store, j, &res.reply);
                 }
                 Ok(None) => {}

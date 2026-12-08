@@ -166,6 +166,7 @@ fn upsert_agent(cfg: &mut HubConfig, id: &str, update: impl FnOnce(&mut AgentCon
             password_env: None,
             agent_name: None,
             env: BTreeMap::new(),
+            env_from: BTreeMap::new(),
             remove_env: Vec::new(),
             init_timeout_secs: 30,
             auth_method: None,

@@ -218,7 +218,7 @@ dependencies = [
 [[package]]
 name = "cli-hub-core"
 version = "0.1.0"
-source = "git+https://github.com/mnhkahn/cli-hub.git?branch=main#c9ec6406863445f3014d6e2923c63b763e207fd3"
+source = "git+https://github.com/mnhkahn/cli-hub.git?branch=main#66e35692e60763c423d2eb3fe4c9f8064413a474"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

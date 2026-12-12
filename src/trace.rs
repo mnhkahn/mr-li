@@ -271,15 +271,21 @@ async fn ui_page() -> Html<&'static str> {
 pub async fn serve(data_dir: PathBuf) -> Result<()> {
     let hub = TraceHub::init(&data_dir);
     let addr = listen_addr();
+    let ha_configured = crate::home_assistant::Settings::load()
+        .ok()
+        .flatten()
+        .is_some();
+    let kindle_state = Arc::new(crate::kindle::KindleState::new(ha_configured));
     let app = Router::new()
         .route("/", get(ui_page))
         .route("/debug/traces", get(ui_page))
         .route("/api/traces", get(api_traces))
         .route("/api/traces/stream", get(api_stream))
         .route("/api/test-route", post(api_test_route))
-        .with_state(hub);
+        .with_state(hub)
+        .merge(crate::kindle::router(kindle_state));
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!(addr = %addr, "Session Trace 调试页已启动");
+    tracing::info!(addr = %addr, "Web 服务已启动（Trace: / ，Kindle 中控: /kindle）");
     axum::serve(listener, app).await?;
     Ok(())
 }

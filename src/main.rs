@@ -10,6 +10,7 @@ mod forms;
 mod home_assistant;
 mod hub;
 mod inbox;
+mod kindle;
 mod lamp;
 mod memory;
 mod models;

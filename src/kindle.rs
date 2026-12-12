@@ -26,7 +26,7 @@ const DEFAULT_LAT: &str = "39.9042";
 const DEFAULT_LON: &str = "116.4074";
 const WEATHER_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const POLL_INTERVAL_SECS: u64 = 300; // 5 minutes, diff-only updates
-const UI_VERSION: u32 = 4;
+const UI_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WeatherSnapshot {
@@ -649,6 +649,10 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     font-weight: 800;
     cursor: pointer;
   }
+  .tool-btn.is-pressed {
+    background: #000000;
+    color: #ffffff;
+  }
 
   /* Manual anti-ghosting flash overlay */
   #flash-overlay {
@@ -721,10 +725,10 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
           <td class="bottom-bar">
             <div class="feedback-text" id="feedback">点击右侧卡片可模拟切换</div>
             <div class="tool-btns">
-              <span class="tool-btn" onclick="manualRefresh()">刷新</span>
-              <span class="tool-btn" onclick="reloadPage()">重载</span>
-              <span class="tool-btn" onclick="cleanGhosting()">清屏</span>
-              <span class="tool-btn" onclick="exitDashboard()">退出</span>
+              <span class="tool-btn" id="btn-refresh" onclick="manualRefresh(this)">刷新</span>
+              <span class="tool-btn" id="btn-reload" onclick="reloadPage(this)">重载</span>
+              <span class="tool-btn" id="btn-clean" onclick="cleanGhosting(this)">清屏</span>
+              <span class="tool-btn" id="btn-exit" onclick="exitDashboard(this)">退出</span>
             </div>
           </td>
         </tr>
@@ -739,7 +743,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
   var lastState = null;
   var pollTimer = null;
   var pollIntervalMs = 300000; // 5 minutes default
-  var PAGE_UI_VERSION = 4;
+  var PAGE_UI_VERSION = 5;
 
   function byId(id) {
     return document.getElementById(id);
@@ -858,9 +862,8 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     var clickAttr = slot.clickable
       ? ' onclick="triggerSlot(\'' + escapeHtml(slot.id) + '\', ' + (slot.momentary ? 'true' : 'false') + ', ' + index + ')"'
       : '';
-    var stateHtml = slot.status_text
-      ? '<div class="tile-state">' + escapeHtml(slot.status_text) + '</div>'
-      : '';
+    var stateHtml = '<div class="tile-state" id="tile-state-' + index + '">' +
+      escapeHtml(slot.status_text || '') + '</div>';
     cell.innerHTML =
       '<div class="' + cls + '" id="tile-' + index + '"' + clickAttr + '>' +
         '<div class="tile-inner">' +
@@ -949,23 +952,56 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     }, pollIntervalMs);
   }
 
+  function addClass(el, cls) {
+    if (!el) return;
+    if ((' ' + el.className + ' ').indexOf(' ' + cls + ' ') === -1) {
+      el.className = (el.className ? el.className + ' ' : '') + cls;
+    }
+  }
+
+  function removeClass(el, cls) {
+    if (!el) return;
+    el.className = (' ' + el.className + ' ')
+      .replace(' ' + cls + ' ', ' ')
+      .replace(/^\s+|\s+$/g, '');
+  }
+
+  function flashButton(el, ms) {
+    if (!el) return;
+    addClass(el, 'is-pressed');
+    setTimeout(function () {
+      removeClass(el, 'is-pressed');
+    }, ms || 600);
+  }
+
   function pulseTile(index) {
     var tile = byId('tile-' + index);
+    var st = byId('tile-state-' + index);
     if (!tile) return;
-    if (tile.className.indexOf('is-active') === -1) {
-      tile.className = tile.className + ' is-active';
-    }
+    addClass(tile, 'is-active');
+    if (st) st.textContent = '✓ 已触发';
     setTimeout(function () {
       var cur = byId('tile-' + index);
-      if (cur) {
-        cur.className = cur.className.replace(/\bis-active\b/g, '').replace(/\s+/g, ' ');
-      }
-    }, 450);
+      var curSt = byId('tile-state-' + index);
+      removeClass(cur, 'is-active');
+      if (curSt) curSt.textContent = '';
+    }, 900);
   }
 
   window.triggerSlot = function (id, isMomentary, index) {
     if (isMomentary) {
       pulseTile(index);
+    } else {
+      var tile = byId('tile-' + index);
+      var st = byId('tile-state-' + index);
+      if (tile) {
+        if ((' ' + tile.className + ' ').indexOf(' is-active ') === -1) {
+          addClass(tile, 'is-active');
+        } else {
+          removeClass(tile, 'is-active');
+        }
+      }
+      if (st) st.textContent = '切换中...';
     }
     xhrJson('POST', '/kindle/api/action', { id: id }, function (err, res) {
       if (err || !res) {
@@ -981,22 +1017,29 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     });
   };
 
-  window.manualRefresh = function () {
+  window.manualRefresh = function (el) {
+    flashButton(el, 650);
+    setTextIfChanged('feedback', '正在刷新...');
     xhrJson('POST', '/kindle/api/refresh', {}, function (err, data) {
       if (err || !data) {
         setTextIfChanged('feedback', '刷新失败，请检查服务');
         return;
       }
       applyState(data);
-      setTextIfChanged('feedback', '已手动同步最新状态与天气');
+      setTextIfChanged('feedback', '已同步最新状态与天气');
     });
   };
 
-  window.reloadPage = function () {
-    window.location.reload(true);
+  window.reloadPage = function (el) {
+    flashButton(el, 650);
+    setTextIfChanged('feedback', '正在重载页面...');
+    setTimeout(function () {
+      window.location.reload(true);
+    }, 120);
   };
 
-  window.exitDashboard = function () {
+  window.exitDashboard = function (el) {
+    flashButton(el, 650);
     setTextIfChanged('feedback', '正在退出回到书架...');
     try {
       var img = new Image();
@@ -1009,7 +1052,8 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     } catch (e) {}
   };
 
-  window.cleanGhosting = function () {
+  window.cleanGhosting = function (el) {
+    flashButton(el, 400);
     var overlay = byId('flash-overlay');
     if (!overlay) return;
     overlay.style.display = 'block';

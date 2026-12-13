@@ -46,6 +46,5 @@ fontdue = { version = "0.9.4", optional = true }
 
 [profile.release]
 opt-level = "s"
-lto = "thin"
 strip = true
-codegen-units = 1
+codegen-units = 16

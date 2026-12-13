@@ -29,6 +29,7 @@ mod store;
 mod tablet;
 mod trace;
 mod voice;
+mod welcome;
 use anyhow::{Context, Result};
 use std::sync::Arc;
 #[tokio::main(flavor = "current_thread")]
@@ -280,6 +281,7 @@ async fn main() -> Result<()> {
         r=tablet.serve()=>r?,
         r=trace::serve(bridge.cfg.data_dir.clone())=>r?,
         _=async {if let Some(ha)=&bridge.cfg.home_assistant {ha.maintain(&oc).await}else{std::future::pending::<()>().await}}=>{},
+        _=welcome::maintain(bridge.cfg.clone())=>{},
         _=tokio::signal::ctrl_c()=>{},
         _=terminate.recv()=>{},
     }

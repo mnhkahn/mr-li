@@ -48,6 +48,7 @@ const CLONE_SCRIPT: &str = "local-voice.sh";
 // everything else takes the system voice, which needs no per-utterance synthesis.
 pub(crate) const RATE_LIMIT_REPLY: &str = "我听到了，但当前模型限流了，请稍后再试。";
 pub(crate) const FAILURE_REPLY: &str = "我听到了，但这次处理失败了，请稍后再试。";
+pub(crate) const WELCOME_HOME: &str = "欢迎回家，一路辛苦了！忙了一整天，到这里就先把工作放下吧。先喝口水，换双鞋，好好歇一歇。孩子今天的表现我都记着呢，想听汇报随时叫我。家里一切都好，安心休息。";
 
 fn canned_asset(text: &str) -> Option<&'static str> {
     const PHRASES: &[(&str, &str)] = &[
@@ -57,6 +58,7 @@ fn canned_asset(text: &str) -> Option<&'static str> {
         (FAILURE_REPLY, "failure.wav"),
         ("私人通知。", "private-notice.wav"),
         ("系统新闻。", "system-news.wav"),
+        (WELCOME_HOME, "welcome-home.wav"),
     ];
     let trimmed = text.trim();
     PHRASES
@@ -768,6 +770,7 @@ mod tests {
             (FAILURE_REPLY, "failure.wav"),
             ("私人通知。", "private-notice.wav"),
             ("系统新闻。", "system-news.wav"),
+            (WELCOME_HOME, "welcome-home.wav"),
         ];
         for (phrase, file) in canned {
             assert_eq!(canned_asset(phrase), Some(file));

@@ -25,4 +25,6 @@ generate rate-limited "我听到了，但当前模型限流了，请稍后再试
 generate failure "我听到了，但这次处理失败了，请稍后再试。"
 generate private-notice "私人通知。"
 generate system-news "系统新闻。"
+# 与 src/speech.rs 的 WELCOME_HOME 保持一致，由欢迎回家触发（src/welcome.rs）。
+generate welcome-home "欢迎回家，一路辛苦了！忙了一整天，到这里就先把工作放下吧。先喝口水，换双鞋，好好歇一歇。孩子今天的表现我都记着呢，想听汇报随时叫我。家里一切都好，安心休息。"
 echo "DONE resource/voice"

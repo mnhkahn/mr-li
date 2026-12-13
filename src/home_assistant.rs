@@ -437,8 +437,9 @@ impl EventStream {
         Ok(Self { conn })
     }
 
-    /// Blocks until a batch of entity changes arrives; returns the changed entity ids.
-    pub async fn changed_entities(&mut self) -> Result<Vec<String>> {
+    /// Blocks until a batch of entity changes arrives; returns each changed
+    /// entity with its new state (`None` when the entity was removed).
+    pub async fn changed_entities(&mut self) -> Result<Vec<(String, Option<String>)>> {
         loop {
             let v = self.conn.read().await?;
             match v["type"].as_str().unwrap_or("") {
@@ -448,11 +449,11 @@ impl EventStream {
                         .await?;
                 }
                 "event" => {
-                    let ids = collect_event_ids(&v);
-                    if ids.is_empty() {
+                    let changes = collect_changes(&v);
+                    if changes.is_empty() {
                         continue;
                     }
-                    return Ok(ids);
+                    return Ok(changes);
                 }
                 _ => {}
             }
@@ -460,15 +461,35 @@ impl EventStream {
     }
 }
 
-fn collect_event_ids(v: &Value) -> Vec<String> {
+fn collect_changes(v: &Value) -> Vec<(String, Option<String>)> {
     let ev = &v["event"];
-    let mut ids = Vec::new();
-    for section in ["c", "a"] {
-        if let Some(map) = ev[section].as_object() {
-            ids.extend(map.keys().cloned());
+    let mut changes = Vec::new();
+    if let Some(map) = ev["c"].as_object() {
+        for (entity, change) in map {
+            let state = change["+"]
+                .as_str()
+                .or_else(|| change["+"]["state"].as_str())
+                .map(str::to_owned);
+            changes.push((entity.clone(), state));
         }
     }
-    ids
+    if let Some(map) = ev["a"].as_object() {
+        for (entity, change) in map {
+            let state = change["s"]
+                .as_str()
+                .or_else(|| change["+"]["state"].as_str())
+                .map(str::to_owned);
+            changes.push((entity.clone(), state));
+        }
+    }
+    if let Some(removed) = ev["r"].as_array() {
+        for item in removed {
+            if let Some(entity) = item.as_str() {
+                changes.push((entity.to_owned(), None));
+            }
+        }
+    }
+    changes
 }
 fn identifier(s: &str) -> bool {
     s.split_once('.').is_some_and(|(a, b)| {
@@ -1443,28 +1464,26 @@ pub(crate) mod tests {
         (settings, shared, handle)
     }
     #[test]
-    fn subscribe_entities_event_ids_are_collected() {
+    fn subscribe_entities_event_changes_carry_states() {
         let v = json!({
             "type": "event",
             "id": 2,
             "event": {
-                "c": {"light.a": {"+": {"state": "on"}}, "switch.b": {"+": {"state": "off"}}},
+                "c": {"light.a": {"+": {"state": "on"}}, "switch.b": {"+": "off"}},
                 "a": {"sensor.c": {"s": "9", "a": {}}},
                 "r": ["removed.d"]
             }
         });
         assert_eq!(
-            super::collect_event_ids(&v),
+            super::collect_changes(&v),
             vec![
-                "light.a".to_string(),
-                "switch.b".to_string(),
-                "sensor.c".to_string()
+                ("light.a".to_string(), Some("on".to_string())),
+                ("switch.b".to_string(), Some("off".to_string())),
+                ("sensor.c".to_string(), Some("9".to_string())),
+                ("removed.d".to_string(), None),
             ]
         );
-        assert!(super::collect_event_ids(&json!({"type": "ping", "id": 7})).is_empty());
-        assert!(
-            super::collect_event_ids(&json!({"type": "event", "event": {"r": ["x"]}})).is_empty()
-        );
+        assert!(super::collect_changes(&json!({"type": "ping", "id": 7})).is_empty());
     }
 
     #[test]

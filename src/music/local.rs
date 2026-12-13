@@ -132,7 +132,20 @@ pub async fn play_album(query: &str, root: &Path, data: &Path, storefront: &str)
         Ok((root, songs, data, lock))
     })
     .await??;
-    let queue = album::resolve(query, &root, songs, storefront).await?;
+    let plan = album::plan(query, &root, songs, storefront).await?;
+    let mut stream_error = None;
+    if let Some((url, title)) = plan.stream {
+        match super::stream_url(&url, &data).await {
+            Ok(_) => return Ok(format!("正在播放专辑《{title}》（Apple Music）")),
+            Err(error) => {
+                stream_error = Some(format!("Apple Music 播放《{title}》失败：{error}"))
+            }
+        }
+    }
+    let queue = plan.local.with_context(|| match stream_error {
+        Some(error) => format!("{error}，本地资料库也没有匹配的专辑文件"),
+        None => "没有可播放的专辑".to_owned(),
+    })?;
     tokio::task::spawn_blocking(move || {
         let _lock = lock;
         start_queue(&data, &queue, 0)
@@ -156,6 +169,7 @@ fn start_queue(data: &Path, queue: &playlist::Queue, skipped: usize) -> Result<S
     let state = data.join("music-file");
     let worker = std::env::current_exe()?;
     let spec = data.canonicalize()?.join("music-playlist.json");
+    quiet_music_app(data);
     stop_job(data)?;
     fs::write(&spec, serde_json::to_vec(queue)?)?;
     bootstrap(
@@ -168,6 +182,7 @@ fn start_queue(data: &Path, queue: &playlist::Queue, skipped: usize) -> Result<S
     )?;
     for _ in 0..25 {
         if let Some(result) = playlist::request(data, "status")? {
+            super::mark_source(data, "local");
             return Ok(if skipped == 0 {
                 result
             } else {
@@ -309,7 +324,7 @@ fn status(root: &Path, current: Option<&Path>) -> Result<String> {
     })
 }
 
-fn stop_job(data: &Path) -> Result<()> {
+pub(super) fn stop_job(data: &Path) -> Result<()> {
     let _ = playlist::request(data, "stop");
     if pid()?.is_some() {
         // A paused afplay cannot handle the usual termination signal until resumed.
@@ -317,6 +332,15 @@ fn stop_job(data: &Path) -> Result<()> {
     }
     control("bootout", &[])?;
     playlist::remove_socket(data)
+}
+
+fn quiet_music_app(data: &Path) {
+    if super::current_source(data) != "app" {
+        return;
+    }
+    let _ = Command::new("/usr/bin/osascript")
+        .args(["-e", r#"tell application id "com.apple.Music" to pause"#])
+        .output();
 }
 
 fn bootstrap(state: &Path, args: &[&str]) -> Result<()> {
@@ -359,12 +383,15 @@ fn bootstrap(state: &Path, args: &[&str]) -> Result<()> {
 
 fn play(path: &Path, state: &Path) -> Result<()> {
     let track = path.to_str().context("歌曲文件名无法读取")?;
-    stop_job(state.parent().context("音乐数据目录无效")?)?;
+    let data = state.parent().context("音乐数据目录无效")?;
+    quiet_music_app(data);
+    stop_job(data)?;
     bootstrap(state, &["/usr/bin/afplay", track])?;
     std::thread::sleep(Duration::from_millis(500));
     ensure!(pid()?.is_some(), "播放器未能打开该歌曲文件");
     let temp = state.with_extension("tmp");
     fs::write(&temp, track)?;
     fs::rename(temp, state)?;
+    super::mark_source(data, "local");
     Ok(())
 }

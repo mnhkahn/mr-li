@@ -15,7 +15,17 @@ on run argv
         tell application id "com.apple.Music"
             if operation is "open" then
                 open location parameter
-                return "已请求音乐 App 打开歌曲页，可在页面点播放。"
+                return "已请求音乐 App 打开歌曲页，通常会自动开始播放。"
+            end if
+
+            if operation is "stream" then
+                open location parameter
+                repeat 32 times
+                    delay 0.25
+                    if player state is playing then exit repeat
+                end repeat
+                if player state is not playing then error "Apple Music 没有开始播放，请检查音乐 App 是否登录了订阅账号。"
+                return "正在播放（Apple Music）"
             end if
 
             if operation is in {"list", "find"} then

@@ -4,9 +4,10 @@ mod playlist;
 pub use playlist::worker as playlist_worker;
 
 use anyhow::{Context, Result, bail, ensure};
+use rand::seq::IndexedRandom;
 use reqwest::{Client, Url};
 use serde::Deserialize;
-use std::{path::Path, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
 pub const STOREFRONT_KEY: &str = "MR_LI_MUSIC_STOREFRONT";
 pub const DEFAULT_STOREFRONT: &str = "HK";
@@ -26,7 +27,7 @@ pub fn local_setting(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.into())
 }
 
-const USAGE: &str = "/music status 查看播放状态\n/music play [歌曲名或资料库ID] 开始或恢复播放，也可点播\n/music artist <歌手> 随机播放资料库中这位歌手的一首歌\n/music random 随机播放资料库中的一首歌\n/music playlists 列出本地歌单\n/music playlist <名称> 按顺序连续播放本地歌单\n/music album <专辑名> 按曲序播放本地专辑\n/music pause 暂停\n/music next 下一首\n/music prev 上一首\n/music search <关键词> 在线搜歌\n/music list [页码] 列出资料库歌曲（每页 15 首）\n/music find <关键词> 搜索资料库\n/music open <Apple Music 歌曲链接> 在音乐 App 打开歌曲页";
+const USAGE: &str = "/music status 查看播放状态\n/music play [歌曲名或资料库ID] 点播歌曲，优先 Apple Music，其次本地资料库\n/music artist <歌手> 播放这位歌手的一首歌，优先 Apple Music\n/music random 随机播放资料库中的一首歌\n/music playlists 列出本地歌单\n/music playlist <名称> 按顺序连续播放本地歌单\n/music album <专辑名> 播放整张专辑，优先 Apple Music，其次本地资料库\n/music pause 暂停\n/music next 下一首\n/music prev 上一首\n/music search <关键词> 在线搜歌\n/music list [页码] 列出资料库歌曲（每页 15 首）\n/music find <关键词> 搜索资料库\n/music open <Apple Music 歌曲链接> 在音乐 App 打开歌曲页";
 
 pub fn voice_command(text: &str) -> Option<String> {
     let text = text
@@ -113,13 +114,124 @@ pub fn voice_command(text: &str) -> Option<String> {
 }
 
 pub async fn is_playing(media_dir: &str, data: &Path) -> Result<bool> {
-    let status = if media_dir.is_empty() {
+    let status = if current_source(data) == "app" || media_dir.is_empty() {
         music_app("status", "").await?
     } else {
         let data = data.to_owned();
         tokio::task::spawn_blocking(move || local::playback_status(&data)).await??
     };
     Ok(status.starts_with("正在播放"))
+}
+
+pub(super) fn current_source(data: &Path) -> String {
+    fs::read_to_string(data.join("music-source"))
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+pub(super) fn mark_source(data: &Path, source: &str) {
+    if let Some(parent) = data.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(data.join("music-source"), source);
+}
+
+/// Play an Apple Music URL and verify playback actually started.
+pub(super) async fn stream_url(url: &str, data: &Path) -> Result<String> {
+    let stop_data = data.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _ = local::stop_job(&stop_data);
+    })
+    .await?;
+    let result = music_app("stream", url).await;
+    if result.is_ok() {
+        mark_source(data, "app");
+    }
+    result
+}
+
+async fn search_songs(
+    query: &str,
+    storefront: &str,
+    extra: &[(&str, &str)],
+) -> Result<Vec<Song>> {
+    let region = storefront_code(storefront)?;
+    let mut pairs = vec![
+        ("term", query),
+        ("country", region.as_str()),
+        ("media", "music"),
+        ("entity", "song"),
+    ];
+    pairs.extend_from_slice(extra);
+    let response: SearchResponse<Song> = Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()?
+        .get("https://itunes.apple.com/search")
+        .query(&pairs)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .context("Apple 在线搜歌请求失败")?
+        .json()
+        .await
+        .context("无法读取 Apple 在线搜歌结果")?;
+    Ok(response.results)
+}
+
+async fn song_stream(query: &str, storefront: &str, data: &Path) -> Result<String> {
+    let song = search_songs(query, storefront, &[("limit", "5")])
+        .await?
+        .into_iter()
+        .next()
+        .context(format!("Apple Music 没有搜到「{query}」"))?;
+    let url = song_url(&song.track_view_url).context("Apple Music 返回了无法播放的链接")?;
+    stream_url(url.as_str(), data).await.map(|_| {
+        format!(
+            "正在播放 · {} — {}（Apple Music）",
+            song.track_name, song.artist_name
+        )
+    })
+}
+
+async fn artist_stream(query: &str, storefront: &str, data: &Path) -> Result<String> {
+    let song = search_songs(
+        query,
+        storefront,
+        &[("limit", "25"), ("attribute", "artistTerm")],
+    )
+    .await?
+    .choose(&mut rand::rng())
+    .context(format!("Apple Music 没有找到歌手「{query}」的歌"))?
+    .clone();
+    let url = song_url(&song.track_view_url).context("Apple Music 返回了无法播放的链接")?;
+    stream_url(url.as_str(), data).await.map(|_| {
+        format!(
+            "正在播放 · {} — {}（Apple Music）",
+            song.track_name, song.artist_name
+        )
+    })
+}
+
+async fn with_local_fallback(
+    action: &str,
+    arg: &str,
+    stream_error: anyhow::Error,
+    media_dir: &str,
+    data: &Path,
+) -> Result<String> {
+    if media_dir.is_empty() {
+        return Err(stream_error);
+    }
+    let root = std::path::PathBuf::from(media_dir);
+    let arg = arg.to_owned();
+    let data = data.to_owned();
+    let action = action.to_owned();
+    match tokio::task::spawn_blocking(move || local::command(&action, &arg, &root, &data)).await {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(local_error)) => bail!("Apple Music：{stream_error}；本地资料库：{local_error}"),
+        Err(join_error) => bail!("Apple Music：{stream_error}；本地播放：{join_error}"),
+    }
 }
 
 pub async fn command(args: &str, storefront: &str, media_dir: &str, data: &Path) -> Result<String> {
@@ -142,6 +254,12 @@ pub async fn command(args: &str, storefront: &str, media_dir: &str, data: &Path)
             tokio::task::spawn_blocking(move || local::command(&action, &arg, &root, &data)).await?
         }
     };
+    if arg.is_empty()
+        && current_source(data) == "app"
+        && matches!(action, "status" | "pause" | "next" | "prev" | "play")
+    {
+        return music_app(action, "").await;
+    }
     match action {
         "" | "help" if arg.is_empty() => Ok(USAGE.into()),
         "playlists" | "playlist" | "album" => {
@@ -157,7 +275,7 @@ pub async fn command(args: &str, storefront: &str, media_dir: &str, data: &Path)
             }
             player(action, arg).await
         }
-        "search" | "find" | "artist" => {
+        "search" | "find" => {
             ensure!(
                 (1..=200).contains(&arg.chars().count()),
                 "请输入 1–200 字的搜索关键词"
@@ -168,13 +286,33 @@ pub async fn command(args: &str, storefront: &str, media_dir: &str, data: &Path)
                 player(action, arg).await
             }
         }
+        "artist" => {
+            ensure!(
+                (1..=200).contains(&arg.chars().count()),
+                "请输入 1–200 字的搜索关键词"
+            );
+            match artist_stream(arg, storefront, data).await {
+                Ok(result) => Ok(result),
+                Err(stream_error) => {
+                    with_local_fallback("artist", arg, stream_error, media_dir, data).await
+                }
+            }
+        }
         "status" | "pause" | "next" | "prev" | "random" if arg.is_empty() => {
             player(action, "").await
+        }
+        "play" if !arg.is_empty() && !is_library_id(arg) => {
+            match song_stream(arg, storefront, data).await {
+                Ok(result) => Ok(result),
+                Err(stream_error) => {
+                    with_local_fallback("play", arg, stream_error, media_dir, data).await
+                }
+            }
         }
         "play" if !media_dir.is_empty() => player(action, arg).await,
         "play" => {
             ensure!(
-                arg.is_empty() || (arg.len() == 16 && arg.bytes().all(|c| c.is_ascii_hexdigit())),
+                arg.is_empty() || is_library_id(arg),
                 "请使用 /music list 或 /music find 返回的 16 位资料库歌曲 ID"
             );
             player(action, &arg.to_ascii_uppercase()).await
@@ -190,7 +328,7 @@ pub async fn command(args: &str, storefront: &str, media_dir: &str, data: &Path)
         }
         "open" => {
             let url = song_url(arg).context("请提供有效的 Apple Music 歌曲链接")?;
-            player(action, &url.as_str().replacen("https:", "music:", 1)).await
+            player(action, url.as_str()).await
         }
         _ => bail!("{USAGE}"),
     }
@@ -229,6 +367,10 @@ fn digits(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+fn is_library_id(value: &str) -> bool {
+    value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn storefront_code(region: &str) -> Result<String> {
     ensure!(
         region.len() == 2 && region.bytes().all(|byte| byte.is_ascii_alphabetic()),
@@ -242,7 +384,7 @@ struct SearchResponse<T> {
     results: Vec<T>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct Song {
     track_name: String,
@@ -252,27 +394,8 @@ struct Song {
 
 async fn search(query: &str, storefront: &str) -> Result<String> {
     let region = storefront_code(storefront)?;
-    let response: SearchResponse<Song> = Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()?
-        .get("https://itunes.apple.com/search")
-        .query(&[
-            ("term", query),
-            ("country", &region),
-            ("media", "music"),
-            ("entity", "song"),
-            ("limit", "8"),
-        ])
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .context("Apple 在线搜歌请求失败")?
-        .json()
-        .await
-        .context("无法读取 Apple 在线搜歌结果")?;
-
-    let mut rows = response
-        .results
+    let songs = search_songs(query, storefront, &[("limit", "8")]).await?;
+    let mut rows = songs
         .iter()
         .take(8)
         .filter_map(|song| {
@@ -291,7 +414,7 @@ async fn search(query: &str, storefront: &str) -> Result<String> {
     ))
 }
 
-async fn music_app(action: &str, arg: &str) -> Result<String> {
+pub(crate) async fn music_app(action: &str, arg: &str) -> Result<String> {
     ensure!(cfg!(target_os = "macos"), "此操作需要 macOS 的音乐 App");
     static PLAYER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = PLAYER.lock().await;

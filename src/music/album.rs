@@ -1,4 +1,4 @@
-//! Find albums in the local artist/album directory layout.
+//! Resolve album requests to Apple Music streaming or the local library.
 use super::{SearchResponse, local, playlist::Queue, storefront_code};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
@@ -9,41 +9,40 @@ use std::{
     time::Duration,
 };
 
-pub async fn resolve(
+pub struct AlbumPlan {
+    pub stream: Option<(String, String)>,
+    pub local: Option<Queue>,
+}
+
+pub async fn plan(
     query: &str,
     root: &Path,
     files: Vec<PathBuf>,
     storefront: &str,
-) -> Result<Queue> {
-    let mut albums = index(root, files);
+) -> Result<AlbumPlan> {
     let query = query.trim();
-    let (artist, title) = query
-        .split_once('/')
-        .or_else(|| query.split_once('的'))
-        .unwrap_or(("", query));
-    let title = title.trim().trim_matches(['《', '》', '「', '」']);
-    let direct = select(&albums, query, "");
-    let local = if direct.is_empty() {
-        select(&albums, title, artist.trim())
-    } else {
-        direct
-    };
-    if !local.is_empty() {
-        let key = one_album(&local)?;
-        return Ok(queue(&mut albums, root, &key, &key.1));
+    let (artist, title, newest) = parse_album_request(query);
+    if newest && artist.is_empty() {
+        bail!("请说明歌手名，例如：播放周杰伦最新的专辑");
     }
 
     let region = storefront_code(storefront)?;
     let client = Client::builder().timeout(Duration::from_secs(8)).build()?;
-    let term = query.replace('/', " ");
+    let (term, limit) = if newest {
+        (artist.clone(), "25")
+    } else if artist.is_empty() {
+        (query.replace('/', " ").trim().to_owned(), "1")
+    } else {
+        (format!("{artist} {title}"), "1")
+    };
     let albums_found: SearchResponse<CatalogAlbum> = client
         .get("https://itunes.apple.com/search")
         .query(&[
-            ("term", term.trim()),
-            ("country", &region),
+            ("term", term.as_str()),
+            ("country", region.as_str()),
             ("media", "music"),
             ("entity", "album"),
-            ("limit", "1"),
+            ("limit", limit),
         ])
         .send()
         .await
@@ -52,15 +51,22 @@ pub async fn resolve(
         .json()
         .await
         .context("无法读取 Apple 专辑搜索结果")?;
-    let album = albums_found
-        .results
-        .first()
-        .with_context(|| format!("Apple 搜索没有找到专辑「{query}」"))?;
-    let id = album.collection_id.to_string();
+    let mut catalog = albums_found.results;
+    if newest {
+        catalog.sort_by(|a, b| b.release_date.cmp(&a.release_date));
+    }
+    let picked = catalog
+        .iter()
+        .position(|album| matches_artist(album, &artist))
+        .and_then(|index| catalog.get(index))
+        .or_else(|| catalog.first())
+        .with_context(|| format!("Apple 搜索没有找到「{query}」的专辑"))?;
+    let album_id = picked.collection_id;
+    let album_title = picked.collection_name.clone();
     let track_results: SearchResponse<CatalogItem> = client
         .get("https://itunes.apple.com/lookup")
         .query(&[
-            ("id", id.as_str()),
+            ("id", album_id.to_string().as_str()),
             ("country", region.as_str()),
             ("entity", "song"),
         ])
@@ -71,15 +77,84 @@ pub async fn resolve(
         .json()
         .await
         .context("无法读取 Apple 专辑曲目")?;
-    let tracks = catalog_tracks(album.collection_id, track_results.results);
-    let choices = match_tracks(&albums, &tracks);
+    let (tracks, stream_url) = catalog_tracks(album_id, track_results.results);
+    let stream = stream_url.map(|url| (url, album_title.clone()));
+
+    let mut library = index(root, files);
+    let choices = match_tracks(&library, &tracks);
+    let local = match choices.as_slice() {
+        [key] => {
+            let key = (*key).clone();
+            Some(queue(&mut library, root, &key, &album_title))
+        }
+        _ => None,
+    };
     ensure!(
-        !choices.is_empty(),
-        "Apple 找到了「{}」，本地资料库没有匹配的专辑文件。",
-        album.collection_name
+        stream.is_some() || local.is_some(),
+        "Apple 找到了「{}」，但拿不到可播放的曲目，本地资料库也没有匹配的专辑文件。",
+        album_title
     );
-    let key = one_album(&choices)?;
-    Ok(queue(&mut albums, root, &key, &album.collection_name))
+    Ok(AlbumPlan { stream, local })
+}
+
+fn matches_artist(album: &CatalogAlbum, artist: &str) -> bool {
+    let key = normalize(artist);
+    !key.is_empty()
+        && album
+            .artist_name
+            .as_deref()
+            .map(|name| {
+                let name = normalize(name);
+                name.contains(&key) || key.contains(&name)
+            })
+            .unwrap_or(false)
+}
+
+fn split_artist_title(query: &str) -> (String, String) {
+    if let Some((artist, title)) = query.split_once('/') {
+        return (artist.trim().to_owned(), title.trim().to_owned());
+    }
+    let query = query.replace('/', " ");
+    if let Some((artist, title)) = query.split_once("的专辑") {
+        return (artist.trim().to_owned(), title.to_owned());
+    }
+    if let Some((artist, title)) = query.split_once('的') {
+        return (artist.trim().to_owned(), title.to_owned());
+    }
+    (String::new(), query.trim().to_owned())
+}
+
+fn clean_title(title: &str) -> String {
+    let mut title = title
+        .trim()
+        .trim_matches(['《', '》', '「', '」', '“', '”'])
+        .trim();
+    for keyword in ["最新的专辑", "最新专辑", "的新专辑", "的专辑", "最新", "新专辑", "专辑"] {
+        if let Some(rest) = title.strip_suffix(keyword) {
+            title = rest;
+            break;
+        }
+        if let Some(rest) = title.strip_prefix(keyword) {
+            title = rest;
+            break;
+        }
+    }
+    title.trim().to_owned()
+}
+
+fn parse_album_request(query: &str) -> (String, String, bool) {
+    let (mut artist, title) = split_artist_title(query);
+    let title = clean_title(&title);
+    let newest =
+        title.is_empty() || matches!(title.as_str(), "新" | "新专辑") || title.contains("最新");
+    if newest {
+        for suffix in ["最新的", "最新", "的新"] {
+            if let Some(rest) = artist.strip_suffix(suffix) {
+                artist = rest.trim().to_owned();
+            }
+        }
+    }
+    (artist, title, newest)
 }
 
 #[derive(Deserialize)]
@@ -87,6 +162,8 @@ pub async fn resolve(
 struct CatalogAlbum {
     collection_id: u64,
     collection_name: String,
+    artist_name: Option<String>,
+    release_date: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -97,21 +174,31 @@ struct CatalogItem {
     disc_number: Option<u32>,
     track_number: Option<u32>,
     track_name: Option<String>,
+    track_view_url: Option<String>,
 }
 
-fn catalog_tracks(id: u64, items: Vec<CatalogItem>) -> BTreeMap<(u32, u32), String> {
-    items
-        .into_iter()
-        .filter_map(|item| {
-            if item.kind.as_deref() != Some("song") || item.collection_id != Some(id) {
-                return None;
-            }
-            Some((
-                (item.disc_number.unwrap_or(1), item.track_number?),
-                normalize(&item.track_name?),
-            ))
-        })
-        .collect()
+fn catalog_tracks(
+    id: u64,
+    items: Vec<CatalogItem>,
+) -> (BTreeMap<(u32, u32), String>, Option<String>) {
+    let mut tracks = BTreeMap::new();
+    let mut first_url = None;
+    for item in items {
+        if item.kind.as_deref() != Some("song") || item.collection_id != Some(id) {
+            continue;
+        }
+        let Some(name) = item.track_name else { continue };
+        if first_url.is_none()
+            && let Some(url) = item.track_view_url
+        {
+            first_url = Some(url);
+        }
+        tracks.insert(
+            (item.disc_number.unwrap_or(1), item.track_number.unwrap_or(0)),
+            normalize(&name),
+        );
+    }
+    (tracks, first_url)
 }
 
 fn match_tracks<'a>(
@@ -171,35 +258,6 @@ fn index(root: &Path, files: Vec<PathBuf>) -> AlbumTracks {
 
 type AlbumTracks = BTreeMap<(String, String), Vec<((u32, u32), PathBuf)>>;
 
-fn select<'a>(albums: &'a AlbumTracks, title: &str, artist: &str) -> Vec<&'a (String, String)> {
-    let title = normalize(title);
-    let artist = normalize(artist);
-    albums
-        .keys()
-        .filter(|(local_artist, local_title)| {
-            normalize(local_title) == title
-                && (artist.is_empty() || normalize(local_artist) == artist)
-        })
-        .collect()
-}
-
-fn one_album(choices: &[&(String, String)]) -> Result<(String, String)> {
-    match choices {
-        [key] => Ok((*key).clone()),
-        _ => {
-            let names = choices
-                .iter()
-                .take(6)
-                .map(|(artist, title)| format!("{artist} / {title}"))
-                .collect::<Vec<_>>();
-            bail!(
-                "有多张匹配专辑，使用 /music album <歌手> / <本地专辑名> 指定：{}",
-                names.join("、")
-            )
-        }
-    }
-}
-
 fn queue(albums: &mut AlbumTracks, root: &Path, key: &(String, String), title: &str) -> Queue {
     let mut tracks = albums.remove(key).expect("selected album exists");
     tracks.sort_unstable();
@@ -256,28 +314,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn album_queue_orders_discs_and_tracks_and_disambiguates_artist() -> Result<()> {
+    fn album_queue_orders_discs_and_tracks() -> Result<()> {
         let root = Path::new("/music");
         let paths = [
             "歌手甲/同名/CD 2/01 Finale.mp3",
             "歌手甲/同名/1-10 Ten.m4a",
-            "歌手乙/同名/01 Other.m4a",
             "歌手甲/同名/2 Opening.m4a",
         ];
         let mut albums = index(root, paths.iter().map(|path| root.join(path)).collect());
-        assert!(one_album(&select(&albums, "同名", "")).is_err());
-        let key = one_album(&select(&albums, "同名", "歌手甲"))?;
-        let queue = queue(&mut albums, root, &key, &key.1);
+        let key = ("歌手甲".to_owned(), "同名".to_owned());
+        let queue = queue(&mut albums, root, &key, "同名");
         assert_eq!(
             queue.tracks,
             [
-                root.join(paths[3]),
+                root.join(paths[2]),
                 root.join(paths[1]),
                 root.join(paths[0])
             ]
         );
         Ok(())
     }
+
     #[test]
     fn apple_tracks_identify_a_local_album_with_a_different_name() {
         let root = Path::new("/music");
@@ -296,6 +353,26 @@ mod tests {
         assert_eq!(
             match_tracks(&albums, &tracks),
             [&("周杰伦".into(), "Yeh, Hwei-Mei".into())]
+        );
+    }
+
+    #[test]
+    fn newest_album_requests_reuse_the_artist_name() {
+        assert_eq!(
+            parse_album_request("周杰伦最新的"),
+            ("周杰伦".to_owned(), String::new(), true)
+        );
+        assert_eq!(
+            parse_album_request("周杰伦 / 太阳之子"),
+            ("周杰伦".to_owned(), "太阳之子".to_owned(), false)
+        );
+        assert_eq!(
+            parse_album_request("周杰伦的专辑十一月的肖邦"),
+            ("周杰伦".to_owned(), "十一月的肖邦".to_owned(), false)
+        );
+        assert_eq!(
+            parse_album_request("最新的专辑"),
+            (String::new(), String::new(), true)
         );
     }
 }

@@ -151,11 +151,7 @@ pub(super) async fn stream_url(url: &str, data: &Path) -> Result<String> {
     result
 }
 
-async fn search_songs(
-    query: &str,
-    storefront: &str,
-    extra: &[(&str, &str)],
-) -> Result<Vec<Song>> {
+async fn search_songs(query: &str, storefront: &str, extra: &[(&str, &str)]) -> Result<Vec<Song>> {
     let region = storefront_code(storefront)?;
     let mut pairs = vec![
         ("term", query),

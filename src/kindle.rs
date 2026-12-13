@@ -894,10 +894,7 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
     };
 
     let mut batteries = Vec::new();
-    for (label, keys) in [
-        ("温湿度计", &["温湿度计", "温湿度"][..]),
-        ("手机", &["15 pro max", "小米 15"][..]),
-    ] {
+    for (label, keys) in [("温湿度计", &["温湿度计", "温湿度"][..])] {
         if let Some(v) = find_battery_value(states, keys) {
             batteries.push(format!("{label} {v}"));
         }
@@ -2456,7 +2453,7 @@ mod tests {
         assert_eq!(row("滤芯").as_deref(), Some("57%"));
         assert_eq!(resolved.indoor_note, "HA 实时传感 (5/5)");
         assert!(resolved.battery_line.contains("温湿度计 100%"));
-        assert!(resolved.battery_line.contains("手机 87%"));
+        assert!(!resolved.battery_line.contains("手机 87%"));
         assert_eq!(
             resolved
                 .slots

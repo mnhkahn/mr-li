@@ -129,7 +129,15 @@ fn clean_title(title: &str) -> String {
         .trim()
         .trim_matches(['《', '》', '「', '」', '“', '”'])
         .trim();
-    for keyword in ["最新的专辑", "最新专辑", "的新专辑", "的专辑", "最新", "新专辑", "专辑"] {
+    for keyword in [
+        "最新的专辑",
+        "最新专辑",
+        "的新专辑",
+        "的专辑",
+        "最新",
+        "新专辑",
+        "专辑",
+    ] {
         if let Some(rest) = title.strip_suffix(keyword) {
             title = rest;
             break;
@@ -187,14 +195,19 @@ fn catalog_tracks(
         if item.kind.as_deref() != Some("song") || item.collection_id != Some(id) {
             continue;
         }
-        let Some(name) = item.track_name else { continue };
+        let Some(name) = item.track_name else {
+            continue;
+        };
         if first_url.is_none()
             && let Some(url) = item.track_view_url
         {
             first_url = Some(url);
         }
         tracks.insert(
-            (item.disc_number.unwrap_or(1), item.track_number.unwrap_or(0)),
+            (
+                item.disc_number.unwrap_or(1),
+                item.track_number.unwrap_or(0),
+            ),
             normalize(&name),
         );
     }

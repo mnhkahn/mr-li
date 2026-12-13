@@ -137,9 +137,7 @@ pub async fn play_album(query: &str, root: &Path, data: &Path, storefront: &str)
     if let Some((url, title)) = plan.stream {
         match super::stream_url(&url, &data).await {
             Ok(_) => return Ok(format!("正在播放专辑《{title}》（Apple Music）")),
-            Err(error) => {
-                stream_error = Some(format!("Apple Music 播放《{title}》失败：{error}"))
-            }
+            Err(error) => stream_error = Some(format!("Apple Music 播放《{title}》失败：{error}")),
         }
     }
     let queue = plan.local.with_context(|| match stream_error {

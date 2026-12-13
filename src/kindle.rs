@@ -26,12 +26,14 @@ use std::{
 };
 
 const WEATHER_URL: &str = "https://api.open-meteo.com/v1/forecast";
+const SLOGAN_URL: &str = "https://www.cyeam.com/api/slogan";
 const DEFAULT_CITY: &str = "北京";
 const DEFAULT_LAT: &str = "39.9042";
 const DEFAULT_LON: &str = "116.4074";
 const WEATHER_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+const SLOGAN_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const POLL_INTERVAL_SECS: u64 = 300; // 5 minutes, diff-only updates
-const UI_VERSION: u32 = 12;
+const UI_VERSION: u32 = 13;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WeatherSnapshot {
@@ -76,6 +78,7 @@ pub struct DashboardState {
     pub env_rows: Vec<SensorRow>,
     pub battery_line: String,
     pub indoor_note: String,
+    pub slogan: String,
     pub slots: Vec<TileSlot>,
 }
 
@@ -94,6 +97,11 @@ struct ActionResponse {
 struct CachedWeather {
     fetched_at: Instant,
     snapshot: WeatherSnapshot,
+}
+
+struct CachedSlogan {
+    fetched_at: Instant,
+    text: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -151,6 +159,7 @@ pub struct KindleState {
     overrides: EntityOverrides,
     slots: Mutex<Vec<TileSlot>>,
     weather: tokio::sync::Mutex<Option<CachedWeather>>,
+    slogan: tokio::sync::Mutex<Option<CachedSlogan>>,
     city: String,
     lat: String,
     lon: String,
@@ -178,6 +187,7 @@ impl KindleState {
             overrides: EntityOverrides::load(),
             slots: Mutex::new(default_placeholder_slots()),
             weather: tokio::sync::Mutex::new(None),
+            slogan: tokio::sync::Mutex::new(None),
             city,
             lat,
             lon,
@@ -237,6 +247,7 @@ impl KindleState {
             "env": s.env_rows,
             "battery": s.battery_line,
             "note": s.indoor_note,
+            "slogan": s.slogan,
             "slots": s.slots,
         })
         .to_string();
@@ -247,6 +258,45 @@ impl KindleState {
             *guard = Some(key);
             self.version.fetch_add(1, Ordering::Relaxed);
             self.change_notify.notify_waiters();
+        }
+    }
+
+    async fn current_slogan(&self) -> String {
+        {
+            let guard = self.slogan.lock().await;
+            if let Some(cached) = guard.as_ref()
+                && cached.fetched_at.elapsed() < SLOGAN_CACHE_TTL
+            {
+                return cached.text.clone();
+            }
+        }
+        let fetched: anyhow::Result<String> = async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()?;
+            let resp: Value = client
+                .get(SLOGAN_URL)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok(resp["slogan"].as_str().unwrap_or("").trim().to_string())
+        }
+        .await;
+        let mut guard = self.slogan.lock().await;
+        match fetched {
+            Ok(text) if !text.is_empty() => {
+                *guard = Some(CachedSlogan {
+                    fetched_at: Instant::now(),
+                    text: text.clone(),
+                });
+                text
+            }
+            _ => {
+                tracing::warn!("Kindle slogan 获取失败，回退缓存或占位");
+                guard.as_ref().map(|c| c.text.clone()).unwrap_or_default()
+            }
         }
     }
 
@@ -274,6 +324,7 @@ impl KindleState {
         let date_main = format!("{}月{}日", now.month(), now.day());
         let date_sub = format!("{}年 · {}", now.year(), weekday);
         let weather = self.current_weather(force_weather).await;
+        let slogan = self.current_slogan().await;
 
         if let Some(ha) = &self.ha {
             match ha.states().await {
@@ -296,6 +347,7 @@ impl KindleState {
                         env_rows: resolved.env_rows,
                         battery_line: resolved.battery_line,
                         indoor_note: resolved.indoor_note,
+                        slogan,
                         slots: resolved.slots,
                     };
                 }
@@ -320,6 +372,7 @@ impl KindleState {
                         env_rows: dash_env_rows(),
                         battery_line: "--".into(),
                         indoor_note: "等待 HA 恢复连接".into(),
+                        slogan,
                         slots,
                     };
                 }
@@ -346,6 +399,7 @@ impl KindleState {
             env_rows: dash_env_rows(),
             battery_line: "--".into(),
             indoor_note: "待接入 HA 传感器".into(),
+            slogan,
             slots,
         }
     }
@@ -928,17 +982,35 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
         }
     };
 
-    let slots = vec![
+    let mut slots = vec![
         toggle_slot("light", "灯光", "已开启", light_st),
         momentary_slot("lamp_mode", "台灯模式", lamp_mode_st),
+        toggle_slot("purifier", "空气净化器", "运行中", purifier_st),
         momentary_slot("projector_on", "投影仪开机", projector_st),
         momentary_slot("tencent_video", "腾讯视频", tencent_st),
+        toggle_slot("fan", "电扇", "运行中", fan_st),
         momentary_slot("curtain_open", "开窗帘", curtain_st),
         momentary_slot("curtain_stop", "停窗帘", curtain_stop_st),
         momentary_slot("curtain_close", "关窗帘", curtain_st),
-        toggle_slot("purifier", "空气净化器", "运行中", purifier_st),
-        toggle_slot("fan", "电扇", "运行中", fan_st),
     ];
+
+    // Show the lamp's current effect on the mode button
+    if let Some(mode_slot) = slots.iter_mut().find(|s| s.id == "lamp_mode")
+        && mode_slot.entity_id.is_some()
+    {
+        mode_slot.status_text = match light_st {
+            Some(v) if is_offline(v) => "灯离线".into(),
+            Some(v) if is_entity_on(v) => {
+                let effect = v["attributes"]["effect"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty());
+                effect.map(str::to_string).unwrap_or_else(|| "常规".into())
+            }
+            Some(_) => "灯已关闭".into(),
+            None => String::new(),
+        };
+    }
 
     let bound = slots.iter().filter(|s| s.entity_id.is_some()).count();
     ResolvedHa {
@@ -1050,6 +1122,16 @@ fn default_placeholder_slots() -> Vec<TileSlot> {
             entity_id: None,
         },
         TileSlot {
+            id: "purifier".into(),
+            title: "空气净化器".into(),
+            status_text: "已关闭".into(),
+            active: false,
+            momentary: false,
+            placeholder: true,
+            clickable: true,
+            entity_id: None,
+        },
+        TileSlot {
             id: "projector_on".into(),
             title: "投影仪开机".into(),
             status_text: "".into(),
@@ -1070,18 +1152,18 @@ fn default_placeholder_slots() -> Vec<TileSlot> {
             entity_id: None,
         },
         TileSlot {
-            id: "curtain_open".into(),
-            title: "开窗帘".into(),
-            status_text: "".into(),
+            id: "fan".into(),
+            title: "电扇".into(),
+            status_text: "已关闭".into(),
             active: false,
-            momentary: true,
+            momentary: false,
             placeholder: true,
             clickable: true,
             entity_id: None,
         },
         TileSlot {
-            id: "curtain_close".into(),
-            title: "关窗帘".into(),
+            id: "curtain_open".into(),
+            title: "开窗帘".into(),
             status_text: "".into(),
             active: false,
             momentary: true,
@@ -1100,21 +1182,11 @@ fn default_placeholder_slots() -> Vec<TileSlot> {
             entity_id: None,
         },
         TileSlot {
-            id: "purifier".into(),
-            title: "空气净化器".into(),
-            status_text: "已关闭".into(),
+            id: "curtain_close".into(),
+            title: "关窗帘".into(),
+            status_text: "".into(),
             active: false,
-            momentary: false,
-            placeholder: true,
-            clickable: true,
-            entity_id: None,
-        },
-        TileSlot {
-            id: "fan".into(),
-            title: "电扇".into(),
-            status_text: "已关闭".into(),
-            active: false,
-            momentary: false,
+            momentary: true,
             placeholder: true,
             clickable: true,
             entity_id: None,
@@ -1360,7 +1432,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
   }
   .date-sub {
     margin-top: 10px;
-    font-size: 24px;
+    font-size: 26px;
     font-weight: 700;
   }
   .period-badge {
@@ -1368,15 +1440,15 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     margin-top: 12px;
     padding: 4px 12px;
     border: 2px solid #000000;
-    font-size: 18px;
+    font-size: 20px;
     font-weight: 700;
   }
   .divider {
     border-top: 3px solid #000000;
-    margin: 22px 0;
+    margin: 12px 0;
   }
   .weather-city {
-    font-size: 20px;
+    font-size: 28px;
     font-weight: 700;
     margin-bottom: 6px;
   }
@@ -1384,32 +1456,32 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     line-height: 1.05;
   }
   .weather-icon {
-    width: 76px;
-    height: 76px;
+    width: 92px;
+    height: 92px;
     vertical-align: middle;
     margin-right: 4px;
   }
   .weather-temp {
-    font-size: 54px;
+    font-size: 68px;
     font-weight: 800;
     display: inline-block;
     margin-right: 12px;
     vertical-align: middle;
   }
   .weather-cond {
-    font-size: 28px;
+    font-size: 38px;
     font-weight: 700;
     display: inline-block;
     vertical-align: middle;
   }
   .weather-meta {
     margin-top: 10px;
-    font-size: 20px;
+    font-size: 24px;
     font-weight: 600;
     line-height: 1.5;
   }
   .indoor-title {
-    font-size: 20px;
+    font-size: 26px;
     font-weight: 700;
     margin-bottom: 8px;
   }
@@ -1419,29 +1491,37 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     table-layout: fixed;
   }
   .env-table td {
-    padding: 6px 0;
+    padding: 5px 0;
     vertical-align: bottom;
   }
   .env-k {
     width: 24%;
-    font-size: 16px;
+    font-size: 24px;
     font-weight: 600;
   }
   .env-v {
     width: 26%;
-    font-size: 22px;
+    font-size: 30px;
     font-weight: 800;
   }
   .mini-line {
     margin-top: 10px;
-    font-size: 16px;
+    font-size: 20px;
     font-weight: 600;
     line-height: 1.5;
   }
   .indoor-note {
     margin-top: 6px;
-    font-size: 15px;
+    font-size: 18px;
     font-weight: 600;
+  }
+  .slogan-line {
+    border-top: 2px solid #000000;
+    margin-top: 12px;
+    padding-top: 10px;
+    font-size: 20px;
+    font-weight: 600;
+    line-height: 1.4;
   }
 
   /* Right Control Panel */
@@ -1467,7 +1547,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     padding-top: 6px;
   }
   .grid-wrap {
-    padding: 18px 0 14px 0;
+    padding: 10px 0 8px 0;
     vertical-align: top;
   }
   table.tile-grid {
@@ -1512,9 +1592,9 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     cursor: default;
   }
   .tile-icon {
-    width: 62px;
-    height: 62px;
-    margin: 0 auto 8px auto;
+    width: 124px;
+    height: 124px;
+    margin: 0 auto 6px auto;
     display: block;
   }
   .tile-title {
@@ -1523,7 +1603,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     line-height: 1.15;
   }
   .tile-state {
-    margin-top: 5px;
+    margin-top: 3px;
     font-size: 15px;
     font-weight: 700;
   }
@@ -1600,6 +1680,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
       <table class="env-table" id="env-table"><tr><td class="env-k">温度</td><td class="env-v">--</td><td class="env-k">湿度</td><td class="env-v">--</td></tr></table>
       <div class="mini-line" id="battery-line">电量：--</div>
       <div class="indoor-note" id="indoor-note">待接入 HA 传感器</div>
+      <div class="slogan-line" id="slogan-line"></div>
     </td>
     <td class="right-pane">
       <table class="right-shell">
@@ -1653,7 +1734,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
   var pollTimer = null;
   var pollIntervalMs = 300000; // quiet-hours recheck cadence
   var stateVersion = 0;
-  var PAGE_UI_VERSION = 12;
+  var PAGE_UI_VERSION = 13;
 
   function byId(id) {
     return document.getElementById(id);
@@ -1935,6 +2016,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
 
     setTextIfChanged('indoor-note', next.indoor_note);
     setTextIfChanged('battery-line', '电量：' + (next.battery_line || '--'));
+    setTextIfChanged('slogan-line', next.slogan || '');
     renderEnv(next.env_rows || []);
 
     var slots = next.slots || [];
@@ -2227,6 +2309,7 @@ mod tests {
             }],
             battery_line: "温湿度计 100%".into(),
             indoor_note: "HA 实时传感 (1/5)".into(),
+            slogan: "12月13日，今天是冬月初五。".into(),
             slots: default_placeholder_slots(),
         };
         state.publish(&snap);
@@ -2256,7 +2339,7 @@ mod tests {
             json!({"entity_id":"sensor.zhimi_cn_53735372_m1_filter_life_level_p_4_1","state":"57","attributes":{"unit_of_measurement":"%","friendly_name":"空气净化器 滤芯 滤芯剩余寿命"}}),
             json!({"entity_id":"sensor.miaomiaoc_cn_blt_3_1cnjpbavgeg00_t2_battery_level_p_3_1","state":"100","attributes":{"device_class":"battery","unit_of_measurement":"%","friendly_name":"温湿度计 电池 电池电量"}}),
             json!({"entity_id":"sensor.xiao_mi_15_pro_max_battery_level","state":"87","attributes":{"device_class":"battery","unit_of_measurement":"%","friendly_name":"小米 15 Pro Max Battery level"}}),
-            json!({"entity_id":"light.living_main","state":"on","attributes":{"friendly_name":"客厅主灯"}}),
+            json!({"entity_id":"light.living_main","state":"on","attributes":{"friendly_name":"客厅主灯","effect":"流动彩虹","effect_list":["白灯","夜灯","流动彩虹"]}}),
             json!({"entity_id":"cover.living_curtain","state":"closed","attributes":{"friendly_name":"客厅窗帘"}}),
             json!({"entity_id":"media_player.xgimi_projector","state":"off","attributes":{"friendly_name":"客厅投影仪"}}),
             json!({"entity_id":"media_player.ji_mi_unified","state":"off","attributes":{"friendly_name":"极米投影应用 极米投影统一控制","source_list":["云视听极光","银河奇异果"]}}),
@@ -2332,6 +2415,15 @@ mod tests {
                 .entity_id
                 .as_deref(),
             Some("script.cycle_desk_lamp_effect")
+        );
+        assert_eq!(
+            resolved
+                .slots
+                .iter()
+                .find(|s| s.id == "lamp_mode")
+                .unwrap()
+                .status_text,
+            "流动彩虹"
         );
         assert_eq!(
             resolved
@@ -2438,6 +2530,7 @@ mod tests {
         assert!(body.contains("slot-cell-8"));
         assert!(body.contains("weather-icon"));
         assert!(body.contains("is-pressed"));
+        assert!(body.contains("slogan-line"));
         assert!(!body.contains(".tile.is-active"));
         assert!(body.contains("/kindle/api/wait"));
         assert!(!body.contains("护屏策略：无分钟时钟"));

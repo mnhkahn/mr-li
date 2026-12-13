@@ -4,6 +4,7 @@
 //! zero CSS transitions/animations, low-frequency polling with overnight quiet hours) and
 //! full compatibility with older Kindle WebKit/Mesquite browsers (table layout + ES5 JS).
 
+use crate::home_assistant;
 use anyhow::Result;
 use axum::{
     Json, Router,
@@ -14,8 +15,9 @@ use axum::{
 };
 use chrono::{Datelike, Timelike};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -26,7 +28,7 @@ const DEFAULT_LAT: &str = "39.9042";
 const DEFAULT_LON: &str = "116.4074";
 const WEATHER_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const POLL_INTERVAL_SECS: u64 = 300; // 5 minutes, diff-only updates
-const UI_VERSION: u32 = 6;
+const UI_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WeatherSnapshot {
@@ -85,8 +87,53 @@ struct CachedWeather {
     snapshot: WeatherSnapshot,
 }
 
+#[derive(Debug, Clone, Default)]
+struct EntityOverrides {
+    light: Option<String>,
+    curtain: Option<String>,
+    projector: Option<String>,
+    purifier: Option<String>,
+    fan: Option<String>,
+    temp: Option<String>,
+    humidity: Option<String>,
+    pm25: Option<String>,
+}
+
+impl EntityOverrides {
+    fn load() -> Self {
+        let env_path = std::env::var("MR_LI_ENV").unwrap_or_else(|_| ".env".into());
+        let values: HashMap<String, String> = if std::path::Path::new(&env_path).exists() {
+            dotenvy::from_path_iter(&env_path)
+                .ok()
+                .map(|iter| iter.flatten().collect())
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        let get_opt = |key: &str| -> Option<String> {
+            std::env::var(key)
+                .ok()
+                .or_else(|| values.get(key).cloned())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        Self {
+            light: get_opt("MR_LI_KINDLE_LIGHT_ENTITY")
+                .or_else(|| get_opt("MR_LI_DESK_LAMP_ENTITY")),
+            curtain: get_opt("MR_LI_KINDLE_CURTAIN_ENTITY"),
+            projector: get_opt("MR_LI_KINDLE_PROJECTOR_ENTITY"),
+            purifier: get_opt("MR_LI_KINDLE_PURIFIER_ENTITY"),
+            fan: get_opt("MR_LI_KINDLE_FAN_ENTITY"),
+            temp: get_opt("MR_LI_KINDLE_TEMP_ENTITY"),
+            humidity: get_opt("MR_LI_KINDLE_HUMIDITY_ENTITY"),
+            pm25: get_opt("MR_LI_KINDLE_PM25_ENTITY"),
+        }
+    }
+}
+
 pub struct KindleState {
-    ha_configured: bool,
+    ha: Option<home_assistant::Settings>,
+    overrides: EntityOverrides,
     slots: Mutex<Vec<TileSlot>>,
     weather: tokio::sync::Mutex<Option<CachedWeather>>,
     city: String,
@@ -95,7 +142,7 @@ pub struct KindleState {
 }
 
 impl KindleState {
-    pub fn new(ha_configured: bool) -> Self {
+    pub fn new(ha: Option<home_assistant::Settings>) -> Self {
         let city = std::env::var("MR_LI_KINDLE_CITY")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -109,7 +156,8 @@ impl KindleState {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_LON.to_string());
         Self {
-            ha_configured,
+            ha,
+            overrides: EntityOverrides::load(),
             slots: Mutex::new(default_placeholder_slots()),
             weather: tokio::sync::Mutex::new(None),
             city,
@@ -179,6 +227,58 @@ impl KindleState {
         let date_main = format!("{}月{}日", now.month(), now.day());
         let date_sub = format!("{}年 · {}", now.year(), weekday);
         let weather = self.current_weather(force_weather).await;
+
+        if let Some(ha) = &self.ha {
+            match ha.states().await {
+                Ok(states) => {
+                    let resolved = resolve_ha_dashboard(&states, &self.overrides);
+                    if let Ok(mut guard) = self.slots.lock() {
+                        *guard = resolved.slots.clone();
+                    }
+                    return DashboardState {
+                        ui_version: UI_VERSION,
+                        date_main,
+                        date_sub,
+                        day_period: day_period.into(),
+                        quiet_hours,
+                        poll_interval_secs: POLL_INTERVAL_SECS,
+                        ha_configured: true,
+                        ha_status_text: resolved.status_text,
+                        weather,
+                        indoor_temp: resolved.indoor_temp,
+                        indoor_humidity: resolved.indoor_humidity,
+                        indoor_pm25: resolved.indoor_pm25,
+                        indoor_note: resolved.indoor_note,
+                        slots: resolved.slots,
+                    };
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Kindle 拉取 Home Assistant 状态失败");
+                    let slots = self
+                        .slots
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| default_placeholder_slots());
+                    return DashboardState {
+                        ui_version: UI_VERSION,
+                        date_main,
+                        date_sub,
+                        day_period: day_period.into(),
+                        quiet_hours,
+                        poll_interval_secs: POLL_INTERVAL_SECS,
+                        ha_configured: true,
+                        ha_status_text: "HA 连接异常".into(),
+                        weather,
+                        indoor_temp: "--°C".into(),
+                        indoor_humidity: "--%".into(),
+                        indoor_pm25: "--".into(),
+                        indoor_note: "等待 HA 恢复连接".into(),
+                        slots,
+                    };
+                }
+            }
+        }
+
         let slots = self
             .slots
             .lock()
@@ -192,12 +292,8 @@ impl KindleState {
             day_period: day_period.into(),
             quiet_hours,
             poll_interval_secs: POLL_INTERVAL_SECS,
-            ha_configured: self.ha_configured,
-            ha_status_text: if self.ha_configured {
-                "HA 已配置 · 占位演示中".into()
-            } else {
-                "占位预览模式".into()
-            },
+            ha_configured: false,
+            ha_status_text: "占位预览模式".into(),
             weather,
             indoor_temp: "--°C".into(),
             indoor_humidity: "--%".into(),
@@ -205,6 +301,39 @@ impl KindleState {
             indoor_note: "待接入 HA 传感器".into(),
             slots,
         }
+    }
+
+    async fn execute_action(&self, id: &str) -> Result<String> {
+        let Some(ha) = &self.ha else {
+            return self.apply_placeholder_action(id);
+        };
+        let states = ha.states().await?;
+        let resolved = resolve_ha_dashboard(&states, &self.overrides);
+        let Some(slot) = resolved.slots.iter().find(|s| s.id == id) else {
+            anyhow::bail!("未知设备槽位：{id}");
+        };
+        let Some(entity_id) = slot.entity_id.as_deref() else {
+            let env_hint = match id {
+                "light" => "MR_LI_KINDLE_LIGHT_ENTITY",
+                "curtain_open" | "curtain_close" => "MR_LI_KINDLE_CURTAIN_ENTITY",
+                "projector_on" => "MR_LI_KINDLE_PROJECTOR_ENTITY",
+                "purifier" => "MR_LI_KINDLE_PURIFIER_ENTITY",
+                "fan" => "MR_LI_KINDLE_FAN_ENTITY",
+                _ => "MR_LI_KINDLE_*_ENTITY",
+            };
+            anyhow::bail!("未匹配到{}，可在 .env 配置 {}", slot.title, env_hint);
+        };
+
+        let (service, verb) = service_for_slot(id, entity_id, slot.active)?;
+        ha.run(
+            "ha_control",
+            json!({
+                "entity_id": entity_id,
+                "command": service,
+            }),
+        )
+        .await?;
+        Ok(format!("{}{}", verb, slot.title))
     }
 
     fn apply_placeholder_action(&self, id: &str) -> Result<String> {
@@ -250,6 +379,372 @@ impl KindleState {
                 anyhow::bail!("未找到电扇槽位")
             }
             _ => Ok("未知设备槽位".into()),
+        }
+    }
+}
+
+struct ResolvedHa {
+    status_text: String,
+    indoor_temp: String,
+    indoor_humidity: String,
+    indoor_pm25: String,
+    indoor_note: String,
+    slots: Vec<TileSlot>,
+}
+
+fn entity_domain(entity_id: &str) -> &str {
+    entity_id.split_once('.').map(|(d, _)| d).unwrap_or("")
+}
+
+fn entity_friendly(st: &Value) -> &str {
+    st["attributes"]["friendly_name"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+}
+
+fn is_available(st: &Value) -> bool {
+    !matches!(
+        st["state"].as_str().unwrap_or("unavailable"),
+        "unavailable" | "unknown" | ""
+    )
+}
+
+fn is_entity_on(st: &Value) -> bool {
+    matches!(
+        st["state"].as_str().unwrap_or(""),
+        "on" | "open" | "opening" | "playing" | "heat" | "cool" | "auto"
+    )
+}
+
+fn find_exact<'a>(states: &'a [Value], id: &str) -> Option<&'a Value> {
+    states.iter().find(|s| s["entity_id"].as_str() == Some(id))
+}
+
+fn find_sensor<'a>(
+    states: &'a [Value],
+    override_id: Option<&str>,
+    device_class: &str,
+    keywords: &[&str],
+    unit_hints: &[&str],
+) -> Option<&'a Value> {
+    if let Some(id) = override_id {
+        return find_exact(states, id);
+    }
+    let mut best: Option<(i32, &'a Value)> = None;
+    for st in states {
+        let Some(eid) = st["entity_id"].as_str() else {
+            continue;
+        };
+        if !eid.starts_with("sensor.") || !is_available(st) {
+            continue;
+        }
+        let raw_val = st["state"].as_str().unwrap_or("");
+        if raw_val.parse::<f64>().is_err() {
+            continue;
+        }
+        let hay = format!("{} {}", eid, entity_friendly(st)).to_lowercase();
+        if hay.contains("cpu")
+            || hay.contains("battery")
+            || hay.contains("outdoor")
+            || hay.contains("室外")
+            || hay.contains("weather")
+            || hay.contains("天气")
+        {
+            continue;
+        }
+        let dc = st["attributes"]["device_class"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase();
+        let unit = st["attributes"]["unit_of_measurement"]
+            .as_str()
+            .unwrap_or("");
+        let mut score = 0;
+        if dc == device_class {
+            score += 50;
+        }
+        if keywords.iter().any(|k| hay.contains(k)) {
+            score += 30;
+        }
+        if !unit_hints.is_empty() && unit_hints.iter().any(|u| unit.contains(u)) {
+            score += 15;
+        }
+        if score >= 30 {
+            if hay.contains("客厅")
+                || hay.contains("living")
+                || hay.contains("空气净化器")
+                || hay.contains("purifier")
+                || hay.contains("空气")
+                || hay.contains("air")
+            {
+                score += 12;
+            }
+            if best.map(|(b, _)| score > b).unwrap_or(true) {
+                best = Some((score, st));
+            }
+        }
+    }
+    best.map(|(_, st)| st)
+}
+
+fn find_device<'a>(
+    states: &'a [Value],
+    override_id: Option<&str>,
+    domains: &[&str],
+    include_keywords: &[&str],
+    exclude_keywords: &[&str],
+    allow_domain_fallback: bool,
+) -> Option<&'a Value> {
+    if let Some(id) = override_id {
+        return find_exact(states, id);
+    }
+    let mut best: Option<(i32, &'a Value)> = None;
+    for st in states {
+        let Some(eid) = st["entity_id"].as_str() else {
+            continue;
+        };
+        let domain = entity_domain(eid);
+        if !domains.contains(&domain) {
+            continue;
+        }
+        let hay = format!("{} {}", eid, entity_friendly(st)).to_lowercase();
+        if exclude_keywords.iter().any(|k| hay.contains(k)) {
+            continue;
+        }
+        let mut score = 0;
+        if include_keywords.iter().any(|k| hay.contains(k)) {
+            score += 40;
+        } else if allow_domain_fallback && domains.first() == Some(&domain) {
+            score += 10;
+        } else {
+            continue;
+        }
+        if is_available(st) {
+            score += 20;
+        }
+        if domains.first() == Some(&domain) {
+            score += 15;
+        }
+        if hay.contains("客厅")
+            || hay.contains("living")
+            || hay.contains("主灯")
+            || hay.contains("台灯")
+            || hay.contains("开关")
+            || hay.contains("_on_")
+        {
+            score += 8;
+        }
+        if entity_friendly(st) == "窗帘" || entity_friendly(st) == "台灯" {
+            score += 12;
+        }
+        if best.map(|(b, _)| score > b).unwrap_or(true) {
+            best = Some((score, st));
+        }
+    }
+    best.map(|(_, st)| st)
+}
+
+fn format_sensor_num(st: Option<&Value>, suffix: &str, decimals: usize) -> String {
+    let Some(st) = st else {
+        return format!("--{suffix}");
+    };
+    let raw = st["state"].as_str().unwrap_or("");
+    match raw.parse::<f64>() {
+        Ok(v) if decimals == 0 => format!("{}{suffix}", v.round() as i64),
+        Ok(v) => format!("{v:.1}{suffix}"),
+        Err(_) => format!("--{suffix}"),
+    }
+}
+
+fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
+    let temp_st = find_sensor(
+        states,
+        ov.temp.as_deref(),
+        "temperature",
+        &["temperature", "temp", "温度"],
+        &["°C", "℃"],
+    );
+    let hum_st = find_sensor(
+        states,
+        ov.humidity.as_deref(),
+        "humidity",
+        &["humidity", "湿度"],
+        &["%"],
+    );
+    let pm25_st = find_sensor(
+        states,
+        ov.pm25.as_deref(),
+        "pm25",
+        &["pm25", "pm2_5", "pm2.5", "pm 2.5"],
+        &["µg/m³", "ug/m3"],
+    );
+
+    let indoor_temp = format_sensor_num(temp_st, "°C", 1);
+    let indoor_humidity = format_sensor_num(hum_st, "%", 0);
+    let indoor_pm25 = format_sensor_num(pm25_st, "", 0);
+    let sensor_count = [temp_st, hum_st, pm25_st]
+        .iter()
+        .filter(|s| s.is_some())
+        .count();
+    let indoor_note = if sensor_count > 0 {
+        format!("HA 实时传感 ({sensor_count}/3)")
+    } else {
+        "未发现室内传感器".into()
+    };
+
+    let light_st = find_device(
+        states,
+        ov.light.as_deref(),
+        &["light", "switch"],
+        &["灯", "light", "lamp"],
+        &["指示灯", "indicator", "backlight", "背光"],
+        true,
+    );
+    let curtain_st = find_device(
+        states,
+        ov.curtain.as_deref(),
+        &["cover", "switch", "button"],
+        &["窗帘", "curtain", "blind", "shade"],
+        &[],
+        true,
+    );
+    let projector_st = find_device(
+        states,
+        ov.projector.as_deref(),
+        &["button", "media_player", "remote", "switch", "script"],
+        &["投影开机", "投影", "极米", "xgimi", "projector"],
+        &["基础遥控", "状态"],
+        false,
+    );
+    let purifier_st = find_device(
+        states,
+        ov.purifier.as_deref(),
+        &["fan", "switch", "humidifier"],
+        &["净化", "purifier", "air_purifier"],
+        &["提示音", "alarm", "锁", "lock", "指示灯", "indicator"],
+        false,
+    );
+    let fan_st = find_device(
+        states,
+        ov.fan.as_deref(),
+        &["fan", "switch"],
+        &["循环扇", "电扇", "风扇", "fan"],
+        &[
+            "净化",
+            "purifier",
+            "排风",
+            "exhaust",
+            "提示音",
+            "alarm",
+            "锁",
+            "lock",
+            "延时",
+            "delay",
+        ],
+        false,
+    );
+
+    let toggle_slot = |id: &str, title: &str, on_label: &str, st: Option<&Value>| -> TileSlot {
+        let eid = st.and_then(|v| v["entity_id"].as_str()).map(str::to_string);
+        let active = st.map(is_entity_on).unwrap_or(false);
+        let status_text = match st {
+            Some(v) if !is_available(v) => "离线".into(),
+            Some(_) if active => on_label.into(),
+            Some(_) => "已关闭".into(),
+            None => "未绑定".into(),
+        };
+        TileSlot {
+            id: id.into(),
+            title: title.into(),
+            status_text,
+            active,
+            momentary: false,
+            placeholder: false,
+            clickable: true,
+            entity_id: eid,
+        }
+    };
+
+    let momentary_slot = |id: &str, title: &str, st: Option<&Value>| -> TileSlot {
+        let eid = st.and_then(|v| v["entity_id"].as_str()).map(str::to_string);
+        let status_text = match st {
+            Some(v) if !is_available(v) => "离线".into(),
+            Some(_) => "".into(),
+            None => "未绑定".into(),
+        };
+        TileSlot {
+            id: id.into(),
+            title: title.into(),
+            status_text,
+            active: false,
+            momentary: true,
+            placeholder: false,
+            clickable: true,
+            entity_id: eid,
+        }
+    };
+
+    let slots = vec![
+        toggle_slot("light", "灯光", "已开启", light_st),
+        momentary_slot("projector_on", "投影仪开机", projector_st),
+        momentary_slot("curtain_open", "开窗帘", curtain_st),
+        momentary_slot("curtain_close", "关窗帘", curtain_st),
+        toggle_slot("purifier", "空气净化器", "运行中", purifier_st),
+        toggle_slot("fan", "电扇", "运行中", fan_st),
+    ];
+
+    let bound = slots.iter().filter(|s| s.entity_id.is_some()).count();
+    ResolvedHa {
+        status_text: format!("HA 在线 · 已绑定 {bound}/6"),
+        indoor_temp,
+        indoor_humidity,
+        indoor_pm25,
+        indoor_note,
+        slots,
+    }
+}
+
+fn service_for_slot(
+    slot_id: &str,
+    entity_id: &str,
+    currently_on: bool,
+) -> Result<(String, &'static str)> {
+    let domain = entity_domain(entity_id);
+    if domain.is_empty() {
+        anyhow::bail!("无效的实体 ID：{entity_id}");
+    }
+    match slot_id {
+        "curtain_open" => {
+            let svc = match domain {
+                "cover" => "cover.open_cover".to_string(),
+                "button" => "button.press".to_string(),
+                d => format!("{d}.turn_on"),
+            };
+            Ok((svc, "已执行："))
+        }
+        "curtain_close" => {
+            let svc = match domain {
+                "cover" => "cover.close_cover".to_string(),
+                "button" => "button.press".to_string(),
+                "script" | "scene" => format!("{domain}.turn_on"),
+                d => format!("{d}.turn_off"),
+            };
+            Ok((svc, "已执行："))
+        }
+        "projector_on" => {
+            let svc = match domain {
+                "button" => "button.press".to_string(),
+                d => format!("{d}.turn_on"),
+            };
+            Ok((svc, "已执行："))
+        }
+        _ => {
+            if currently_on {
+                Ok((format!("{domain}.turn_off"), "已关闭："))
+            } else {
+                Ok((format!("{domain}.turn_on"), "已开启："))
+            }
         }
     }
 }
@@ -417,7 +912,7 @@ async fn api_action(
     State(state): State<Arc<KindleState>>,
     Json(req): Json<ActionRequest>,
 ) -> Json<ActionResponse> {
-    let (ok, message) = match state.apply_placeholder_action(req.id.trim()) {
+    let (ok, message) = match state.execute_action(req.id.trim()).await {
         Ok(msg) => (true, msg),
         Err(err) => (false, err.to_string()),
     };
@@ -765,7 +1260,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
   var lastState = null;
   var pollTimer = null;
   var pollIntervalMs = 300000; // 5 minutes default
-  var PAGE_UI_VERSION = 6;
+  var PAGE_UI_VERSION = 7;
 
   function byId(id) {
     return document.getElementById(id);
@@ -1145,7 +1640,7 @@ mod tests {
 
     #[tokio::test]
     async fn placeholder_actions_toggle_expected_slots() {
-        let state = Arc::new(KindleState::new(false));
+        let state = Arc::new(KindleState::new(None));
         let msg = state.apply_placeholder_action("light").unwrap();
         assert!(msg.contains("灯光"));
         {
@@ -1182,6 +1677,101 @@ mod tests {
             assert!(slots.iter().find(|s| s.id == "purifier").unwrap().active);
             assert!(slots.iter().find(|s| s.id == "fan").unwrap().active);
         }
+    }
+
+    #[test]
+    fn ha_auto_resolver_matches_sensors_and_devices() {
+        let states = vec![
+            json!({"entity_id":"sensor.living_temp","state":"23.4","attributes":{"device_class":"temperature","unit_of_measurement":"°C","friendly_name":"客厅温度"}}),
+            json!({"entity_id":"sensor.living_hum","state":"48.2","attributes":{"device_class":"humidity","unit_of_measurement":"%","friendly_name":"客厅湿度"}}),
+            json!({"entity_id":"sensor.air_pm25","state":"16","attributes":{"device_class":"pm25","unit_of_measurement":"µg/m³","friendly_name":"客厅 PM2.5"}}),
+            json!({"entity_id":"light.living_main","state":"on","attributes":{"friendly_name":"客厅主灯"}}),
+            json!({"entity_id":"cover.living_curtain","state":"closed","attributes":{"friendly_name":"客厅窗帘"}}),
+            json!({"entity_id":"media_player.xgimi_projector","state":"off","attributes":{"friendly_name":"客厅投影仪"}}),
+            json!({"entity_id":"fan.xiaomi_purifier","state":"on","attributes":{"friendly_name":"空气净化器"}}),
+            json!({"entity_id":"fan.standing_fan","state":"off","attributes":{"friendly_name":"客厅电扇"}}),
+        ];
+        let resolved = resolve_ha_dashboard(&states, &EntityOverrides::default());
+        assert_eq!(resolved.indoor_temp, "23.4°C");
+        assert_eq!(resolved.indoor_humidity, "48%");
+        assert_eq!(resolved.indoor_pm25, "16");
+        assert_eq!(resolved.status_text, "HA 在线 · 已绑定 6/6");
+        assert_eq!(
+            resolved
+                .slots
+                .iter()
+                .find(|s| s.id == "light")
+                .unwrap()
+                .entity_id
+                .as_deref(),
+            Some("light.living_main")
+        );
+        assert!(
+            resolved
+                .slots
+                .iter()
+                .find(|s| s.id == "light")
+                .unwrap()
+                .active
+        );
+        assert_eq!(
+            resolved
+                .slots
+                .iter()
+                .find(|s| s.id == "curtain_open")
+                .unwrap()
+                .entity_id
+                .as_deref(),
+            Some("cover.living_curtain")
+        );
+        assert_eq!(
+            resolved
+                .slots
+                .iter()
+                .find(|s| s.id == "projector_on")
+                .unwrap()
+                .entity_id
+                .as_deref(),
+            Some("media_player.xgimi_projector")
+        );
+        assert_eq!(
+            resolved
+                .slots
+                .iter()
+                .find(|s| s.id == "purifier")
+                .unwrap()
+                .entity_id
+                .as_deref(),
+            Some("fan.xiaomi_purifier")
+        );
+        assert_eq!(
+            resolved
+                .slots
+                .iter()
+                .find(|s| s.id == "fan")
+                .unwrap()
+                .entity_id
+                .as_deref(),
+            Some("fan.standing_fan")
+        );
+        assert_eq!(
+            service_for_slot("curtain_open", "cover.living_curtain", false)
+                .unwrap()
+                .0,
+            "cover.open_cover"
+        );
+        assert_eq!(
+            service_for_slot("curtain_close", "cover.living_curtain", false)
+                .unwrap()
+                .0,
+            "cover.close_cover"
+        );
+        assert_eq!(
+            service_for_slot("light", "light.living_main", true)
+                .unwrap()
+                .0,
+            "light.turn_off"
+        );
     }
 
     #[tokio::test]

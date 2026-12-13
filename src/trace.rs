@@ -271,11 +271,8 @@ async fn ui_page() -> Html<&'static str> {
 pub async fn serve(data_dir: PathBuf) -> Result<()> {
     let hub = TraceHub::init(&data_dir);
     let addr = listen_addr();
-    let ha_configured = crate::home_assistant::Settings::load()
-        .ok()
-        .flatten()
-        .is_some();
-    let kindle_state = Arc::new(crate::kindle::KindleState::new(ha_configured));
+    let ha = crate::home_assistant::Settings::load().ok().flatten();
+    let kindle_state = Arc::new(crate::kindle::KindleState::new(ha));
     let app = Router::new()
         .route("/", get(ui_page))
         .route("/debug/traces", get(ui_page))

@@ -26,7 +26,7 @@ const DEFAULT_LAT: &str = "39.9042";
 const DEFAULT_LON: &str = "116.4074";
 const WEATHER_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const POLL_INTERVAL_SECS: u64 = 300; // 5 minutes, diff-only updates
-const UI_VERSION: u32 = 5;
+const UI_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WeatherSnapshot {
@@ -63,6 +63,7 @@ pub struct DashboardState {
     pub weather: WeatherSnapshot,
     pub indoor_temp: String,
     pub indoor_humidity: String,
+    pub indoor_pm25: String,
     pub indoor_note: String,
     pub slots: Vec<TileSlot>,
 }
@@ -200,6 +201,7 @@ impl KindleState {
             weather,
             indoor_temp: "--°C".into(),
             indoor_humidity: "--%".into(),
+            indoor_pm25: "--".into(),
             indoor_note: "待接入 HA 传感器".into(),
             slots,
         }
@@ -208,33 +210,46 @@ impl KindleState {
     fn apply_placeholder_action(&self, id: &str) -> Result<String> {
         let mut slots = self.slots.lock().unwrap();
         match id {
-            "light_on" => Ok("已执行：开灯".into()),
-            "light_off" => Ok("已执行：关灯".into()),
-            "curtain" => {
-                if let Some(s) = slots.iter_mut().find(|s| s.id == "curtain") {
-                    s.active = !s.active;
-                    s.status_text = if s.active {
-                        "已拉开".into()
-                    } else {
-                        "已合上".into()
-                    };
-                    return Ok(format!("窗帘：{}", s.status_text));
-                }
-                anyhow::bail!("未找到窗帘槽位")
-            }
-            "projector" => {
-                if let Some(s) = slots.iter_mut().find(|s| s.id == "projector") {
+            "light" => {
+                if let Some(s) = slots.iter_mut().find(|s| s.id == "light") {
                     s.active = !s.active;
                     s.status_text = if s.active {
                         "已开启".into()
                     } else {
                         "已关闭".into()
                     };
-                    return Ok(format!("投影仪：{}", s.status_text));
+                    return Ok(format!("灯光：{}", s.status_text));
                 }
-                anyhow::bail!("未找到投影仪槽位")
+                anyhow::bail!("未找到灯光槽位")
             }
-            _ => Ok("预留槽位，暂未绑定设备".into()),
+            "curtain_open" => Ok("已执行：开窗帘".into()),
+            "curtain_close" => Ok("已执行：关窗帘".into()),
+            "projector_on" => Ok("已执行：投影仪开机".into()),
+            "purifier" => {
+                if let Some(s) = slots.iter_mut().find(|s| s.id == "purifier") {
+                    s.active = !s.active;
+                    s.status_text = if s.active {
+                        "运行中".into()
+                    } else {
+                        "已关闭".into()
+                    };
+                    return Ok(format!("空气净化器：{}", s.status_text));
+                }
+                anyhow::bail!("未找到空气净化器槽位")
+            }
+            "fan" => {
+                if let Some(s) = slots.iter_mut().find(|s| s.id == "fan") {
+                    s.active = !s.active;
+                    s.status_text = if s.active {
+                        "运行中".into()
+                    } else {
+                        "已关闭".into()
+                    };
+                    return Ok(format!("电扇：{}", s.status_text));
+                }
+                anyhow::bail!("未找到电扇槽位")
+            }
+            _ => Ok("未知设备槽位".into()),
         }
     }
 }
@@ -242,38 +257,8 @@ impl KindleState {
 fn default_placeholder_slots() -> Vec<TileSlot> {
     vec![
         TileSlot {
-            id: "light_on".into(),
-            title: "开灯".into(),
-            status_text: "".into(),
-            active: false,
-            momentary: true,
-            placeholder: true,
-            clickable: true,
-            entity_id: None,
-        },
-        TileSlot {
-            id: "light_off".into(),
-            title: "关灯".into(),
-            status_text: "".into(),
-            active: false,
-            momentary: true,
-            placeholder: true,
-            clickable: true,
-            entity_id: None,
-        },
-        TileSlot {
-            id: "curtain".into(),
-            title: "窗帘".into(),
-            status_text: "已合上".into(),
-            active: false,
-            momentary: false,
-            placeholder: true,
-            clickable: true,
-            entity_id: None,
-        },
-        TileSlot {
-            id: "projector".into(),
-            title: "投影仪".into(),
+            id: "light".into(),
+            title: "灯光".into(),
             status_text: "已关闭".into(),
             active: false,
             momentary: false,
@@ -282,23 +267,53 @@ fn default_placeholder_slots() -> Vec<TileSlot> {
             entity_id: None,
         },
         TileSlot {
-            id: "reserve_1".into(),
-            title: "预留 1".into(),
+            id: "projector_on".into(),
+            title: "投影仪开机".into(),
             status_text: "".into(),
             active: false,
-            momentary: false,
+            momentary: true,
             placeholder: true,
-            clickable: false,
+            clickable: true,
             entity_id: None,
         },
         TileSlot {
-            id: "reserve_2".into(),
-            title: "预留 2".into(),
+            id: "curtain_open".into(),
+            title: "开窗帘".into(),
             status_text: "".into(),
+            active: false,
+            momentary: true,
+            placeholder: true,
+            clickable: true,
+            entity_id: None,
+        },
+        TileSlot {
+            id: "curtain_close".into(),
+            title: "关窗帘".into(),
+            status_text: "".into(),
+            active: false,
+            momentary: true,
+            placeholder: true,
+            clickable: true,
+            entity_id: None,
+        },
+        TileSlot {
+            id: "purifier".into(),
+            title: "空气净化器".into(),
+            status_text: "已关闭".into(),
             active: false,
             momentary: false,
             placeholder: true,
-            clickable: false,
+            clickable: true,
+            entity_id: None,
+        },
+        TileSlot {
+            id: "fan".into(),
+            title: "电扇".into(),
+            status_text: "已关闭".into(),
+            active: false,
+            momentary: false,
+            placeholder: true,
+            clickable: true,
             entity_id: None,
         },
     ]
@@ -532,7 +547,13 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     margin-bottom: 8px;
   }
   .indoor-val {
-    font-size: 28px;
+    font-size: 26px;
+    font-weight: 800;
+    line-height: 1.45;
+  }
+  .indoor-pm25 {
+    margin-top: 6px;
+    font-size: 24px;
     font-weight: 800;
   }
   .indoor-note {
@@ -691,8 +712,9 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
 
       <div class="divider"></div>
 
-      <div class="indoor-title">室内环境</div>
+      <div class="indoor-title">室内空气</div>
       <div class="indoor-val" id="indoor-val">--°C &nbsp;|&nbsp; --%</div>
+      <div class="indoor-pm25" id="indoor-pm25">PM2.5 &nbsp;--</div>
       <div class="indoor-note" id="indoor-note">待接入 HA 传感器</div>
     </td>
     <td class="right-pane">
@@ -743,7 +765,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
   var lastState = null;
   var pollTimer = null;
   var pollIntervalMs = 300000; // 5 minutes default
-  var PAGE_UI_VERSION = 5;
+  var PAGE_UI_VERSION = 6;
 
   function byId(id) {
     return document.getElementById(id);
@@ -769,70 +791,80 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
   /* Lucide-inspired crisp 24x24 vector icons scaled large for E-Ink */
   function iconSvg(id, active) {
     var base = '<svg class="tile-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">';
-    if (id === 'light_on') {
+    if (id === 'light') {
+      if (active) {
+        /* Lit bulb with rays */
+        return base +
+          '<path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/>' +
+          '<path d="M9 18h6"/>' +
+          '<path d="M10 22h4"/>' +
+          '<path d="M12 1v1.5"/>' +
+          '<path d="M4.2 4.2l1.1 1.1"/>' +
+          '<path d="M19.8 4.2l-1.1 1.1"/>' +
+          '<path d="M1.5 11H3"/>' +
+          '<path d="M21 11h1.5"/>' +
+          '</svg>';
+      }
+      /* Unlit bulb */
       return base +
         '<path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/>' +
         '<path d="M9 18h6"/>' +
         '<path d="M10 22h4"/>' +
-        '<path d="M12 1v1.5"/>' +
-        '<path d="M4.2 4.2l1.1 1.1"/>' +
-        '<path d="M19.8 4.2l-1.1 1.1"/>' +
-        '<path d="M1.5 11H3"/>' +
-        '<path d="M21 11h1.5"/>' +
         '</svg>';
     }
-    if (id === 'light_off') {
-      return base +
-        '<path d="M16.8 11.2c.8-.9 1.2-2 1.2-3.2a6 6 0 0 0-9.3-5"/>' +
-        '<path d="m2 2 20 20"/>' +
-        '<path d="M6.3 6.3a4.67 4.67 0 0 0 1.2 5.2c.7.7 1.3 1.5 1.5 2.5"/>' +
-        '<path d="M9 18h6"/>' +
-        '<path d="M10 22h4"/>' +
-        '</svg>';
-    }
-    if (id === 'curtain') {
-      if (active) {
-        /* Open curtains: parted to left & right with open window + outward arrows */
-        return base +
-          '<path d="M2 4h20"/>' +
-          '<path d="M4 4v16h4c0-5-1.5-10-1.5-16"/>' +
-          '<path d="M20 4v16h-4c0-5 1.5-10 1.5-16"/>' +
-          '<path d="M10 12H7.5"/>' +
-          '<path d="M9 10l-1.5 2L9 14"/>' +
-          '<path d="M14 12h2.5"/>' +
-          '<path d="M15 10l1.5 2L15 14"/>' +
-          '</svg>';
-      }
-      /* Closed curtains: drawn together at center with pleats */
+    if (id === 'curtain_open') {
+      /* Open curtains: parted left & right with outward arrows */
       return base +
         '<path d="M2 4h20"/>' +
-        '<rect x="4" y="4" width="16" height="16"/>' +
-        '<path d="M12 4v16"/>' +
-        '<path d="M8 4v16"/>' +
-        '<path d="M16 4v16"/>' +
+        '<path d="M4 4v16h4c0-5-1.5-10-1.5-16"/>' +
+        '<path d="M20 4v16h-4c0-5 1.5-10 1.5-16"/>' +
+        '<path d="M10.5 12H7.5"/>' +
+        '<path d="M9 10l-1.5 2L9 14"/>' +
+        '<path d="M13.5 12h3"/>' +
+        '<path d="M15 10l1.5 2L15 14"/>' +
         '</svg>';
     }
-    if (id === 'projector') {
-      if (active) {
-        /* Projector ON with light beams */
-        return base +
-          '<rect x="2" y="10" width="15" height="9" rx="2"/>' +
-          '<circle cx="12.5" cy="14.5" r="2.2"/>' +
-          '<path d="M5 13h3"/>' +
-          '<path d="M5 16h2"/>' +
-          '<path d="M17 12l5-3"/>' +
-          '<path d="M17 14.5h5"/>' +
-          '<path d="M17 17l5 3"/>' +
-          '</svg>';
-      }
-      /* Projector OFF */
+    if (id === 'curtain_close') {
+      /* Close curtains: drawn together with inward arrows */
       return base +
-        '<rect x="3" y="9" width="18" height="9" rx="2"/>' +
-        '<circle cx="15" cy="13.5" r="2.5"/>' +
-        '<path d="M6.5 12h3.5"/>' +
-        '<path d="M6.5 15h2.5"/>' +
-        '<path d="M6 18v2"/>' +
-        '<path d="M18 18v2"/>' +
+        '<path d="M2 4h20"/>' +
+        '<path d="M4 4v16h7.5V4"/>' +
+        '<path d="M20 4v16h-7.5V4"/>' +
+        '<path d="M6.5 12h3"/>' +
+        '<path d="M8 10l1.5 2L8 14"/>' +
+        '<path d="M17.5 12h-3"/>' +
+        '<path d="M16 10l-1.5 2L16 14"/>' +
+        '</svg>';
+    }
+    if (id === 'projector_on') {
+      /* Projector with light beam */
+      return base +
+        '<rect x="2" y="10" width="15" height="9" rx="2"/>' +
+        '<circle cx="12.5" cy="14.5" r="2.2"/>' +
+        '<path d="M5 13h3"/>' +
+        '<path d="M5 16h2"/>' +
+        '<path d="M17 12l5-3"/>' +
+        '<path d="M17 14.5h5"/>' +
+        '<path d="M17 17l5 3"/>' +
+        '</svg>';
+    }
+    if (id === 'purifier') {
+      /* Air purifier tower + clean airflow waves */
+      return base +
+        '<rect x="5" y="3" width="10" height="18" rx="2"/>' +
+        '<path d="M8 7h4"/>' +
+        '<path d="M8 10h4"/>' +
+        '<circle cx="10" cy="15.5" r="2"/>' +
+        '<path d="M17.5 7c1.2 0 2-.8 2-1.8S18.7 3.5 17.5 3.5"/>' +
+        '<path d="M17.5 11.5h3.5"/>' +
+        '<path d="M17.5 15.5c1.5 0 2.5.8 2.5 1.8"/>' +
+        '</svg>';
+    }
+    if (id === 'fan') {
+      /* Lucide fan (4-blade) */
+      return base +
+        '<path d="M10.827 16.379a6.082 6.082 0 0 1-8.618-7.002l5.412 1.45a6.082 6.082 0 0 1 7.002-8.618l-1.45 5.412a6.082 6.082 0 0 1 8.618 7.002l-5.412-1.45a6.082 6.082 0 0 1-7.002 8.618l1.45-5.412Z"/>' +
+        '<circle cx="12" cy="12" r="1.5"/>' +
         '</svg>';
     }
     return base +
@@ -897,6 +929,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     }
 
     setTextIfChanged('indoor-val', next.indoor_temp + '  |  ' + next.indoor_humidity);
+    setTextIfChanged('indoor-pm25', 'PM2.5  ' + (next.indoor_pm25 || '--'));
     setTextIfChanged('indoor-note', next.indoor_note);
 
     var slots = next.slots || [];
@@ -1113,19 +1146,41 @@ mod tests {
     #[tokio::test]
     async fn placeholder_actions_toggle_expected_slots() {
         let state = Arc::new(KindleState::new(false));
-        let msg = state.apply_placeholder_action("light_on").unwrap();
-        assert!(msg.contains("开灯"));
+        let msg = state.apply_placeholder_action("light").unwrap();
+        assert!(msg.contains("灯光"));
         {
             let slots = state.slots.lock().unwrap();
-            assert!(slots.iter().find(|s| s.id == "light_on").unwrap().momentary);
-            assert!(!slots.iter().find(|s| s.id == "light_on").unwrap().active);
+            let light = slots.iter().find(|s| s.id == "light").unwrap();
+            assert!(!light.momentary);
+            assert!(light.active);
+            assert!(
+                slots
+                    .iter()
+                    .find(|s| s.id == "curtain_open")
+                    .unwrap()
+                    .momentary
+            );
+            assert!(
+                slots
+                    .iter()
+                    .find(|s| s.id == "curtain_close")
+                    .unwrap()
+                    .momentary
+            );
+            assert!(
+                slots
+                    .iter()
+                    .find(|s| s.id == "projector_on")
+                    .unwrap()
+                    .momentary
+            );
         }
-        state.apply_placeholder_action("curtain").unwrap();
+        state.apply_placeholder_action("purifier").unwrap();
+        state.apply_placeholder_action("fan").unwrap();
         {
             let slots = state.slots.lock().unwrap();
-            let curtain = slots.iter().find(|s| s.id == "curtain").unwrap();
-            assert!(curtain.active);
-            assert_eq!(curtain.status_text, "已拉开");
+            assert!(slots.iter().find(|s| s.id == "purifier").unwrap().active);
+            assert!(slots.iter().find(|s| s.id == "fan").unwrap().active);
         }
     }
 

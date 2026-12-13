@@ -7,13 +7,13 @@ use futures_util::StreamExt;
 use openrouter_rs::{
     OpenRouterClient,
     api::chat::{ChatCompletionRequest, Message},
-    types::{Role, Tool},
+    types::{Role, Tool, ToolCall, stream::UnifiedStreamEvent},
 };
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::{
@@ -71,6 +71,7 @@ struct Session {
 
 pub struct OpenRouterBackend {
     cfg: Arc<Config>,
+    client: OnceLock<OpenRouterClient>,
     sessions: AsyncMutex<HashMap<String, Arc<Session>>>,
     mcp: AsyncMutex<McpPool>,
 }
@@ -79,6 +80,7 @@ impl OpenRouterBackend {
     pub fn new(cfg: Arc<Config>) -> Self {
         Self {
             cfg,
+            client: OnceLock::new(),
             sessions: Default::default(),
             mcp: Default::default(),
         }
@@ -95,16 +97,20 @@ impl OpenRouterBackend {
         }
     }
 
-    fn client(&self) -> Result<OpenRouterClient> {
+    fn client(&self) -> Result<&OpenRouterClient> {
         let api_key = self.cfg.openrouter_api_key.trim();
         ensure!(
             !api_key.is_empty(),
             "未配置 OPENROUTER_API_KEY，请在当前环境或 .env 中配置"
         );
-        OpenRouterClient::builder()
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let client = OpenRouterClient::builder()
             .api_key(api_key)
             .build()
-            .context("无法初始化 OpenRouter 客户端")
+            .context("无法初始化 OpenRouter 客户端")?;
+        Ok(self.client.get_or_init(|| client))
     }
 
     async fn ensure_mcp_tools(&self) -> Vec<Tool> {
@@ -400,78 +406,52 @@ impl OpenRouterBackend {
         };
 
         let run = async {
-            if !tools.is_empty() {
-                let mut messages = base_messages.clone();
-                for step in 0..MAX_TOOL_STEPS {
-                    let request = ChatCompletionRequest::builder()
-                        .model(model)
-                        .messages(messages.clone())
-                        .tools(tools.clone())
-                        .build()
-                        .context("构建 OpenRouter 工具请求失败")?;
+            let mut messages = base_messages;
+            for step in 0..MAX_TOOL_STEPS {
+                let result = stream_chat(
+                    client,
+                    model,
+                    messages.clone(),
+                    &tools,
+                    &mut cancel_rx,
+                    progress.as_deref_mut(),
+                )
+                .await;
 
-                    let chat = client.chat();
-                    let resp = tokio::select! {
+                let (content, calls) = match result {
+                    Ok(result) => result,
+                    Err(e) if step == 0 && !tools.is_empty() => {
+                        tracing::warn!(
+                            error = %e,
+                            "OpenRouter 带 tools 请求失败，自动降级为纯对话模式"
+                        );
+                        return stream_chat(client, model, messages, &[], &mut cancel_rx, progress)
+                            .await
+                            .map(|(content, _)| content.trim().to_string());
+                    }
+                    Err(e) => return Err(e),
+                };
+
+                if calls.is_empty() {
+                    let content = content.trim().to_string();
+                    ensure!(!content.is_empty(), "OpenRouter 未返回有效内容");
+                    return Ok(content);
+                }
+
+                messages.push(Message::assistant_with_tool_calls(content, calls.clone()));
+                for call in calls {
+                    if let Some(observer) = progress.as_deref_mut() {
+                        observer(&format!("正在调用工具：{}…", call.function.name));
+                    }
+                    let tool_output = tokio::select! {
                         biased;
                         _ = &mut cancel_rx => bail!("OpenRouter 任务已取消"),
-                        res = chat.create(&request) => res,
+                        out = self.call_tool(&call.function.name, &call.function.arguments, &skills) => out,
                     };
-
-                    let response = match resp {
-                        Ok(r) => r,
-                        Err(e) if step == 0 => {
-                            tracing::warn!(
-                                error = %e,
-                                "OpenRouter 带 tools 请求失败，自动降级为纯对话模式"
-                            );
-                            return stream_plain_chat(
-                                &client,
-                                model,
-                                base_messages,
-                                &mut cancel_rx,
-                                progress,
-                            )
-                            .await;
-                        }
-                        Err(e) => bail!("OpenRouter 请求失败: {e}"),
-                    };
-
-                    let choice = response
-                        .choices
-                        .first()
-                        .context("OpenRouter 未返回有效选项")?;
-                    let calls = choice.tool_calls().unwrap_or(&[]).to_vec();
-                    if calls.is_empty() {
-                        let content = choice.content().unwrap_or("").trim().to_string();
-                        ensure!(!content.is_empty(), "OpenRouter 未返回有效内容");
-                        if let Some(observer) = progress.as_deref_mut() {
-                            observer(&content);
-                        }
-                        return Ok(content);
-                    }
-
-                    let assistant_text = choice.content().unwrap_or("").to_string();
-                    messages.push(Message::assistant_with_tool_calls(
-                        assistant_text,
-                        calls.clone(),
-                    ));
-
-                    for call in calls {
-                        if let Some(observer) = progress.as_deref_mut() {
-                            observer(&format!("正在调用工具：{}…", call.function.name));
-                        }
-                        let tool_output = tokio::select! {
-                            biased;
-                            _ = &mut cancel_rx => bail!("OpenRouter 任务已取消"),
-                            out = self.call_tool(&call.function.name, &call.function.arguments, &skills) => out,
-                        };
-                        messages.push(Message::tool_response(&call.id, tool_output));
-                    }
+                    messages.push(Message::tool_response(&call.id, tool_output));
                 }
-                bail!("OpenRouter 工具调用步数超过上限");
             }
-
-            stream_plain_chat(&client, model, base_messages, &mut cancel_rx, progress).await
+            bail!("OpenRouter 工具调用步数超过上限");
         };
 
         let result = tokio::time::timeout(self.cfg.task_timeout, run).await;
@@ -504,25 +484,31 @@ impl OpenRouterBackend {
     }
 }
 
-async fn stream_plain_chat(
+async fn stream_chat(
     client: &OpenRouterClient,
     model: &str,
     messages: Vec<Message>,
+    tools: &[Tool],
     cancel_rx: &mut oneshot::Receiver<()>,
     mut progress: Option<&mut ProgressObserver<'_>>,
-) -> Result<String> {
-    let request = ChatCompletionRequest::builder()
-        .model(model)
-        .messages(messages)
-        .build()
-        .context("构建 OpenRouter 请求失败")?;
+) -> Result<(String, Vec<ToolCall>)> {
+    let mut builder = ChatCompletionRequest::builder();
+    builder.model(model).messages(messages);
+    if !tools.is_empty() {
+        builder.tools(tools.to_vec());
+    }
+    let request = builder.build().context("构建 OpenRouter 请求失败")?;
 
-    let mut stream = client
-        .chat()
-        .stream(&request)
-        .await
-        .map_err(|e| anyhow::anyhow!("OpenRouter 请求失败: {e}"))?;
+    let chat = client.chat();
+    let mut stream = tokio::select! {
+        biased;
+        _ = &mut *cancel_rx => bail!("OpenRouter 任务已取消"),
+        result = chat.stream_unified(&request) => {
+            result.map_err(|e| anyhow::anyhow!("OpenRouter 请求失败: {e}"))?
+        }
+    };
     let mut output = String::new();
+    let mut calls = Vec::new();
     loop {
         tokio::select! {
             biased;
@@ -533,21 +519,27 @@ async fn stream_plain_chat(
                 let Some(event) = item else {
                     break;
                 };
-                let chunk = event.map_err(|e| anyhow::anyhow!("读取 OpenRouter 流式响应失败: {e}"))?;
-                if let Some(delta) = chunk.choices.first().and_then(|c| c.content()) {
-                    if !delta.is_empty() && output.len() + delta.len() <= MAX_TEXT {
-                        output.push_str(delta);
-                        if let Some(observer) = progress.as_deref_mut() {
-                            observer(&output);
+                match event {
+                    UnifiedStreamEvent::ContentDelta(delta) => {
+                        if !delta.is_empty() && output.len() + delta.len() <= MAX_TEXT {
+                            output.push_str(&delta);
+                            if let Some(observer) = progress.as_deref_mut() {
+                                observer(&output);
+                            }
                         }
                     }
+                    UnifiedStreamEvent::Done { tool_calls, .. } => {
+                        calls = tool_calls;
+                    }
+                    UnifiedStreamEvent::Error(e) => {
+                        bail!("读取 OpenRouter 流式响应失败: {e}");
+                    }
+                    _ => {}
                 }
             }
         }
     }
-    let trimmed = output.trim().to_string();
-    ensure!(!trimmed.is_empty(), "OpenRouter 未返回有效内容");
-    Ok(trimmed)
+    Ok((output, calls))
 }
 
 fn register_mcp_tools(
@@ -892,19 +884,46 @@ mod tests {
     #[ignore = "requires live OPENROUTER_API_KEY and network access"]
     async fn live_openrouter_free_smoke() -> Result<()> {
         let mut cfg = Config::fixture();
-        cfg.openrouter_api_key = std::env::var("OPENROUTER_API_KEY")?;
+        cfg.openrouter_api_key = dotenvy::var("OPENROUTER_API_KEY")?;
+        cfg.task_timeout = Duration::from_secs(180);
         let backend = OpenRouterBackend::new(Arc::new(cfg));
         let id = backend.create(Some("openrouter/free")).await?;
+        let started = std::time::Instant::now();
+        let mut first_progress = None;
+        let mut progress_count = 0;
+        let mut observe = |_: &str| {
+            progress_count += 1;
+            first_progress.get_or_insert_with(|| started.elapsed());
+        };
         let reply = backend
             .prompt_with_progress(
                 &id,
-                "Reply with OK only.",
+                "用中文分三点介绍流式响应，每点一句话。",
+                Some("openrouter/free"),
+                &[],
+                Some(&mut observe),
+            )
+            .await?;
+        assert!(!reply.trim().is_empty());
+        assert!(progress_count > 1, "响应应分多次流式推送");
+        println!(
+            "first_progress={:?} total={:?} progress_count={progress_count}",
+            first_progress,
+            started.elapsed()
+        );
+
+        let tool_started = std::time::Instant::now();
+        let reply = backend
+            .prompt_with_progress(
+                &id,
+                "调用 run_command 执行 printf hello-stream，然后简短告诉我命令输出。",
                 Some("openrouter/free"),
                 &[],
                 None,
             )
             .await?;
-        assert!(!reply.trim().is_empty());
+        assert!(reply.contains("hello-stream"), "工具调用回复：{reply}");
+        println!("tool_roundtrip={:?}", tool_started.elapsed());
         Ok(())
     }
 }

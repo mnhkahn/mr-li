@@ -424,6 +424,52 @@ impl Connection {
         }
     }
 }
+
+/// Long-lived websocket that streams HA entity state changes (subscribe_entities).
+pub struct EventStream {
+    conn: Connection,
+}
+
+impl EventStream {
+    pub async fn open(cfg: &Settings) -> Result<Self> {
+        let mut conn = Connection::open(cfg).await?;
+        conn.call("subscribe_entities", json!({})).await?;
+        Ok(Self { conn })
+    }
+
+    /// Blocks until a batch of entity changes arrives; returns the changed entity ids.
+    pub async fn changed_entities(&mut self) -> Result<Vec<String>> {
+        loop {
+            let v = self.conn.read().await?;
+            match v["type"].as_str().unwrap_or("") {
+                "ping" => {
+                    self.conn
+                        .send(json!({"type": "pong", "id": v["id"].clone()}))
+                        .await?;
+                }
+                "event" => {
+                    let ids = collect_event_ids(&v);
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    return Ok(ids);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn collect_event_ids(v: &Value) -> Vec<String> {
+    let ev = &v["event"];
+    let mut ids = Vec::new();
+    for section in ["c", "a"] {
+        if let Some(map) = ev[section].as_object() {
+            ids.extend(map.keys().cloned());
+        }
+    }
+    ids
+}
 fn identifier(s: &str) -> bool {
     s.split_once('.').is_some_and(|(a, b)| {
         !a.is_empty()
@@ -1396,6 +1442,31 @@ pub(crate) mod tests {
         .unwrap();
         (settings, shared, handle)
     }
+    #[test]
+    fn subscribe_entities_event_ids_are_collected() {
+        let v = json!({
+            "type": "event",
+            "id": 2,
+            "event": {
+                "c": {"light.a": {"+": {"state": "on"}}, "switch.b": {"+": {"state": "off"}}},
+                "a": {"sensor.c": {"s": "9", "a": {}}},
+                "r": ["removed.d"]
+            }
+        });
+        assert_eq!(
+            super::collect_event_ids(&v),
+            vec![
+                "light.a".to_string(),
+                "switch.b".to_string(),
+                "sensor.c".to_string()
+            ]
+        );
+        assert!(super::collect_event_ids(&json!({"type": "ping", "id": 7})).is_empty());
+        assert!(
+            super::collect_event_ids(&json!({"type": "event", "event": {"r": ["x"]}})).is_empty()
+        );
+    }
+
     #[test]
     fn hardware_groups_registered_devices_and_filters_system_entities() -> Result<()> {
         let states = json!([

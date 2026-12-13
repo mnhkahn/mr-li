@@ -273,6 +273,7 @@ pub async fn serve(data_dir: PathBuf) -> Result<()> {
     let addr = listen_addr();
     let ha = crate::home_assistant::Settings::load().ok().flatten();
     let kindle_state = Arc::new(crate::kindle::KindleState::new(ha));
+    crate::kindle::spawn_state_watcher(kindle_state.clone());
     let app = Router::new()
         .route("/", get(ui_page))
         .route("/debug/traces", get(ui_page))

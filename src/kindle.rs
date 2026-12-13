@@ -8,7 +8,7 @@ use crate::home_assistant;
 use anyhow::Result;
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Query, State},
     http::header,
     response::{Html, IntoResponse},
     routing::{get, post},
@@ -18,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -28,7 +31,7 @@ const DEFAULT_LAT: &str = "39.9042";
 const DEFAULT_LON: &str = "116.4074";
 const WEATHER_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const POLL_INTERVAL_SECS: u64 = 300; // 5 minutes, diff-only updates
-const UI_VERSION: u32 = 7;
+const UI_VERSION: u32 = 12;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WeatherSnapshot {
@@ -52,8 +55,15 @@ pub struct TileSlot {
     pub entity_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SensorRow {
+    pub label: String,
+    pub value: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DashboardState {
+    pub version: u64,
     pub ui_version: u32,
     pub date_main: String,
     pub date_sub: String,
@@ -63,9 +73,8 @@ pub struct DashboardState {
     pub ha_configured: bool,
     pub ha_status_text: String,
     pub weather: WeatherSnapshot,
-    pub indoor_temp: String,
-    pub indoor_humidity: String,
-    pub indoor_pm25: String,
+    pub env_rows: Vec<SensorRow>,
+    pub battery_line: String,
     pub indoor_note: String,
     pub slots: Vec<TileSlot>,
 }
@@ -90,8 +99,11 @@ struct CachedWeather {
 #[derive(Debug, Clone, Default)]
 struct EntityOverrides {
     light: Option<String>,
+    lamp_mode: Option<String>,
     curtain: Option<String>,
+    curtain_stop: Option<String>,
     projector: Option<String>,
+    tencent: Option<String>,
     purifier: Option<String>,
     fan: Option<String>,
     temp: Option<String>,
@@ -120,8 +132,11 @@ impl EntityOverrides {
         Self {
             light: get_opt("MR_LI_KINDLE_LIGHT_ENTITY")
                 .or_else(|| get_opt("MR_LI_DESK_LAMP_ENTITY")),
+            lamp_mode: get_opt("MR_LI_KINDLE_LAMP_MODE_ENTITY"),
             curtain: get_opt("MR_LI_KINDLE_CURTAIN_ENTITY"),
+            curtain_stop: get_opt("MR_LI_KINDLE_CURTAIN_STOP_ENTITY"),
             projector: get_opt("MR_LI_KINDLE_PROJECTOR_ENTITY"),
+            tencent: get_opt("MR_LI_KINDLE_TENCENT_ENTITY"),
             purifier: get_opt("MR_LI_KINDLE_PURIFIER_ENTITY"),
             fan: get_opt("MR_LI_KINDLE_FAN_ENTITY"),
             temp: get_opt("MR_LI_KINDLE_TEMP_ENTITY"),
@@ -139,6 +154,9 @@ pub struct KindleState {
     city: String,
     lat: String,
     lon: String,
+    version: AtomicU64,
+    change_notify: tokio::sync::Notify,
+    content_cache: Mutex<Option<String>>,
 }
 
 impl KindleState {
@@ -163,6 +181,9 @@ impl KindleState {
             city,
             lat,
             lon,
+            version: AtomicU64::new(0),
+            change_notify: tokio::sync::Notify::new(),
+            content_cache: Mutex::new(None),
         }
     }
 
@@ -204,6 +225,32 @@ impl KindleState {
     }
 
     async fn snapshot(&self, force_weather: bool) -> DashboardState {
+        let snap = self.snapshot_inner(force_weather).await;
+        self.publish(&snap);
+        snap
+    }
+
+    fn publish(&self, s: &DashboardState) {
+        let key = serde_json::json!({
+            "ha": s.ha_status_text,
+            "weather": s.weather,
+            "env": s.env_rows,
+            "battery": s.battery_line,
+            "note": s.indoor_note,
+            "slots": s.slots,
+        })
+        .to_string();
+        let Ok(mut guard) = self.content_cache.lock() else {
+            return;
+        };
+        if guard.as_deref() != Some(key.as_str()) {
+            *guard = Some(key);
+            self.version.fetch_add(1, Ordering::Relaxed);
+            self.change_notify.notify_waiters();
+        }
+    }
+
+    async fn snapshot_inner(&self, force_weather: bool) -> DashboardState {
         let now = crate::news::beijing_now();
         let weekday = match now.weekday() {
             chrono::Weekday::Mon => "星期一",
@@ -236,6 +283,7 @@ impl KindleState {
                         *guard = resolved.slots.clone();
                     }
                     return DashboardState {
+                        version: self.version.load(Ordering::Relaxed),
                         ui_version: UI_VERSION,
                         date_main,
                         date_sub,
@@ -245,9 +293,8 @@ impl KindleState {
                         ha_configured: true,
                         ha_status_text: resolved.status_text,
                         weather,
-                        indoor_temp: resolved.indoor_temp,
-                        indoor_humidity: resolved.indoor_humidity,
-                        indoor_pm25: resolved.indoor_pm25,
+                        env_rows: resolved.env_rows,
+                        battery_line: resolved.battery_line,
                         indoor_note: resolved.indoor_note,
                         slots: resolved.slots,
                     };
@@ -260,6 +307,7 @@ impl KindleState {
                         .map(|g| g.clone())
                         .unwrap_or_else(|_| default_placeholder_slots());
                     return DashboardState {
+                        version: self.version.load(Ordering::Relaxed),
                         ui_version: UI_VERSION,
                         date_main,
                         date_sub,
@@ -269,9 +317,8 @@ impl KindleState {
                         ha_configured: true,
                         ha_status_text: "HA 连接异常".into(),
                         weather,
-                        indoor_temp: "--°C".into(),
-                        indoor_humidity: "--%".into(),
-                        indoor_pm25: "--".into(),
+                        env_rows: dash_env_rows(),
+                        battery_line: "--".into(),
                         indoor_note: "等待 HA 恢复连接".into(),
                         slots,
                     };
@@ -286,6 +333,7 @@ impl KindleState {
             .unwrap_or_else(|_| default_placeholder_slots());
 
         DashboardState {
+            version: self.version.load(Ordering::Relaxed),
             ui_version: UI_VERSION,
             date_main,
             date_sub,
@@ -295,9 +343,8 @@ impl KindleState {
             ha_configured: false,
             ha_status_text: "占位预览模式".into(),
             weather,
-            indoor_temp: "--°C".into(),
-            indoor_humidity: "--%".into(),
-            indoor_pm25: "--".into(),
+            env_rows: dash_env_rows(),
+            battery_line: "--".into(),
             indoor_note: "待接入 HA 传感器".into(),
             slots,
         }
@@ -315,8 +362,11 @@ impl KindleState {
         let Some(entity_id) = slot.entity_id.as_deref() else {
             let env_hint = match id {
                 "light" => "MR_LI_KINDLE_LIGHT_ENTITY",
+                "lamp_mode" => "MR_LI_KINDLE_LAMP_MODE_ENTITY",
                 "curtain_open" | "curtain_close" => "MR_LI_KINDLE_CURTAIN_ENTITY",
+                "curtain_stop" => "MR_LI_KINDLE_CURTAIN_STOP_ENTITY",
                 "projector_on" => "MR_LI_KINDLE_PROJECTOR_ENTITY",
+                "tencent_video" => "MR_LI_KINDLE_TENCENT_ENTITY",
                 "purifier" => "MR_LI_KINDLE_PURIFIER_ENTITY",
                 "fan" => "MR_LI_KINDLE_FAN_ENTITY",
                 _ => "MR_LI_KINDLE_*_ENTITY",
@@ -324,7 +374,44 @@ impl KindleState {
             anyhow::bail!("未匹配到{}，可在 .env 配置 {}", slot.title, env_hint);
         };
 
+        if id == "tencent_video" {
+            let st = find_exact(&states, entity_id);
+            if !st.map(is_entity_on).unwrap_or(false) {
+                ha.run(
+                    "ha_control",
+                    json!({"entity_id": entity_id, "command": "media_player.turn_on"}),
+                )
+                .await?;
+                // Projector boot over Bluetooth takes a while; give it up to ~12s
+                for _ in 0..12 {
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    if let Ok(next) = ha.states().await
+                        && let Some(s) = find_exact(&next, entity_id)
+                        && is_entity_on(s)
+                    {
+                        break;
+                    }
+                }
+            }
+            let source = pick_tencent_source(st);
+            ha.run(
+                "ha_control",
+                json!({
+                    "entity_id": entity_id,
+                    "command": "media_player.select_source",
+                    "data": {"source": source},
+                }),
+            )
+            .await?;
+            return Ok("已执行：打开腾讯视频".into());
+        }
+
         let (service, verb) = service_for_slot(id, entity_id, slot.active)?;
+        let expected_on = if slot.momentary {
+            None
+        } else {
+            Some(!slot.active)
+        };
         ha.run(
             "ha_control",
             json!({
@@ -333,6 +420,19 @@ impl KindleState {
             }),
         )
         .await?;
+
+        // Wait briefly for HA state to catch up (MiHome/Wi-Fi devices often lag 0.5-2s)
+        if let Some(want_on) = expected_on {
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if let Ok(next_states) = ha.states().await
+                    && let Some(st) = find_exact(&next_states, entity_id)
+                    && is_entity_on(st) == want_on
+                {
+                    break;
+                }
+            }
+        }
         Ok(format!("{}{}", verb, slot.title))
     }
 
@@ -353,7 +453,10 @@ impl KindleState {
             }
             "curtain_open" => Ok("已执行：开窗帘".into()),
             "curtain_close" => Ok("已执行：关窗帘".into()),
+            "curtain_stop" => Ok("已执行：窗帘停止".into()),
             "projector_on" => Ok("已执行：投影仪开机".into()),
+            "lamp_mode" => Ok("已执行：切换台灯模式".into()),
+            "tencent_video" => Ok("已执行：打开腾讯视频".into()),
             "purifier" => {
                 if let Some(s) = slots.iter_mut().find(|s| s.id == "purifier") {
                     s.active = !s.active;
@@ -385,9 +488,8 @@ impl KindleState {
 
 struct ResolvedHa {
     status_text: String,
-    indoor_temp: String,
-    indoor_humidity: String,
-    indoor_pm25: String,
+    env_rows: Vec<SensorRow>,
+    battery_line: String,
     indoor_note: String,
     slots: Vec<TileSlot>,
 }
@@ -401,6 +503,13 @@ fn entity_friendly(st: &Value) -> &str {
         .as_str()
         .unwrap_or_default()
         .trim()
+}
+
+fn is_offline(st: &Value) -> bool {
+    matches!(
+        st["state"].as_str().unwrap_or("unavailable"),
+        "unavailable" | ""
+    )
 }
 
 fn is_available(st: &Value) -> bool {
@@ -427,6 +536,8 @@ fn find_sensor<'a>(
     device_class: &str,
     keywords: &[&str],
     unit_hints: &[&str],
+    prefer: &[&str],
+    exclude: &[&str],
 ) -> Option<&'a Value> {
     if let Some(id) = override_id {
         return find_exact(states, id);
@@ -453,6 +564,9 @@ fn find_sensor<'a>(
         {
             continue;
         }
+        if exclude.iter().any(|k| hay.contains(k)) {
+            continue;
+        }
         let dc = st["attributes"]["device_class"]
             .as_str()
             .unwrap_or("")
@@ -471,14 +585,11 @@ fn find_sensor<'a>(
             score += 15;
         }
         if score >= 30 {
-            if hay.contains("客厅")
-                || hay.contains("living")
-                || hay.contains("空气净化器")
-                || hay.contains("purifier")
-                || hay.contains("空气")
-                || hay.contains("air")
-            {
+            if hay.contains("客厅") || hay.contains("living") {
                 score += 12;
+            }
+            if prefer.iter().any(|k| hay.contains(k)) {
+                score += 18;
             }
             if best.map(|(b, _)| score > b).unwrap_or(true) {
                 best = Some((score, st));
@@ -486,6 +597,60 @@ fn find_sensor<'a>(
         }
     }
     best.map(|(_, st)| st)
+}
+
+fn sensor_row(st: Option<&Value>, label: &str, decimals: usize, suffix: &str) -> SensorRow {
+    let value = st
+        .filter(|v| !is_offline(v))
+        .and_then(|v| v["state"].as_str().unwrap_or("").parse::<f64>().ok())
+        .map(|v| {
+            if decimals == 0 {
+                format!("{}{suffix}", v.round() as i64)
+            } else {
+                format!("{v:.1}{suffix}")
+            }
+        })
+        .unwrap_or_else(|| format!("--{suffix}"));
+    SensorRow {
+        label: label.into(),
+        value,
+    }
+}
+
+fn pm25_grade(v: f64) -> &'static str {
+    match v {
+        x if x <= 35.0 => "优",
+        x if x <= 75.0 => "良",
+        x if x <= 115.0 => "轻度",
+        x if x <= 150.0 => "中度",
+        _ => "重度",
+    }
+}
+
+fn find_battery_value(states: &[Value], name_keywords: &[&str]) -> Option<String> {
+    for st in states {
+        let Some(eid) = st["entity_id"].as_str() else {
+            continue;
+        };
+        if !eid.starts_with("sensor.") || !is_available(st) {
+            continue;
+        }
+        let Ok(v) = st["state"].as_str().unwrap_or("").parse::<f64>() else {
+            continue;
+        };
+        let hay = format!("{} {}", eid, entity_friendly(st)).to_lowercase();
+        let is_battery = st["attributes"]["device_class"].as_str() == Some("battery")
+            || hay.contains("battery")
+            || hay.contains("电池")
+            || hay.contains("电量");
+        if !is_battery {
+            continue;
+        }
+        if name_keywords.iter().any(|k| hay.contains(k)) {
+            return Some(format!("{}%", v.round() as i64));
+        }
+    }
+    None
 }
 
 fn find_device<'a>(
@@ -545,16 +710,14 @@ fn find_device<'a>(
     best.map(|(_, st)| st)
 }
 
-fn format_sensor_num(st: Option<&Value>, suffix: &str, decimals: usize) -> String {
-    let Some(st) = st else {
-        return format!("--{suffix}");
-    };
-    let raw = st["state"].as_str().unwrap_or("");
-    match raw.parse::<f64>() {
-        Ok(v) if decimals == 0 => format!("{}{suffix}", v.round() as i64),
-        Ok(v) => format!("{v:.1}{suffix}"),
-        Err(_) => format!("--{suffix}"),
-    }
+fn dash_env_rows() -> Vec<SensorRow> {
+    ["温度", "湿度", "净化器", "PM2.5", "滤芯"]
+        .iter()
+        .map(|l| SensorRow {
+            label: (*l).into(),
+            value: "--".into(),
+        })
+        .collect()
 }
 
 fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
@@ -564,6 +727,17 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
         "temperature",
         &["temperature", "temp", "温度"],
         &["°C", "℃"],
+        &["温湿度", "thermo", "hygro"],
+        &["净化器", "净化", "purifier"],
+    );
+    let purifier_temp_st = find_sensor(
+        states,
+        None,
+        "temperature",
+        &["temperature", "temp", "温度"],
+        &["°C", "℃"],
+        &["净化器", "净化", "purifier"],
+        &["温湿度", "thermo", "hygro"],
     );
     let hum_st = find_sensor(
         states,
@@ -571,6 +745,8 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
         "humidity",
         &["humidity", "湿度"],
         &["%"],
+        &["温湿度", "thermo", "hygro"],
+        &[],
     );
     let pm25_st = find_sensor(
         states,
@@ -578,21 +754,88 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
         "pm25",
         &["pm25", "pm2_5", "pm2.5", "pm 2.5"],
         &["µg/m³", "ug/m3"],
+        &[],
+        &[],
+    );
+    let filter_st = find_sensor(
+        states,
+        None,
+        "",
+        &["滤芯剩余", "filter_life"],
+        &["%"],
+        &[],
+        &[],
     );
 
-    let indoor_temp = format_sensor_num(temp_st, "°C", 1);
-    let indoor_humidity = format_sensor_num(hum_st, "%", 0);
-    let indoor_pm25 = format_sensor_num(pm25_st, "", 0);
-    let sensor_count = [temp_st, hum_st, pm25_st]
+    let pm25_row = match pm25_st
+        .filter(|v| !is_offline(v))
+        .and_then(|v| v["state"].as_str().unwrap_or("").parse::<f64>().ok())
+    {
+        Some(v) => SensorRow {
+            label: "PM2.5".into(),
+            value: format!("{} {}", v.round() as i64, pm25_grade(v)),
+        },
+        None => SensorRow {
+            label: "PM2.5".into(),
+            value: "--".into(),
+        },
+    };
+    let env_rows = vec![
+        sensor_row(temp_st, "温度", 1, "°C"),
+        sensor_row(hum_st, "湿度", 0, "%"),
+        sensor_row(purifier_temp_st, "净化器", 0, "°C"),
+        pm25_row,
+        sensor_row(filter_st, "滤芯", 0, "%"),
+    ];
+    let sensor_count = [temp_st, hum_st, purifier_temp_st, pm25_st, filter_st]
         .iter()
         .filter(|s| s.is_some())
         .count();
     let indoor_note = if sensor_count > 0 {
-        format!("HA 实时传感 ({sensor_count}/3)")
+        format!("HA 实时传感 ({sensor_count}/5)")
     } else {
         "未发现室内传感器".into()
     };
 
+    let mut batteries = Vec::new();
+    for (label, keys) in [
+        ("温湿度计", &["温湿度计", "温湿度"][..]),
+        ("手机", &["15 pro max", "小米 15"][..]),
+    ] {
+        if let Some(v) = find_battery_value(states, keys) {
+            batteries.push(format!("{label} {v}"));
+        }
+    }
+    let battery_line = if batteries.is_empty() {
+        "--".into()
+    } else {
+        batteries.join(" · ")
+    };
+
+    let lamp_mode_st = find_device(
+        states,
+        ov.lamp_mode.as_deref(),
+        &["script", "scene"],
+        &["循环模式", "cycle", "effect", "律动"],
+        &[],
+        false,
+    );
+    let curtain_stop_st = find_device(
+        states,
+        ov.curtain_stop.as_deref(),
+        &["script", "cover", "button"],
+        &["停止", "stop"],
+        &["学习", "learn", "确认", "启用", "禁用", "enable", "disable"],
+        false,
+    );
+    let tencent_st = find_device(
+        states,
+        ov.tencent.as_deref(),
+        &["media_player"],
+        &["统一控制", "极米投影应用"],
+        &["基础遥控", "音箱"],
+        false,
+    );
     let light_st = find_device(
         states,
         ov.light.as_deref(),
@@ -649,7 +892,7 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
         let eid = st.and_then(|v| v["entity_id"].as_str()).map(str::to_string);
         let active = st.map(is_entity_on).unwrap_or(false);
         let status_text = match st {
-            Some(v) if !is_available(v) => "离线".into(),
+            Some(v) if is_offline(v) => "离线".into(),
             Some(_) if active => on_label.into(),
             Some(_) => "已关闭".into(),
             None => "未绑定".into(),
@@ -669,7 +912,7 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
     let momentary_slot = |id: &str, title: &str, st: Option<&Value>| -> TileSlot {
         let eid = st.and_then(|v| v["entity_id"].as_str()).map(str::to_string);
         let status_text = match st {
-            Some(v) if !is_available(v) => "离线".into(),
+            Some(v) if is_offline(v) => "离线".into(),
             Some(_) => "".into(),
             None => "未绑定".into(),
         };
@@ -687,8 +930,11 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
 
     let slots = vec![
         toggle_slot("light", "灯光", "已开启", light_st),
+        momentary_slot("lamp_mode", "台灯模式", lamp_mode_st),
         momentary_slot("projector_on", "投影仪开机", projector_st),
+        momentary_slot("tencent_video", "腾讯视频", tencent_st),
         momentary_slot("curtain_open", "开窗帘", curtain_st),
+        momentary_slot("curtain_stop", "停窗帘", curtain_stop_st),
         momentary_slot("curtain_close", "关窗帘", curtain_st),
         toggle_slot("purifier", "空气净化器", "运行中", purifier_st),
         toggle_slot("fan", "电扇", "运行中", fan_st),
@@ -696,13 +942,28 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
 
     let bound = slots.iter().filter(|s| s.entity_id.is_some()).count();
     ResolvedHa {
-        status_text: format!("HA 在线 · 已绑定 {bound}/6"),
-        indoor_temp,
-        indoor_humidity,
-        indoor_pm25,
+        status_text: format!("HA 在线 · 已绑定 {bound}/9"),
+        env_rows,
+        battery_line,
         indoor_note,
         slots,
     }
+}
+
+fn pick_tencent_source(st: Option<&Value>) -> String {
+    let wanted = ["云视听极光", "腾讯视频"];
+    if let Some(list) = st.and_then(|s| s["attributes"]["source_list"].as_array()) {
+        for want in wanted {
+            for item in list {
+                if let Some(name) = item.as_str()
+                    && name.contains(want)
+                {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    "云视听极光".into()
 }
 
 fn service_for_slot(
@@ -739,6 +1000,23 @@ fn service_for_slot(
             };
             Ok((svc, "已执行："))
         }
+        "lamp_mode" => {
+            let svc = match domain {
+                "script" | "scene" => format!("{domain}.turn_on"),
+                "button" => "button.press".to_string(),
+                d => format!("{d}.turn_on"),
+            };
+            Ok((svc, "已执行："))
+        }
+        "curtain_stop" => {
+            let svc = match domain {
+                "cover" => "cover.stop_cover".to_string(),
+                "button" => "button.press".to_string(),
+                "script" | "scene" => format!("{domain}.turn_on"),
+                d => format!("{d}.turn_on"),
+            };
+            Ok((svc, "已执行："))
+        }
         _ => {
             if currently_on {
                 Ok((format!("{domain}.turn_off"), "已关闭："))
@@ -762,8 +1040,28 @@ fn default_placeholder_slots() -> Vec<TileSlot> {
             entity_id: None,
         },
         TileSlot {
+            id: "lamp_mode".into(),
+            title: "台灯模式".into(),
+            status_text: "".into(),
+            active: false,
+            momentary: true,
+            placeholder: true,
+            clickable: true,
+            entity_id: None,
+        },
+        TileSlot {
             id: "projector_on".into(),
             title: "投影仪开机".into(),
+            status_text: "".into(),
+            active: false,
+            momentary: true,
+            placeholder: true,
+            clickable: true,
+            entity_id: None,
+        },
+        TileSlot {
+            id: "tencent_video".into(),
+            title: "腾讯视频".into(),
             status_text: "".into(),
             active: false,
             momentary: true,
@@ -784,6 +1082,16 @@ fn default_placeholder_slots() -> Vec<TileSlot> {
         TileSlot {
             id: "curtain_close".into(),
             title: "关窗帘".into(),
+            status_text: "".into(),
+            active: false,
+            momentary: true,
+            placeholder: true,
+            clickable: true,
+            entity_id: None,
+        },
+        TileSlot {
+            id: "curtain_stop".into(),
+            title: "停窗帘".into(),
             status_text: "".into(),
             active: false,
             momentary: true,
@@ -904,6 +1212,61 @@ async fn api_state(State(state): State<Arc<KindleState>>) -> Json<DashboardState
     Json(state.snapshot(false).await)
 }
 
+#[derive(Deserialize)]
+struct WaitQuery {
+    v: u64,
+}
+
+const WAIT_HOLD_SECS: u64 = 240;
+const WAIT_TICK_SECS: u64 = 20;
+
+async fn api_wait(
+    State(state): State<Arc<KindleState>>,
+    Query(q): Query<WaitQuery>,
+) -> Json<DashboardState> {
+    let deadline = Instant::now() + Duration::from_secs(WAIT_HOLD_SECS);
+    loop {
+        if state.version.load(Ordering::Relaxed) != q.v || Instant::now() >= deadline {
+            return Json(state.snapshot(false).await);
+        }
+        let notified = state.change_notify.notified();
+        if state.version.load(Ordering::Relaxed) != q.v {
+            return Json(state.snapshot(false).await);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(WAIT_TICK_SECS), notified).await;
+    }
+}
+
+/// Keeps a HA websocket subscription alive and bumps the dashboard version
+/// whenever the rendered content actually changes.
+pub fn spawn_state_watcher(state: Arc<KindleState>) {
+    tokio::spawn(async move {
+        loop {
+            let Some(cfg) = state.ha.clone() else {
+                return;
+            };
+            match home_assistant::EventStream::open(&cfg).await {
+                Ok(mut stream) => {
+                    tracing::info!("Kindle HA 状态订阅已建立");
+                    loop {
+                        if stream.changed_entities().await.is_err() {
+                            tracing::warn!("Kindle HA 订阅中断，5 秒后重连");
+                            break;
+                        }
+                        // Coalesce bursts: settle briefly before re-resolving
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        state.snapshot(false).await;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Kindle HA 订阅连接失败，5 秒后重试");
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+}
+
 async fn api_refresh(State(state): State<Arc<KindleState>>) -> Json<DashboardState> {
     Json(state.snapshot(true).await)
 }
@@ -935,6 +1298,7 @@ pub fn router(state: Arc<KindleState>) -> Router {
     Router::new()
         .route("/kindle", get(index_html))
         .route("/kindle/api/state", get(api_state))
+        .route("/kindle/api/wait", get(api_wait))
         .route("/kindle/api/refresh", post(api_refresh))
         .route("/kindle/api/action", post(api_action))
         .with_state(state)
@@ -976,15 +1340,15 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     table-layout: fixed;
   }
   td.left-pane {
-    width: 38%;
+    width: 35%;
     vertical-align: top;
     border-right: 4px solid #000000;
-    padding: 28px 26px 20px 28px;
+    padding: 26px 24px 18px 26px;
   }
   td.right-pane {
-    width: 62%;
+    width: 65%;
     vertical-align: top;
-    padding: 22px 26px 18px 26px;
+    padding: 20px 24px 16px 24px;
   }
 
   /* Left Info Panel */
@@ -1019,16 +1383,24 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
   .weather-hero {
     line-height: 1.05;
   }
+  .weather-icon {
+    width: 76px;
+    height: 76px;
+    vertical-align: middle;
+    margin-right: 4px;
+  }
   .weather-temp {
-    font-size: 62px;
+    font-size: 54px;
     font-weight: 800;
     display: inline-block;
     margin-right: 12px;
+    vertical-align: middle;
   }
   .weather-cond {
-    font-size: 30px;
+    font-size: 28px;
     font-weight: 700;
     display: inline-block;
+    vertical-align: middle;
   }
   .weather-meta {
     margin-top: 10px;
@@ -1041,19 +1413,34 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     font-weight: 700;
     margin-bottom: 8px;
   }
-  .indoor-val {
-    font-size: 26px;
-    font-weight: 800;
-    line-height: 1.45;
+  table.env-table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
   }
-  .indoor-pm25 {
-    margin-top: 6px;
-    font-size: 24px;
+  .env-table td {
+    padding: 6px 0;
+    vertical-align: bottom;
+  }
+  .env-k {
+    width: 24%;
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .env-v {
+    width: 26%;
+    font-size: 22px;
     font-weight: 800;
+  }
+  .mini-line {
+    margin-top: 10px;
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 1.5;
   }
   .indoor-note {
     margin-top: 6px;
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 600;
   }
 
@@ -1087,25 +1474,25 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     width: 100%;
     height: 100%;
     border-collapse: separate;
-    border-spacing: 16px;
-    margin: -16px;
-    width: calc(100% + 32px);
+    border-spacing: 12px;
+    margin: -12px;
+    width: calc(100% + 24px);
     table-layout: fixed;
   }
   td.tile-cell {
-    width: 50%;
+    width: 33%;
     height: 33%;
     vertical-align: middle;
   }
   .tile {
     width: 100%;
     height: 100%;
-    min-height: 138px;
+    min-height: 108px;
     border: 4px solid #000000;
     background: #ffffff;
     color: #000000;
     text-align: center;
-    padding: 18px 14px;
+    padding: 12px 8px;
     cursor: pointer;
     display: table;
   }
@@ -1113,7 +1500,9 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     display: table-cell;
     vertical-align: middle;
   }
-  .tile.is-active {
+  /* Press feedback only (transient). Persistent on-state is shown by icon
+     variants — never by large inverted areas, for E-Ink longevity. */
+  .tile.is-pressed {
     background: #000000;
     color: #ffffff;
   }
@@ -1123,19 +1512,19 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     cursor: default;
   }
   .tile-icon {
-    width: 88px;
-    height: 88px;
-    margin: 0 auto 10px auto;
+    width: 62px;
+    height: 62px;
+    margin: 0 auto 8px auto;
     display: block;
   }
   .tile-title {
-    font-size: 26px;
+    font-size: 22px;
     font-weight: 800;
     line-height: 1.15;
   }
   .tile-state {
-    margin-top: 6px;
-    font-size: 18px;
+    margin-top: 5px;
+    font-size: 15px;
     font-weight: 700;
   }
 
@@ -1197,7 +1586,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
 
       <div class="weather-city" id="weather-city">天气</div>
       <div class="weather-hero">
-        <span class="weather-temp" id="weather-temp">--°</span>
+        <span id="weather-icon"></span><span class="weather-temp" id="weather-temp">--°</span>
         <span class="weather-cond" id="weather-cond">加载中</span>
       </div>
       <div class="weather-meta">
@@ -1207,9 +1596,9 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
 
       <div class="divider"></div>
 
-      <div class="indoor-title">室内空气</div>
-      <div class="indoor-val" id="indoor-val">--°C &nbsp;|&nbsp; --%</div>
-      <div class="indoor-pm25" id="indoor-pm25">PM2.5 &nbsp;--</div>
+      <div class="indoor-title">室内环境</div>
+      <table class="env-table" id="env-table"><tr><td class="env-k">温度</td><td class="env-v">--</td><td class="env-k">湿度</td><td class="env-v">--</td></tr></table>
+      <div class="mini-line" id="battery-line">电量：--</div>
       <div class="indoor-note" id="indoor-note">待接入 HA 传感器</div>
     </td>
     <td class="right-pane">
@@ -1226,14 +1615,17 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
               <tr>
                 <td class="tile-cell" id="slot-cell-0"></td>
                 <td class="tile-cell" id="slot-cell-1"></td>
-              </tr>
-              <tr>
                 <td class="tile-cell" id="slot-cell-2"></td>
-                <td class="tile-cell" id="slot-cell-3"></td>
               </tr>
               <tr>
+                <td class="tile-cell" id="slot-cell-3"></td>
                 <td class="tile-cell" id="slot-cell-4"></td>
                 <td class="tile-cell" id="slot-cell-5"></td>
+              </tr>
+              <tr>
+                <td class="tile-cell" id="slot-cell-6"></td>
+                <td class="tile-cell" id="slot-cell-7"></td>
+                <td class="tile-cell" id="slot-cell-8"></td>
               </tr>
             </table>
           </td>
@@ -1259,8 +1651,9 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
 (function () {
   var lastState = null;
   var pollTimer = null;
-  var pollIntervalMs = 300000; // 5 minutes default
-  var PAGE_UI_VERSION = 7;
+  var pollIntervalMs = 300000; // quiet-hours recheck cadence
+  var stateVersion = 0;
+  var PAGE_UI_VERSION = 12;
 
   function byId(id) {
     return document.getElementById(id);
@@ -1286,6 +1679,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
   /* Lucide-inspired crisp 24x24 vector icons scaled large for E-Ink */
   function iconSvg(id, active) {
     var base = '<svg class="tile-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">';
+    var onBadge = '<circle cx="20" cy="4" r="2.6" fill="currentColor" stroke="none"/>';
     if (id === 'light') {
       if (active) {
         /* Lit bulb with rays */
@@ -1331,6 +1725,34 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
         '<path d="M16 10l-1.5 2L16 14"/>' +
         '</svg>';
     }
+    if (id === 'curtain_stop') {
+      /* Half-drawn curtains with pause bars */
+      return base +
+        '<path d="M2 4h20"/>' +
+        '<path d="M4 4v16h5V4"/>' +
+        '<path d="M20 4v16h-5V4"/>' +
+        '<path d="M11 9v6"/>' +
+        '<path d="M13.5 9v6"/>' +
+        '</svg>';
+    }
+    if (id === 'lamp_mode') {
+      /* Desk lamp with light rays for mode cycling */
+      return base +
+        '<path d="M9 3l7 5-4.5 6L4.5 9z"/>' +
+        '<path d="M11.5 14L9 20"/>' +
+        '<path d="M6 20h7"/>' +
+        '<path d="M19 5l2-2"/>' +
+        '<path d="M21 10h2"/>' +
+        '<path d="M17 10.5l1.5 1.5"/>' +
+        '</svg>';
+    }
+    if (id === 'tencent_video') {
+      /* TV screen with play triangle */
+      return base +
+        '<rect x="2" y="5" width="20" height="14" rx="2"/>' +
+        '<path d="M10 9.5l5 2.5-5 2.5z"/>' +
+        '</svg>';
+    }
     if (id === 'projector_on') {
       /* Projector with light beam */
       return base +
@@ -1353,6 +1775,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
         '<path d="M17.5 7c1.2 0 2-.8 2-1.8S18.7 3.5 17.5 3.5"/>' +
         '<path d="M17.5 11.5h3.5"/>' +
         '<path d="M17.5 15.5c1.5 0 2.5.8 2.5 1.8"/>' +
+        (active ? '<path d="M17.5 19c1.2 0 2 .8 2 1.8"/>' + onBadge : '') +
         '</svg>';
     }
     if (id === 'fan') {
@@ -1360,6 +1783,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
       return base +
         '<path d="M10.827 16.379a6.082 6.082 0 0 1-8.618-7.002l5.412 1.45a6.082 6.082 0 0 1 7.002-8.618l-1.45 5.412a6.082 6.082 0 0 1 8.618 7.002l-5.412-1.45a6.082 6.082 0 0 1-7.002 8.618l1.45-5.412Z"/>' +
         '<circle cx="12" cy="12" r="1.5"/>' +
+        (active ? onBadge : '') +
         '</svg>';
     }
     return base +
@@ -1367,6 +1791,69 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
       '<path d="M12 8v8"/>' +
       '<path d="M8 12h8"/>' +
       '</svg>';
+  }
+
+  /* Weather condition icons: sun / sun-cloud / cloud / fog / rain / snow / thunder */
+  function weatherSvg(cond) {
+    var base = '<svg class="weather-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">';
+    var CLOUD = '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>';
+    var SUN = '<circle cx="12" cy="12" r="4.5"/>' +
+      '<path d="M12 2v2"/>' +
+      '<path d="M12 20v2"/>' +
+      '<path d="M2 12h2"/>' +
+      '<path d="M20 12h2"/>' +
+      '<path d="M4.9 4.9l1.4 1.4"/>' +
+      '<path d="M17.7 17.7l1.4 1.4"/>' +
+      '<path d="M19.1 4.9l-1.4 1.4"/>' +
+      '<path d="M6.3 17.7l-1.4 1.4"/>';
+    var c = String(cond || '');
+    if (c.indexOf('雷') !== -1) {
+      return base + CLOUD + '<path d="m13 12-3 5h4l-3 5"/>' + '</svg>';
+    }
+    if (c.indexOf('雪') !== -1) {
+      return base + CLOUD +
+        '<path d="M8 21.5h.01"/>' +
+        '<path d="M12 23h.01"/>' +
+        '<path d="M16 21.5h.01"/>' +
+        '</svg>';
+    }
+    if (c.indexOf('雨') !== -1) {
+      return base + CLOUD +
+        '<path d="M8 20.5 7 23"/>' +
+        '<path d="M12 20.5 11 23"/>' +
+        '<path d="M16 20.5 15 23"/>' +
+        '</svg>';
+    }
+    if (c.indexOf('雾') !== -1) {
+      return base + CLOUD +
+        '<path d="M5 21.2h13"/>' +
+        '<path d="M8 23h7"/>' +
+        '</svg>';
+    }
+    if (c.indexOf('阴') !== -1) {
+      return base + CLOUD + '</svg>';
+    }
+    if (c.indexOf('云') !== -1) {
+      /* 晴间多云 / 多云: small sun peeking behind a cloud */
+      return base +
+        '<circle cx="7" cy="7" r="2.6"/>' +
+        '<path d="M7 2.6v1.2"/>' +
+        '<path d="M2.6 7h1.2"/>' +
+        '<path d="M3.9 3.9l.9.9"/>' +
+        '<g transform="translate(5 5) scale(0.75)">' + CLOUD + '</g>' +
+        '</svg>';
+    }
+    return base + SUN + '</svg>';
+  }
+
+  var weatherIconCond = null;
+
+  function renderWeatherIcon(cond) {
+    var key = String(cond || '');
+    if (key === weatherIconCond) return;
+    weatherIconCond = key;
+    var el = byId('weather-icon');
+    if (el) el.innerHTML = weatherSvg(key);
   }
 
   function renderSlot(index, slot, prevSlot) {
@@ -1384,7 +1871,6 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     var cell = byId('slot-cell-' + index);
     if (!cell) return;
     var cls = 'tile';
-    if (slot.active) cls += ' is-active';
     if (!slot.clickable) cls += ' is-reserved';
     var clickAttr = slot.clickable
       ? ' onclick="triggerSlot(\'' + escapeHtml(slot.id) + '\', ' + (slot.momentary ? 'true' : 'false') + ', ' + index + ')"'
@@ -1399,6 +1885,29 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
           stateHtml +
         '</div>' +
       '</div>';
+  }
+
+  var envKey = null;
+
+  function renderEnv(rows) {
+    var key = JSON.stringify(rows);
+    if (key === envKey) return;
+    envKey = key;
+    var el = byId('env-table');
+    if (!el) return;
+    var html = '';
+    for (var i = 0; i < rows.length; i += 2) {
+      var a = rows[i];
+      var b = rows[i + 1];
+      html += '<tr>' +
+        '<td class="env-k">' + escapeHtml(a.label) + '</td>' +
+        '<td class="env-v">' + escapeHtml(a.value) + '</td>' +
+        (b
+          ? '<td class="env-k">' + escapeHtml(b.label) + '</td><td class="env-v">' + escapeHtml(b.value) + '</td>'
+          : '<td></td><td></td>') +
+        '</tr>';
+    }
+    el.innerHTML = html;
   }
 
   function applyState(next) {
@@ -1421,15 +1930,16 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
       setTextIfChanged('weather-cond', next.weather.condition);
       setTextIfChanged('weather-range', next.weather.range_text);
       setTextIfChanged('weather-detail', next.weather.detail_text);
+      renderWeatherIcon(next.weather.condition);
     }
 
-    setTextIfChanged('indoor-val', next.indoor_temp + '  |  ' + next.indoor_humidity);
-    setTextIfChanged('indoor-pm25', 'PM2.5  ' + (next.indoor_pm25 || '--'));
     setTextIfChanged('indoor-note', next.indoor_note);
+    setTextIfChanged('battery-line', '电量：' + (next.battery_line || '--'));
+    renderEnv(next.env_rows || []);
 
     var slots = next.slots || [];
     var prevSlots = prev && prev.slots ? prev.slots : [];
-    for (var i = 0; i < 6; i++) {
+    for (var i = 0; i < 9; i++) {
       if (slots[i]) {
         renderSlot(i, slots[i], prevSlots[i]);
       }
@@ -1437,6 +1947,9 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
 
     if (next.poll_interval_secs && next.poll_interval_secs >= 60) {
       pollIntervalMs = next.poll_interval_secs * 1000;
+    }
+    if (typeof next.version === 'number') {
+      stateVersion = next.version;
     }
     lastState = next;
   }
@@ -1462,22 +1975,26 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     req.send(body !== null ? JSON.stringify(body) : null);
   }
 
-  function scheduleNextPoll() {
+  /* Long-poll chain: server holds the request until dashboard content changes
+     (or ~4 min keepalive), so e-ink only wakes when something actually differs. */
+  function scheduleWait(delayMs) {
     if (pollTimer) clearTimeout(pollTimer);
     pollTimer = setTimeout(function () {
       var h = new Date().getHours();
       if (h < 7) {
         // Overnight quiet hours: skip network & screen wake
-        scheduleNextPoll();
+        scheduleWait(pollIntervalMs);
         return;
       }
-      xhrJson('GET', '/kindle/api/state', null, function (err, data) {
+      xhrJson('GET', '/kindle/api/wait?v=' + stateVersion, null, function (err, data) {
         if (!err && data) {
           applyState(data);
+          scheduleWait(2000);
+        } else {
+          scheduleWait(30000);
         }
-        scheduleNextPoll();
       });
-    }, pollIntervalMs);
+    }, delayMs || 2000);
   }
 
   function addClass(el, cls) {
@@ -1506,12 +2023,12 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     var tile = byId('tile-' + index);
     var st = byId('tile-state-' + index);
     if (!tile) return;
-    addClass(tile, 'is-active');
+    addClass(tile, 'is-pressed');
     if (st) st.textContent = '✓ 已触发';
     setTimeout(function () {
       var cur = byId('tile-' + index);
       var curSt = byId('tile-state-' + index);
-      removeClass(cur, 'is-active');
+      removeClass(cur, 'is-pressed');
       if (curSt) curSt.textContent = '';
     }, 900);
   }
@@ -1523,13 +2040,17 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
       var tile = byId('tile-' + index);
       var st = byId('tile-state-' + index);
       if (tile) {
-        if ((' ' + tile.className + ' ').indexOf(' is-active ') === -1) {
-          addClass(tile, 'is-active');
+        if ((' ' + tile.className + ' ').indexOf(' is-pressed ') === -1) {
+          addClass(tile, 'is-pressed');
         } else {
-          removeClass(tile, 'is-active');
+          removeClass(tile, 'is-pressed');
         }
       }
       if (st) st.textContent = '切换中...';
+      if (lastState && lastState.slots && lastState.slots[index]) {
+        // Invalidate cached slot so the authoritative HA response always re-renders this tile
+        lastState.slots[index] = null;
+      }
     }
     xhrJson('POST', '/kindle/api/action', { id: id }, function (err, res) {
       if (err || !res) {
@@ -1623,10 +2144,11 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
   xhrJson('GET', '/kindle/api/state', null, function (err, data) {
     if (!err && data) {
       applyState(data);
+      scheduleWait(2000);
     } else {
       setTextIfChanged('ha-status', '服务连接失败');
+      scheduleWait(30000);
     }
-    scheduleNextPoll();
   });
 })();
 </script>
@@ -1680,22 +2202,89 @@ mod tests {
     }
 
     #[test]
+    fn publish_bumps_version_only_on_content_change() {
+        let state = KindleState::new(None);
+        let snap = DashboardState {
+            version: 0,
+            ui_version: UI_VERSION,
+            date_main: "12月13日".into(),
+            date_sub: "2026年 · 星期六".into(),
+            day_period: "上午".into(),
+            quiet_hours: false,
+            poll_interval_secs: POLL_INTERVAL_SECS,
+            ha_configured: true,
+            ha_status_text: "HA 在线".into(),
+            weather: WeatherSnapshot {
+                city: "北京".into(),
+                temp_text: "5°".into(),
+                condition: "晴".into(),
+                range_text: "高 8° / 低 -3°".into(),
+                detail_text: "湿度 20% · 风速 12 km/h".into(),
+            },
+            env_rows: vec![SensorRow {
+                label: "温度".into(),
+                value: "28.1°C".into(),
+            }],
+            battery_line: "温湿度计 100%".into(),
+            indoor_note: "HA 实时传感 (1/5)".into(),
+            slots: default_placeholder_slots(),
+        };
+        state.publish(&snap);
+        let v1 = state.version.load(Ordering::Relaxed);
+        assert!(v1 >= 1);
+        // Date/time-only differences must NOT bump (excluded from content key)
+        let mut date_changed = snap.clone();
+        date_changed.day_period = "下午".into();
+        state.publish(&date_changed);
+        assert_eq!(state.version.load(Ordering::Relaxed), v1);
+        // Rendered content change must bump
+        let mut content_changed = snap.clone();
+        content_changed.battery_line = "温湿度计 100% · 手机 87%".into();
+        state.publish(&content_changed);
+        assert!(state.version.load(Ordering::Relaxed) > v1);
+    }
+
+    #[test]
     fn ha_auto_resolver_matches_sensors_and_devices() {
         let states = vec![
             json!({"entity_id":"sensor.living_temp","state":"23.4","attributes":{"device_class":"temperature","unit_of_measurement":"°C","friendly_name":"客厅温度"}}),
             json!({"entity_id":"sensor.living_hum","state":"48.2","attributes":{"device_class":"humidity","unit_of_measurement":"%","friendly_name":"客厅湿度"}}),
+            json!({"entity_id":"sensor.zhimi_cn_53735372_m1_temperature_p_3_3","state":"14","attributes":{"device_class":"temperature","unit_of_measurement":"°C","friendly_name":"空气净化器 环境参数 温度值"}}),
+            json!({"entity_id":"sensor.miaomiaoc_cn_blt_3_1cnjpbavgeg00_t2_temperature_p_2_1","state":"28.1","attributes":{"device_class":"temperature","unit_of_measurement":"°C","friendly_name":"温湿度计 温湿度传感器 温度"}}),
+            json!({"entity_id":"sensor.miaomiaoc_cn_blt_3_1cnjpbavgeg00_t2_relative_humidity_p_2_2","state":"70","attributes":{"device_class":"humidity","unit_of_measurement":"%","friendly_name":"温湿度计 温湿度传感器 湿度"}}),
             json!({"entity_id":"sensor.air_pm25","state":"16","attributes":{"device_class":"pm25","unit_of_measurement":"µg/m³","friendly_name":"客厅 PM2.5"}}),
+            json!({"entity_id":"sensor.zhimi_cn_53735372_m1_filter_life_level_p_4_1","state":"57","attributes":{"unit_of_measurement":"%","friendly_name":"空气净化器 滤芯 滤芯剩余寿命"}}),
+            json!({"entity_id":"sensor.miaomiaoc_cn_blt_3_1cnjpbavgeg00_t2_battery_level_p_3_1","state":"100","attributes":{"device_class":"battery","unit_of_measurement":"%","friendly_name":"温湿度计 电池 电池电量"}}),
+            json!({"entity_id":"sensor.xiao_mi_15_pro_max_battery_level","state":"87","attributes":{"device_class":"battery","unit_of_measurement":"%","friendly_name":"小米 15 Pro Max Battery level"}}),
             json!({"entity_id":"light.living_main","state":"on","attributes":{"friendly_name":"客厅主灯"}}),
             json!({"entity_id":"cover.living_curtain","state":"closed","attributes":{"friendly_name":"客厅窗帘"}}),
             json!({"entity_id":"media_player.xgimi_projector","state":"off","attributes":{"friendly_name":"客厅投影仪"}}),
+            json!({"entity_id":"media_player.ji_mi_unified","state":"off","attributes":{"friendly_name":"极米投影应用 极米投影统一控制","source_list":["云视听极光","银河奇异果"]}}),
+            json!({"entity_id":"media_player.xiaomi_speaker","state":"off","attributes":{"friendly_name":"小爱音箱Play 音箱"}}),
+            json!({"entity_id":"script.cycle_desk_lamp_effect","state":"off","attributes":{"friendly_name":"台灯循环模式"}}),
+            json!({"entity_id":"scene.tai_deng_yue_du_mo_shi","state":"2026-12-04T09:21:38.933228+00:00","attributes":{"friendly_name":"台灯 阅读模式"}}),
+            json!({"entity_id":"script.mr_li_curtain_stop","state":"off","attributes":{"friendly_name":"窗帘停止"}}),
+            json!({"entity_id":"script.mr_li_curtain_learn_up","state":"off","attributes":{"friendly_name":"窗帘学习上升（三次短按）"}}),
             json!({"entity_id":"fan.xiaomi_purifier","state":"on","attributes":{"friendly_name":"空气净化器"}}),
             json!({"entity_id":"fan.standing_fan","state":"off","attributes":{"friendly_name":"客厅电扇"}}),
         ];
         let resolved = resolve_ha_dashboard(&states, &EntityOverrides::default());
-        assert_eq!(resolved.indoor_temp, "23.4°C");
-        assert_eq!(resolved.indoor_humidity, "48%");
-        assert_eq!(resolved.indoor_pm25, "16");
-        assert_eq!(resolved.status_text, "HA 在线 · 已绑定 6/6");
+        let row = |label: &str| {
+            resolved
+                .env_rows
+                .iter()
+                .find(|r| r.label == label)
+                .map(|r| r.value.clone())
+        };
+        // 独立温湿度计应压过净化器内置温度和泛化"客厅温度"
+        assert_eq!(row("温度").as_deref(), Some("28.1°C"));
+        assert_eq!(row("湿度").as_deref(), Some("70%"));
+        assert_eq!(row("净化器").as_deref(), Some("14°C"));
+        assert_eq!(row("PM2.5").as_deref(), Some("16 优"));
+        assert_eq!(row("滤芯").as_deref(), Some("57%"));
+        assert_eq!(resolved.indoor_note, "HA 实时传感 (5/5)");
+        assert!(resolved.battery_line.contains("温湿度计 100%"));
+        assert!(resolved.battery_line.contains("手机 87%"));
         assert_eq!(
             resolved
                 .slots
@@ -1738,6 +2327,48 @@ mod tests {
             resolved
                 .slots
                 .iter()
+                .find(|s| s.id == "lamp_mode")
+                .unwrap()
+                .entity_id
+                .as_deref(),
+            Some("script.cycle_desk_lamp_effect")
+        );
+        assert_eq!(
+            resolved
+                .slots
+                .iter()
+                .find(|s| s.id == "tencent_video")
+                .unwrap()
+                .entity_id
+                .as_deref(),
+            Some("media_player.ji_mi_unified")
+        );
+        assert_eq!(
+            resolved
+                .slots
+                .iter()
+                .find(|s| s.id == "curtain_stop")
+                .unwrap()
+                .entity_id
+                .as_deref(),
+            Some("script.mr_li_curtain_stop")
+        );
+        assert_eq!(
+            pick_tencent_source(
+                resolved
+                    .slots
+                    .iter()
+                    .find(|s| s.id == "tencent_video")
+                    .and_then(|s| s.entity_id.as_deref())
+                    .and_then(|eid| find_exact(&states, eid))
+            ),
+            "云视听极光"
+        );
+        assert_eq!(resolved.status_text, "HA 在线 · 已绑定 9/9");
+        assert_eq!(
+            resolved
+                .slots
+                .iter()
                 .find(|s| s.id == "purifier")
                 .unwrap()
                 .entity_id
@@ -1772,6 +2403,24 @@ mod tests {
                 .0,
             "light.turn_off"
         );
+        assert_eq!(
+            service_for_slot("lamp_mode", "script.cycle_desk_lamp_effect", false)
+                .unwrap()
+                .0,
+            "script.turn_on"
+        );
+        assert_eq!(
+            service_for_slot("curtain_stop", "script.mr_li_curtain_stop", false)
+                .unwrap()
+                .0,
+            "script.turn_on"
+        );
+        assert_eq!(
+            service_for_slot("curtain_stop", "cover.living_curtain", false)
+                .unwrap()
+                .0,
+            "cover.stop_cover"
+        );
     }
 
     #[tokio::test]
@@ -1784,6 +2433,13 @@ mod tests {
         let body = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(body.contains("家庭中控"));
         assert!(body.contains("tile-icon"));
+        assert!(body.contains("室内环境"));
+        assert!(body.contains("env-table"));
+        assert!(body.contains("slot-cell-8"));
+        assert!(body.contains("weather-icon"));
+        assert!(body.contains("is-pressed"));
+        assert!(!body.contains(".tile.is-active"));
+        assert!(body.contains("/kindle/api/wait"));
         assert!(!body.contains("护屏策略：无分钟时钟"));
         assert!(body.contains("/kindle/api/state"));
     }

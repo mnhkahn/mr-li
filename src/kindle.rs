@@ -13,7 +13,7 @@ use axum::{
     response::{Html, IntoResponse},
     routing::{get, post},
 };
-use chrono::{Datelike, Timelike};
+use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -27,13 +27,15 @@ use std::{
 
 const WEATHER_URL: &str = "https://api.open-meteo.com/v1/forecast";
 const SLOGAN_URL: &str = "https://www.cyeam.com/api/slogan";
+const CALENDAR_URL: &str = "https://www.cyeam.com/api/calendar/dates";
 const DEFAULT_CITY: &str = "北京";
 const DEFAULT_LAT: &str = "39.9042";
 const DEFAULT_LON: &str = "116.4074";
 const WEATHER_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const SLOGAN_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+const CALENDAR_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const POLL_INTERVAL_SECS: u64 = 300; // 5 minutes, diff-only updates
-const UI_VERSION: u32 = 13;
+const UI_VERSION: u32 = 14;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WeatherSnapshot {
@@ -69,8 +71,7 @@ pub struct DashboardState {
     pub ui_version: u32,
     pub date_main: String,
     pub date_sub: String,
-    pub day_period: String,
-    pub quiet_hours: bool,
+    pub date_note: String,
     pub poll_interval_secs: u64,
     pub ha_configured: bool,
     pub ha_status_text: String,
@@ -102,6 +103,11 @@ struct CachedWeather {
 struct CachedSlogan {
     fetched_at: Instant,
     text: String,
+}
+
+struct CachedCalendar {
+    fetched_at: Instant,
+    data: Value,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -160,6 +166,7 @@ pub struct KindleState {
     slots: Mutex<Vec<TileSlot>>,
     weather: tokio::sync::Mutex<Option<CachedWeather>>,
     slogan: tokio::sync::Mutex<Option<CachedSlogan>>,
+    calendar: tokio::sync::Mutex<Option<CachedCalendar>>,
     city: String,
     lat: String,
     lon: String,
@@ -188,6 +195,7 @@ impl KindleState {
             slots: Mutex::new(default_placeholder_slots()),
             weather: tokio::sync::Mutex::new(None),
             slogan: tokio::sync::Mutex::new(None),
+            calendar: tokio::sync::Mutex::new(None),
             city,
             lat,
             lon,
@@ -247,6 +255,7 @@ impl KindleState {
             "env": s.env_rows,
             "battery": s.battery_line,
             "note": s.indoor_note,
+            "date_note": s.date_note,
             "slogan": s.slogan,
             "slots": s.slots,
         })
@@ -300,6 +309,50 @@ impl KindleState {
         }
     }
 
+    async fn current_date_note(&self, year: i32, key: &str) -> String {
+        {
+            let guard = self.calendar.lock().await;
+            if let Some(cached) = guard.as_ref()
+                && cached.fetched_at.elapsed() < CALENDAR_CACHE_TTL
+                && let Some(note) = date_note_from(&cached.data, key)
+            {
+                return note;
+            }
+        }
+        let fetched: anyhow::Result<Value> = async {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()?;
+            let resp: Value = client
+                .get(format!("{CALENDAR_URL}?year={year}"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok(resp)
+        }
+        .await;
+        let mut guard = self.calendar.lock().await;
+        match fetched {
+            Ok(data) if data.is_object() => {
+                let note = date_note_from(&data, key).unwrap_or_default();
+                *guard = Some(CachedCalendar {
+                    fetched_at: Instant::now(),
+                    data,
+                });
+                note
+            }
+            _ => {
+                tracing::warn!("Kindle 日历获取失败，回退缓存或占位");
+                guard
+                    .as_ref()
+                    .and_then(|c| date_note_from(&c.data, key))
+                    .unwrap_or_default()
+            }
+        }
+    }
+
     async fn snapshot_inner(&self, force_weather: bool) -> DashboardState {
         let now = crate::news::beijing_now();
         let weekday = match now.weekday() {
@@ -311,18 +364,10 @@ impl KindleState {
             chrono::Weekday::Sat => "星期六",
             chrono::Weekday::Sun => "星期日",
         };
-        let hour = now.hour();
-        let day_period = match hour {
-            0..=5 => "凌晨",
-            6..=11 => "上午",
-            12..=13 => "中午",
-            14..=17 => "下午",
-            18..=22 => "晚上",
-            _ => "深夜",
-        };
-        let quiet_hours = hour < 7;
         let date_main = format!("{}月{}日", now.month(), now.day());
         let date_sub = format!("{}年 · {}", now.year(), weekday);
+        let date_key = format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day());
+        let date_note = self.current_date_note(now.year(), &date_key).await;
         let weather = self.current_weather(force_weather).await;
         let slogan = self.current_slogan().await;
 
@@ -338,8 +383,7 @@ impl KindleState {
                         ui_version: UI_VERSION,
                         date_main,
                         date_sub,
-                        day_period: day_period.into(),
-                        quiet_hours,
+                        date_note: date_note.clone(),
                         poll_interval_secs: POLL_INTERVAL_SECS,
                         ha_configured: true,
                         ha_status_text: resolved.status_text,
@@ -363,8 +407,7 @@ impl KindleState {
                         ui_version: UI_VERSION,
                         date_main,
                         date_sub,
-                        day_period: day_period.into(),
-                        quiet_hours,
+                        date_note,
                         poll_interval_secs: POLL_INTERVAL_SECS,
                         ha_configured: true,
                         ha_status_text: "HA 连接异常".into(),
@@ -390,8 +433,7 @@ impl KindleState {
             ui_version: UI_VERSION,
             date_main,
             date_sub,
-            day_period: day_period.into(),
-            quiet_hours,
+            date_note,
             poll_interval_secs: POLL_INTERVAL_SECS,
             ha_configured: false,
             ha_status_text: "占位预览模式".into(),
@@ -1022,6 +1064,40 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
     }
 }
 
+fn date_note_from(data: &Value, key: &str) -> Option<String> {
+    let rec = data.as_object()?.get(key)?;
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(gz) = rec["gan_zhi_year"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(format!("{gz}年"));
+    }
+    if let Some(lunar) = rec["lunar"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(format!("农历{lunar}"));
+    }
+    if let Some(term) = rec["term"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(term.to_string());
+    }
+    if let Some(festivals) = rec["festivals"].as_array() {
+        let names: Vec<&str> = festivals
+            .iter()
+            .filter_map(|f| f.as_str())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !names.is_empty() {
+            parts.push(names.join("、"));
+        }
+    }
+    if rec["is_adjusted_workday"].as_bool() == Some(true) {
+        parts.push("班".into());
+    } else if rec["is_holiday"].as_bool() == Some(true) {
+        parts.push("休".into());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
 fn pick_tencent_source(st: Option<&Value>) -> String {
     let wanted = ["云视听极光", "腾讯视频"];
     if let Some(list) = st.and_then(|s| s["attributes"]["source_list"].as_array()) {
@@ -1435,7 +1511,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     font-size: 26px;
     font-weight: 700;
   }
-  .period-badge {
+  .date-note {
     display: inline-block;
     margin-top: 12px;
     padding: 4px 12px;
@@ -1519,8 +1595,8 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     border-top: 2px solid #000000;
     margin-top: 12px;
     padding-top: 10px;
-    font-size: 20px;
-    font-weight: 600;
+    font-size: 26px;
+    font-weight: 700;
     line-height: 1.4;
   }
 
@@ -1545,6 +1621,12 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     font-weight: 700;
     float: right;
     padding-top: 6px;
+  }
+  .wifi-icon {
+    width: 24px;
+    height: 24px;
+    vertical-align: middle;
+    margin-right: 8px;
   }
   .grid-wrap {
     padding: 10px 0 8px 0;
@@ -1660,7 +1742,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     <td class="left-pane">
       <div class="date-main" id="date-main">--月--日</div>
       <div class="date-sub" id="date-sub">----年 · 星期-</div>
-      <div class="period-badge" id="day-period">护屏待机</div>
+      <div class="date-note" id="date-note" style="display:none"></div>
 
       <div class="divider"></div>
 
@@ -1686,8 +1768,11 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
       <table class="right-shell">
         <tr>
           <td class="top-bar">
-            <div class="top-title">家庭中控</div>
-            <div class="top-status" id="ha-status">连接中...</div>
+            <div class="top-title">小李中控</div>
+            <div class="top-status">
+              <svg class="wifi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="19" r="1.3" fill="currentColor" stroke="none"/></svg>
+              <span id="ha-status">连接中...</span>
+            </div>
           </td>
         </tr>
         <tr>
@@ -1734,7 +1819,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
   var pollTimer = null;
   var pollIntervalMs = 300000; // quiet-hours recheck cadence
   var stateVersion = 0;
-  var PAGE_UI_VERSION = 13;
+  var PAGE_UI_VERSION = 14;
 
   function byId(id) {
     return document.getElementById(id);
@@ -1999,10 +2084,15 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     var prev = lastState;
     setTextIfChanged('date-main', next.date_main);
     setTextIfChanged('date-sub', next.date_sub);
-    setTextIfChanged(
-      'day-period',
-      next.quiet_hours ? (next.day_period + ' · 夜间零刷新') : next.day_period
-    );
+    var noteEl = byId('date-note');
+    var noteText = next.date_note || '';
+    setTextIfChanged('date-note', noteText);
+    if (noteEl) {
+      var disp = noteText ? 'inline-block' : 'none';
+      if (noteEl.style.display !== disp) {
+        noteEl.style.display = disp;
+      }
+    }
     setTextIfChanged('ha-status', next.ha_status_text);
 
     if (next.weather) {
@@ -2291,8 +2381,7 @@ mod tests {
             ui_version: UI_VERSION,
             date_main: "12月13日".into(),
             date_sub: "2026年 · 星期六".into(),
-            day_period: "上午".into(),
-            quiet_hours: false,
+            date_note: "丙午年 · 农历冬月初五 · 国家公祭日 · 休".into(),
             poll_interval_secs: POLL_INTERVAL_SECS,
             ha_configured: true,
             ha_status_text: "HA 在线".into(),
@@ -2317,7 +2406,7 @@ mod tests {
         assert!(v1 >= 1);
         // Date/time-only differences must NOT bump (excluded from content key)
         let mut date_changed = snap.clone();
-        date_changed.day_period = "下午".into();
+        date_changed.date_main = "12月14日".into();
         state.publish(&date_changed);
         assert_eq!(state.version.load(Ordering::Relaxed), v1);
         // Rendered content change must bump
@@ -2523,7 +2612,10 @@ mod tests {
             .await
             .unwrap();
         let body = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(body.contains("家庭中控"));
+        assert!(body.contains("小李中控"));
+        assert!(body.contains("wifi-icon"));
+        assert!(body.contains("date-note"));
+        assert!(!body.contains("day-period"));
         assert!(body.contains("tile-icon"));
         assert!(body.contains("室内环境"));
         assert!(body.contains("env-table"));

@@ -1613,6 +1613,18 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     vertical-align: middle;
     margin-right: 8px;
   }
+  .batt-wrap {
+    display: none;
+    margin-left: 14px;
+    padding-left: 14px;
+    border-left: 2px solid #000000;
+  }
+  .batt-icon {
+    width: 28px;
+    height: 16px;
+    vertical-align: middle;
+    margin-right: 6px;
+  }
   .grid-wrap {
     padding: 10px 0 8px 0;
     vertical-align: top;
@@ -1757,6 +1769,10 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
             <div class="top-status">
               <svg class="wifi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="19" r="1.3" fill="currentColor" stroke="none"/></svg>
               <span id="ha-status">连接中...</span>
+              <span class="batt-wrap" id="kindle-batt">
+                <svg class="batt-icon" viewBox="0 0 28 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="2" width="22" height="12" rx="2"/><path d="M25 6v4" stroke-width="2.4"/><rect id="batt-fill" x="4" y="5" width="0" height="6" fill="currentColor" stroke="none"/></svg>
+                <span id="kindle-batt-text">--%</span>
+              </span>
             </div>
           </td>
         </tr>
@@ -2135,6 +2151,54 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     req.send(body !== null ? JSON.stringify(body) : null);
   }
 
+  var lastBattKey = null;
+
+  window.__kindleBattery = function (pct, charging) {
+    var n = parseInt(pct, 10);
+    if (isNaN(n)) return;
+    if (n < 0) n = 0;
+    if (n > 100) n = 100;
+    var isChg = !!charging && charging !== '0' && charging !== 'false';
+    var key = n + ':' + (isChg ? '1' : '0');
+    if (key === lastBattKey) return;
+    lastBattKey = key;
+    var wrap = byId('kindle-batt');
+    if (wrap && wrap.style.display !== 'inline') {
+      wrap.style.display = 'inline';
+    }
+    var fill = byId('batt-fill');
+    if (fill) {
+      var w = Math.round((n / 100) * 16);
+      fill.setAttribute('width', String(w));
+    }
+    setTextIfChanged('kindle-batt-text', (isChg ? '⚡' : '') + n + '%');
+  };
+
+  function refreshKindleBattery() {
+    if (navigator.getBattery) {
+      try {
+        navigator.getBattery().then(function (b) {
+          window.__kindleBattery(Math.round(b.level * 100), b.charging);
+        });
+      } catch (e) {}
+    }
+    try {
+      var old = byId('kindle-batt-script');
+      if (old && old.parentNode) old.parentNode.removeChild(old);
+      var s = document.createElement('script');
+      s.id = 'kindle-batt-script';
+      s.async = true;
+      s.src = 'http://127.0.0.1:18999/batt.js?t=' + (new Date().getTime());
+      s.onerror = function () {
+        if (s.parentNode) s.parentNode.removeChild(s);
+      };
+      s.onload = function () {
+        if (s.parentNode) s.parentNode.removeChild(s);
+      };
+      document.body.appendChild(s);
+    } catch (e) {}
+  }
+
   /* Low-frequency short-poll: no persistent TCP socket so Kindle Wi-Fi/CPU
      stay idle between updates, and server-computed next_poll_secs skips
      00:00–08:00 Beijing quiet hours completely (immune to Kindle UTC clock). */
@@ -2142,6 +2206,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     if (pollTimer) clearTimeout(pollTimer);
     var waitMs = (typeof delayMs === 'number' && delayMs >= 10000) ? delayMs : pollIntervalMs;
     pollTimer = setTimeout(function () {
+      refreshKindleBattery();
       xhrJson('GET', '/kindle/api/state', null, function (err, data) {
         if (!err && data) {
           applyState(data);
@@ -2225,6 +2290,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
 
   window.manualRefresh = function (el) {
     flashButton(el, 650);
+    refreshKindleBattery();
     setTextIfChanged('feedback', '正在刷新...');
     xhrJson('POST', '/kindle/api/refresh', {}, function (err, data) {
       if (err || !data) {
@@ -2299,6 +2365,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
   window.onresize = ensureLandscape;
 
   // Initial load
+  refreshKindleBattery();
   xhrJson('GET', '/kindle/api/state', null, function (err, data) {
     if (!err && data) {
       applyState(data);
@@ -2601,6 +2668,8 @@ mod tests {
         let body = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(body.contains("小李中控"));
         assert!(body.contains("wifi-icon"));
+        assert!(body.contains("kindle-batt"));
+        assert!(body.contains("__kindleBattery"));
         assert!(body.contains("date-note"));
         assert!(!body.contains("day-period"));
         assert!(body.contains("tile-icon"));

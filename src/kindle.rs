@@ -13,7 +13,7 @@ use axum::{
     response::{Html, IntoResponse},
     routing::{get, post},
 };
-use chrono::Datelike;
+use chrono::{Datelike, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -34,8 +34,9 @@ const DEFAULT_LON: &str = "116.4074";
 const WEATHER_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const SLOGAN_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const CALENDAR_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-const POLL_INTERVAL_SECS: u64 = 300; // 5 minutes, diff-only updates
-const UI_VERSION: u32 = 14;
+const POLL_INTERVAL_SECS: u64 = 15 * 60; // 15 minutes short-poll, diff-only updates
+const QUIET_END_HOUR: u32 = 8; // Overnight quiet hours: 00:00-08:00 Beijing time
+const UI_VERSION: u32 = 15;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WeatherSnapshot {
@@ -73,6 +74,7 @@ pub struct DashboardState {
     pub date_sub: String,
     pub date_note: String,
     pub poll_interval_secs: u64,
+    pub next_poll_secs: u64,
     pub ha_configured: bool,
     pub ha_status_text: String,
     pub weather: WeatherSnapshot,
@@ -243,8 +245,9 @@ impl KindleState {
     }
 
     async fn snapshot(&self, force_weather: bool) -> DashboardState {
-        let snap = self.snapshot_inner(force_weather).await;
+        let mut snap = self.snapshot_inner(force_weather).await;
         self.publish(&snap);
+        snap.version = self.version.load(Ordering::Relaxed);
         snap
     }
 
@@ -367,6 +370,7 @@ impl KindleState {
         let date_main = format!("{}月{}日", now.month(), now.day());
         let date_sub = format!("{}年 · {}", now.year(), weekday);
         let date_key = format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day());
+        let next_poll_secs = next_poll_secs_for(now.hour(), now.minute(), now.second());
         let date_note = self.current_date_note(now.year(), &date_key).await;
         let weather = self.current_weather(force_weather).await;
         let slogan = self.current_slogan().await;
@@ -385,6 +389,7 @@ impl KindleState {
                         date_sub,
                         date_note: date_note.clone(),
                         poll_interval_secs: POLL_INTERVAL_SECS,
+                        next_poll_secs,
                         ha_configured: true,
                         ha_status_text: resolved.status_text,
                         weather,
@@ -409,6 +414,7 @@ impl KindleState {
                         date_sub,
                         date_note,
                         poll_interval_secs: POLL_INTERVAL_SECS,
+                        next_poll_secs,
                         ha_configured: true,
                         ha_status_text: "HA 连接异常".into(),
                         weather,
@@ -435,6 +441,7 @@ impl KindleState {
             date_sub,
             date_note,
             poll_interval_secs: POLL_INTERVAL_SECS,
+            next_poll_secs,
             ha_configured: false,
             ha_status_text: "占位预览模式".into(),
             weather,
@@ -1353,64 +1360,45 @@ async fn fetch_open_meteo(city: &str, lat: &str, lon: &str) -> Result<WeatherSna
     })
 }
 
+/// Computes seconds until the next Kindle poll in Beijing time.
+/// Quiet hours are 00:00–08:00: if currently inside quiet hours, or if the next
+/// regular poll would land inside quiet hours, sleep straight until 08:00:05.
+fn next_poll_secs_for(hour: u32, minute: u32, second: u32) -> u64 {
+    const DAY_SECS: u64 = 24 * 60 * 60;
+    const WAKE_MARGIN_SECS: u64 = 5;
+    let quiet_end_secs = u64::from(QUIET_END_HOUR) * 3600 + WAKE_MARGIN_SECS;
+    let now_secs = u64::from(hour) * 3600 + u64::from(minute) * 60 + u64::from(second);
+    if hour < QUIET_END_HOUR {
+        return quiet_end_secs.saturating_sub(now_secs).max(60);
+    }
+    if now_secs + POLL_INTERVAL_SECS >= DAY_SECS {
+        return (DAY_SECS - now_secs) + quiet_end_secs;
+    }
+    POLL_INTERVAL_SECS
+}
+
 async fn api_state(State(state): State<Arc<KindleState>>) -> Json<DashboardState> {
     Json(state.snapshot(false).await)
 }
 
 #[derive(Deserialize)]
 struct WaitQuery {
-    v: u64,
+    #[allow(dead_code)]
+    v: Option<u64>,
 }
 
-const WAIT_HOLD_SECS: u64 = 240;
-const WAIT_TICK_SECS: u64 = 20;
-
+/// Legacy long-poll endpoint kept for seamless auto-reload of older Kindle pages
+/// (returns immediately with the latest `ui_version` so v14 clients reload to v15).
 async fn api_wait(
     State(state): State<Arc<KindleState>>,
-    Query(q): Query<WaitQuery>,
+    Query(_q): Query<WaitQuery>,
 ) -> Json<DashboardState> {
-    let deadline = Instant::now() + Duration::from_secs(WAIT_HOLD_SECS);
-    loop {
-        if state.version.load(Ordering::Relaxed) != q.v || Instant::now() >= deadline {
-            return Json(state.snapshot(false).await);
-        }
-        let notified = state.change_notify.notified();
-        if state.version.load(Ordering::Relaxed) != q.v {
-            return Json(state.snapshot(false).await);
-        }
-        let _ = tokio::time::timeout(Duration::from_secs(WAIT_TICK_SECS), notified).await;
-    }
+    Json(state.snapshot(false).await)
 }
 
-/// Keeps a HA websocket subscription alive and bumps the dashboard version
-/// whenever the rendered content actually changes.
-pub fn spawn_state_watcher(state: Arc<KindleState>) {
-    tokio::spawn(async move {
-        loop {
-            let Some(cfg) = state.ha.clone() else {
-                return;
-            };
-            match home_assistant::EventStream::open(&cfg).await {
-                Ok(mut stream) => {
-                    tracing::info!("Kindle HA 状态订阅已建立");
-                    loop {
-                        if stream.changed_entities().await.is_err() {
-                            tracing::warn!("Kindle HA 订阅中断，5 秒后重连");
-                            break;
-                        }
-                        // Coalesce bursts: settle briefly before re-resolving
-                        tokio::time::sleep(Duration::from_millis(1500)).await;
-                        state.snapshot(false).await;
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "Kindle HA 订阅连接失败，5 秒后重试");
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-    });
-}
+/// Kept as a no-op now that Kindle uses low-frequency short polling instead of
+/// holding a continuous long-poll connection.
+pub fn spawn_state_watcher(_state: Arc<KindleState>) {}
 
 async fn api_refresh(State(state): State<Arc<KindleState>>) -> Json<DashboardState> {
     Json(state.snapshot(true).await)
@@ -1814,9 +1802,8 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
 (function () {
   var lastState = null;
   var pollTimer = null;
-  var pollIntervalMs = 300000; // quiet-hours recheck cadence
-  var stateVersion = 0;
-  var PAGE_UI_VERSION = 14;
+  var pollIntervalMs = 900000; // 15 min fallback
+  var PAGE_UI_VERSION = 15;
 
   function byId(id) {
     return document.getElementById(id);
@@ -2117,10 +2104,14 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     if (next.poll_interval_secs && next.poll_interval_secs >= 60) {
       pollIntervalMs = next.poll_interval_secs * 1000;
     }
-    if (typeof next.version === 'number') {
-      stateVersion = next.version;
-    }
     lastState = next;
+  }
+
+  function nextPollDelayMs(data) {
+    if (data && typeof data.next_poll_secs === 'number' && data.next_poll_secs >= 60) {
+      return data.next_poll_secs * 1000;
+    }
+    return pollIntervalMs;
   }
 
   function xhrJson(method, url, body, cb) {
@@ -2144,26 +2135,22 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     req.send(body !== null ? JSON.stringify(body) : null);
   }
 
-  /* Long-poll chain: server holds the request until dashboard content changes
-     (or ~4 min keepalive), so e-ink only wakes when something actually differs. */
-  function scheduleWait(delayMs) {
+  /* Low-frequency short-poll: no persistent TCP socket so Kindle Wi-Fi/CPU
+     stay idle between updates, and server-computed next_poll_secs skips
+     00:00–08:00 Beijing quiet hours completely (immune to Kindle UTC clock). */
+  function schedulePoll(delayMs) {
     if (pollTimer) clearTimeout(pollTimer);
+    var waitMs = (typeof delayMs === 'number' && delayMs >= 10000) ? delayMs : pollIntervalMs;
     pollTimer = setTimeout(function () {
-      var h = new Date().getHours();
-      if (h < 7) {
-        // Overnight quiet hours: skip network & screen wake
-        scheduleWait(pollIntervalMs);
-        return;
-      }
-      xhrJson('GET', '/kindle/api/wait?v=' + stateVersion, null, function (err, data) {
+      xhrJson('GET', '/kindle/api/state', null, function (err, data) {
         if (!err && data) {
           applyState(data);
-          scheduleWait(2000);
+          schedulePoll(nextPollDelayMs(data));
         } else {
-          scheduleWait(30000);
+          schedulePoll(120000);
         }
       });
-    }, delayMs || 2000);
+    }, waitMs);
   }
 
   function addClass(el, cls) {
@@ -2228,6 +2215,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
       }
       if (res.state) {
         applyState(res.state);
+        schedulePoll(nextPollDelayMs(res.state));
       }
       if (res.message) {
         setTextIfChanged('feedback', res.message);
@@ -2244,6 +2232,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
         return;
       }
       applyState(data);
+      schedulePoll(nextPollDelayMs(data));
       setTextIfChanged('feedback', '已同步最新状态与天气');
     });
   };
@@ -2313,10 +2302,10 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
   xhrJson('GET', '/kindle/api/state', null, function (err, data) {
     if (!err && data) {
       applyState(data);
-      scheduleWait(2000);
+      schedulePoll(nextPollDelayMs(data));
     } else {
       setTextIfChanged('ha-status', '服务连接失败');
-      scheduleWait(30000);
+      schedulePoll(120000);
     }
   });
 })();
@@ -2380,6 +2369,7 @@ mod tests {
             date_sub: "2026年 · 星期六".into(),
             date_note: "丙午年 · 农历冬月初五 · 国家公祭日 · 休".into(),
             poll_interval_secs: POLL_INTERVAL_SECS,
+            next_poll_secs: POLL_INTERVAL_SECS,
             ha_configured: true,
             ha_status_text: "HA 在线".into(),
             weather: WeatherSnapshot {
@@ -2621,8 +2611,23 @@ mod tests {
         assert!(body.contains("is-pressed"));
         assert!(body.contains("slogan-line"));
         assert!(!body.contains(".tile.is-active"));
-        assert!(body.contains("/kindle/api/wait"));
+        assert!(!body.contains("/kindle/api/wait"));
+        assert!(body.contains("next_poll_secs"));
         assert!(!body.contains("护屏策略：无分钟时钟"));
         assert!(body.contains("/kindle/api/state"));
+    }
+
+    #[test]
+    fn next_poll_skips_overnight_quiet_hours() {
+        // Daytime: normal 15-minute interval
+        assert_eq!(next_poll_secs_for(8, 0, 0), POLL_INTERVAL_SECS);
+        assert_eq!(next_poll_secs_for(14, 30, 0), POLL_INTERVAL_SECS);
+        assert_eq!(next_poll_secs_for(23, 44, 59), POLL_INTERVAL_SECS);
+        // Late night where next poll would land in 00:00-08:00: sleep straight to 08:00:05
+        assert_eq!(next_poll_secs_for(23, 50, 0), 600 + 8 * 3600 + 5);
+        // Inside 00:00-08:00 quiet hours: sleep straight to 08:00:05
+        assert_eq!(next_poll_secs_for(0, 0, 0), 8 * 3600 + 5);
+        assert_eq!(next_poll_secs_for(3, 30, 0), 4 * 3600 + 30 * 60 + 5);
+        assert_eq!(next_poll_secs_for(7, 59, 0), 65);
     }
 }

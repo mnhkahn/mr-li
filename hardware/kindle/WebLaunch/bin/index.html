@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>HA Dashboard</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: #ffffff;
+    color: #000000;
+    font-family: sans-serif;
+    overflow: hidden;
+  }
+  .wrap {
+    padding: 48px 40px;
+  }
+  h1 {
+    font-size: 40px;
+    font-weight: 800;
+    margin-bottom: 18px;
+  }
+  .sub {
+    font-size: 24px;
+    font-weight: 600;
+    margin-bottom: 20px;
+    word-break: break-all;
+    line-height: 1.5;
+  }
+  .err-box {
+    display: none;
+    border: 4px solid #000000;
+    padding: 18px 20px;
+    margin-bottom: 24px;
+    font-size: 22px;
+    font-weight: 700;
+    line-height: 1.5;
+    word-break: break-all;
+  }
+  input[type="text"] {
+    width: 100%;
+    font-size: 26px;
+    padding: 16px 18px;
+    border: 4px solid #000000;
+    background: #ffffff;
+    color: #000000;
+    margin-bottom: 22px;
+  }
+  .btn {
+    display: inline-block;
+    padding: 16px 28px;
+    margin-right: 16px;
+    margin-bottom: 14px;
+    border: 4px solid #000000;
+    background: #ffffff;
+    color: #000000;
+    font-size: 26px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+  .btn-primary {
+    background: #000000;
+    color: #ffffff;
+  }
+  #edit-box {
+    display: none;
+  }
+</style>
+<script src="../settings.js"></script>
+</head>
+<body>
+<div class="wrap">
+  <div id="auto-box">
+    <h1>家庭中控</h1>
+    <div class="sub" id="connecting-text">正在连接...</div>
+    <div class="err-box" id="error-box"></div>
+    <span class="btn btn-primary" onclick="goNow()">立即进入</span>
+    <span class="btn" onclick="openEdit()">修改地址</span>
+    <span class="btn" onclick="exitApp()">退出</span>
+  </div>
+
+  <div id="edit-box">
+    <h1>设置中控地址</h1>
+    <div class="sub">输入局域网服务地址（会自动记住，下次直接进入）：</div>
+    <input type="text" id="url-input" value="" />
+    <div>
+      <span class="btn btn-primary" onclick="saveAndGo()">保存并进入</span>
+      <span class="btn" onclick="resetDefault()">恢复默认</span>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var STORAGE_KEY = 'mrli_kindle_url';
+  var DEFAULT_TRACK_KEY = 'mrli_kindle_default_url';
+  var defaultUrl = (typeof settings === 'object' && settings && settings.url)
+    ? settings.url
+    : 'http://192.168.1.12:18081/kindle';
+  var diagMsg = (typeof settings === 'object' && settings && settings.diag)
+    ? String(settings.diag)
+    : '';
+  var savedUrl = '';
+  try {
+    if (window.localStorage) {
+      var prevDefault = window.localStorage.getItem(DEFAULT_TRACK_KEY) || '';
+      if (prevDefault !== defaultUrl) {
+        window.localStorage.removeItem(STORAGE_KEY);
+        window.localStorage.setItem(DEFAULT_TRACK_KEY, defaultUrl);
+      } else {
+        savedUrl = window.localStorage.getItem(STORAGE_KEY) || '';
+      }
+    }
+  } catch (e) {}
+  var currentUrl = savedUrl || defaultUrl;
+  var timer = null;
+
+  var textEl = document.getElementById('connecting-text');
+  var errEl = document.getElementById('error-box');
+
+  if (diagMsg) {
+    if (textEl) textEl.textContent = '连接自检失败（5 秒后自动重试）：' + currentUrl;
+    if (errEl) {
+      errEl.textContent = diagMsg;
+      errEl.style.display = 'block';
+    }
+    timer = setTimeout(function () {
+      window.location.replace(currentUrl);
+    }, 5000);
+  } else {
+    if (textEl) textEl.textContent = '1 秒后自动进入：' + currentUrl;
+    timer = setTimeout(function () {
+      window.location.replace(currentUrl);
+    }, 1000);
+  }
+
+  function normalizeUrl(raw) {
+    var u = String(raw || '').replace(/^\s+|\s+$/g, '');
+    if (!u) return defaultUrl;
+    if (u.indexOf('http://') !== 0 && u.indexOf('https://') !== 0) {
+      u = 'http://' + u;
+    }
+    return u;
+  }
+
+  window.goNow = function () {
+    if (timer) clearTimeout(timer);
+    window.location.replace(currentUrl);
+  };
+
+  window.openEdit = function () {
+    if (timer) clearTimeout(timer);
+    document.getElementById('auto-box').style.display = 'none';
+    document.getElementById('edit-box').style.display = 'block';
+    var inp = document.getElementById('url-input');
+    if (inp) {
+      inp.value = currentUrl;
+      inp.focus();
+    }
+  };
+
+  window.resetDefault = function () {
+    var inp = document.getElementById('url-input');
+    if (inp) inp.value = defaultUrl;
+  };
+
+  window.saveAndGo = function () {
+    var inp = document.getElementById('url-input');
+    var nextUrl = normalizeUrl(inp ? inp.value : '');
+    try {
+      if (window.localStorage) {
+        window.localStorage.setItem(STORAGE_KEY, nextUrl);
+      }
+    } catch (e) {}
+    window.location.replace(nextUrl);
+  };
+
+  window.exitApp = function () {
+    if (timer) clearTimeout(timer);
+    try {
+      var img = new Image();
+      img.src = 'http://127.0.0.1:18999/exit?t=' + (new Date().getTime());
+    } catch (e) {}
+    try {
+      if (window.kindle && window.kindle.appmgr && window.kindle.appmgr.back) {
+        window.kindle.appmgr.back();
+      }
+    } catch (e) {}
+  };
+})();
+</script>
+</body>
+</html>

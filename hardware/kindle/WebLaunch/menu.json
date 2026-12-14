@@ -1,0 +1,12 @@
+{
+  "items": [
+    {
+      "name": "HA Dashboard (Fullscreen)",
+      "action": "bin/start.sh"
+    },
+    {
+      "name": "Restore Reading Mode",
+      "action": "bin/restore.sh"
+    }
+  ]
+}

@@ -466,9 +466,10 @@ fn collect_changes(v: &Value) -> Vec<(String, Option<String>)> {
     let mut changes = Vec::new();
     if let Some(map) = ev["c"].as_object() {
         for (entity, change) in map {
-            let state = change["+"]
+            let state = change["+"]["s"]
                 .as_str()
                 .or_else(|| change["+"]["state"].as_str())
+                .or_else(|| change["+"].as_str())
                 .map(str::to_owned);
             changes.push((entity.clone(), state));
         }
@@ -1469,7 +1470,12 @@ pub(crate) mod tests {
             "type": "event",
             "id": 2,
             "event": {
-                "c": {"light.a": {"+": {"state": "on"}}, "switch.b": {"+": "off"}},
+                "c": {
+                    "light.a": {"+": {"state": "on"}},
+                    "person.owner": {"+": {"s": "home", "lc": 1_700_000_000}},
+                    "sensor.attr_only": {"+": {"a": {"battery": 80}}},
+                    "switch.b": {"+": "off"}
+                },
                 "a": {"sensor.c": {"s": "9", "a": {}}},
                 "r": ["removed.d"]
             }
@@ -1478,6 +1484,8 @@ pub(crate) mod tests {
             super::collect_changes(&v),
             vec![
                 ("light.a".to_string(), Some("on".to_string())),
+                ("person.owner".to_string(), Some("home".to_string())),
+                ("sensor.attr_only".to_string(), None),
                 ("switch.b".to_string(), Some("off".to_string())),
                 ("sensor.c".to_string(), Some("9".to_string())),
                 ("removed.d".to_string(), None),

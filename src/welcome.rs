@@ -63,11 +63,13 @@ impl Watcher {
         };
         // 订阅建立后的首个快照只作为基线：服务重启或重连时人在家也不播报。
         let Some(previous) = self.last.insert(entity.to_owned(), state.clone()) else {
+            tracing::info!(entity, state = %state, "欢迎回家已记录初始状态");
             return;
         };
         if *state == previous {
             return;
         }
+        tracing::info!(entity, from = %previous, to = %state, "检测到人员状态变化");
         let now = Instant::now();
         if *state == "home" && previous != "home" {
             if !self.should_announce(now) {

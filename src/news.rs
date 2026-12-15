@@ -16,10 +16,29 @@ use tokio::io::AsyncWriteExt;
 
 const DEFAULT_MUSIC: &str = "morning-mood.wav";
 const WIND_GUST_THRESHOLD: f64 = 40.0;
+const COMMUTE_WIND_GUST_THRESHOLD: f64 = 35.0;
+const COMMUTE_COLD_LOW_C: i64 = 0;
+const COMMUTE_COLD_HIGH_C: i64 = 5;
+const COMMUTE_HOT_HIGH_C: i64 = 35;
 const GEEK_URL: &str = "https://www.cyeam.com/geek";
 const GEEK_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const PREPARE_FETCH_DEADLINE_HOUR: u32 = 7;
+const PREPARE_FETCH_DEADLINE_MINUTE: u32 = 57;
 const PLAYBACK_HOUR: u32 = 8;
-const PLAYBACK_LABEL: &str = "08:00";
+const PLAYBACK_MINUTE: u32 = 15;
+const PLAYBACK_LABEL: &str = "08:15";
+const COMMUTE_REMIND_HOUR: u32 = 9;
+const COMMUTE_REMIND_MINUTE: u32 = 15;
+const COMMUTE_TARGET_LEAVE_HOUR: u32 = 9;
+const COMMUTE_TARGET_LEAVE_MINUTE: u32 = 30;
+const WALK_TO_STATION_MINS: i64 = 10;
+const BUS_LINE_NAME: &str = "26";
+const BUS_DEST_STATION: &str = "二里庄";
+const BUS_BOARD_STATION: &str = "三义庙";
+const BUS_LINE_ID_FALLBACK: &str = "000000058403200";
+const BJBUS_LINE_SEARCH_URL: &str = "https://www.bjbus.com/api/api_etaline_list.php";
+const BJBUS_PROXY_URL: &str = "https://www.bjbus.com/home/api_rtbus_proxy.php";
+const BJBUS_REFERER: &str = "https://www.bjbus.com/home/fun_rtbus.php?uSec=00000160&uSub=00000162";
 const STANDARD_SYNTH_BUDGET_SECS: i64 = 270;
 const WEATHER_URL: &str = "https://api.open-meteo.com/v1/forecast";
 const TODO_MAX_LEAD_DAYS: i64 = 7;
@@ -63,12 +82,14 @@ pub(crate) fn beijing_now() -> DateTime<FixedOffset> {
 enum Job {
     Prepare,
     Play,
+    CommuteRemind,
 }
 
 fn scheduled_job(now: DateTime<FixedOffset>) -> Option<(NaiveDate, Job)> {
     let job = match (now.hour(), now.minute(), now.second()) {
         (7, 10..=59, _) => Job::Prepare,
-        (8, 0, 0..=4) => Job::Play,
+        (PLAYBACK_HOUR, PLAYBACK_MINUTE, 0..=4) => Job::Play,
+        (COMMUTE_REMIND_HOUR, COMMUTE_REMIND_MINUTE, 0..=4) => Job::CommuteRemind,
         _ => return None,
     };
     Some((now.date_naive(), job))
@@ -87,7 +108,7 @@ pub fn status(cfg: &Config) -> &'static str {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(record) => match record["status"].as_str() {
                 Some("preparing") => "今日正在准备日期、天气和新闻音频",
-                Some("ready") => "今日音频已就绪，等待 08:00 播放",
+                Some("ready") => "今日音频已就绪，等待 08:15 播放",
                 Some("sending") => "今日已开始播报",
                 Some("done") => "今日已播报",
                 Some("queued") => {
@@ -138,6 +159,7 @@ pub async fn maintain(cfg: &Config) {
             let result = match job {
                 Job::Prepare => run_prepare(&cfg, day, false).await.map(|_| ()),
                 Job::Play => run_play(&cfg, day).await,
+                Job::CommuteRemind => run_commute_remind(&cfg, day, false).await.map(|_| ()),
             };
             if let Err(error) = result {
                 tracing::warn!(%error, ?job, "早间新闻任务执行失败");
@@ -160,6 +182,12 @@ pub async fn command(cfg: &Config, mode: &str) -> Result<()> {
             Ok(())
         }
         "news-play" => run_play(cfg, today).await,
+        "commute-preview" => {
+            let text = run_commute_remind(cfg, today, true).await?;
+            println!("{text}");
+            Ok(())
+        }
+        "commute-remind" => run_commute_remind(cfg, today, false).await.map(|_| ()),
         _ => bail!("未知的早间新闻命令：{mode}"),
     }
 }
@@ -481,7 +509,90 @@ fn music_for_weather(code: i64, snowfall: f64, gust: f64) -> &'static str {
     DEFAULT_MUSIC
 }
 
-async fn fetch_weather(date: &str) -> Result<(String, &'static str)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommuteMode {
+    Bike,
+    Bus,
+}
+
+impl CommuteMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Bike => "bike",
+            Self::Bus => "bus",
+        }
+    }
+
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "bike" => Some(Self::Bike),
+            "bus" => Some(Self::Bus),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CommuteAdvice {
+    pub mode: CommuteMode,
+    pub reason: String,
+    pub morning_text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WeatherReport {
+    pub text: String,
+    pub music: &'static str,
+    pub code: i64,
+    pub low_c: i64,
+    pub high_c: i64,
+    pub gust_kmh: f64,
+    pub snowfall_cm: f64,
+}
+
+pub(crate) fn recommend_commute(weather: &WeatherReport) -> CommuteAdvice {
+    let bus_reason =
+        if weather.snowfall_cm > 0.0 || matches!(weather.code, 71 | 73 | 75 | 77 | 85 | 86) {
+            Some("今天有降雪")
+        } else if matches!(weather.code, 95 | 96 | 97 | 99) {
+            Some("今天有雷暴")
+        } else if matches!(
+            weather.code,
+            51 | 53 | 55 | 56 | 57 | 61 | 63 | 65 | 66 | 67 | 80 | 81 | 82
+        ) {
+            Some("今天有降雨")
+        } else if matches!(weather.code, 45 | 48) {
+            Some("今天有雾，能见度较低")
+        } else if weather.gust_kmh >= COMMUTE_WIND_GUST_THRESHOLD {
+            Some("今天阵风较大")
+        } else if weather.low_c <= COMMUTE_COLD_LOW_C || weather.high_c <= COMMUTE_COLD_HIGH_C {
+            Some("今天气温较低")
+        } else if weather.high_c >= COMMUTE_HOT_HIGH_C {
+            Some("今天气温较高")
+        } else {
+            None
+        };
+
+    if let Some(reason) = bus_reason {
+        CommuteAdvice {
+            mode: CommuteMode::Bus,
+            reason: reason.to_string(),
+            morning_text: format!(
+                "{reason}，推荐坐{BUS_LINE_NAME}路公交车，{COMMUTE_REMIND_HOUR}点{COMMUTE_REMIND_MINUTE}分我会查询实时到站并提醒你出门。"
+            ),
+        }
+    } else {
+        CommuteAdvice {
+            mode: CommuteMode::Bike,
+            reason: "天气适宜".to_string(),
+            morning_text: format!(
+                "今天天气适宜，推荐骑自行车，{COMMUTE_TARGET_LEAVE_HOUR}点{COMMUTE_TARGET_LEAVE_MINUTE}分前后出门。"
+            ),
+        }
+    }
+}
+
+async fn fetch_weather(date: &str) -> Result<WeatherReport> {
     let url = format!(
         "{WEATHER_URL}?latitude=39.9042&longitude=116.4074&timezone=Asia%2FShanghai\
          &daily=weather_code,temperature_2m_min,temperature_2m_max,snowfall_sum,wind_gusts_10m_max\
@@ -538,7 +649,221 @@ async fn fetch_weather(date: &str) -> Result<(String, &'static str)> {
     if gust >= WIND_GUST_THRESHOLD {
         text.push_str(&format!("最大阵风预计每小时{}公里。", gust.round() as i64));
     }
-    Ok((text, music_for_weather(code, snowfall, gust)))
+    Ok(WeatherReport {
+        text,
+        music: music_for_weather(code, snowfall, gust),
+        code,
+        low_c: low,
+        high_c: high,
+        gust_kmh: gust,
+        snowfall_cm: snowfall,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BusTrip {
+    pub eta_secs: i64,
+    pub station_left: i64,
+    pub distance_m: i64,
+}
+
+fn value_as_i64(value: Option<&Value>) -> Option<i64> {
+    let v = value?;
+    if let Some(i) = v.as_i64() {
+        return Some(i);
+    }
+    if let Some(f) = v.as_f64() {
+        return Some(f.round() as i64);
+    }
+    v.as_str()?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .map(|f| f.round() as i64)
+}
+
+pub(crate) fn parse_bus_trips(body: &Value) -> Vec<BusTrip> {
+    let Some(trips) = body
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("datas"))
+        .and_then(|datas| datas.get("trip"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut parsed: Vec<BusTrip> = trips
+        .iter()
+        .filter_map(|trip| {
+            let eta_secs = value_as_i64(trip.get("eta"))?;
+            if eta_secs <= 0 {
+                return None;
+            }
+            Some(BusTrip {
+                eta_secs,
+                station_left: value_as_i64(trip.get("stationLeft")).unwrap_or(0).max(0),
+                distance_m: value_as_i64(trip.get("distance")).unwrap_or(0).max(0),
+            })
+        })
+        .collect();
+    parsed.sort_by_key(|t| (t.eta_secs, t.distance_m));
+    parsed
+}
+
+fn format_clock_time(dt: DateTime<FixedOffset>) -> String {
+    let hour = dt.hour();
+    let minute = dt.minute();
+    if minute == 0 {
+        format!("{hour}点整")
+    } else if minute < 10 {
+        format!("{hour}点零{minute}分")
+    } else {
+        format!("{hour}点{minute}分")
+    }
+}
+
+pub(crate) fn format_bus_reminder(now: DateTime<FixedOffset>, trips: &[BusTrip]) -> String {
+    let target_leave = now
+        .date_naive()
+        .and_hms_opt(COMMUTE_TARGET_LEAVE_HOUR, COMMUTE_TARGET_LEAVE_MINUTE, 0)
+        .unwrap()
+        .and_local_timezone(beijing_offset())
+        .single()
+        .unwrap();
+    let walk_secs = WALK_TO_STATION_MINS * 60;
+
+    let catchable: Vec<(&BusTrip, DateTime<FixedOffset>, DateTime<FixedOffset>)> = trips
+        .iter()
+        .filter(|t| t.eta_secs >= walk_secs)
+        .map(|t| {
+            let arrival = now + chrono::Duration::seconds(t.eta_secs);
+            let leave = arrival - chrono::Duration::minutes(WALK_TO_STATION_MINS);
+            (t, arrival, leave)
+        })
+        .collect();
+
+    if let Some((best, arrival, leave)) = catchable
+        .iter()
+        .min_by_key(|(_, _, leave)| (*leave - target_leave).num_seconds().abs())
+    {
+        let station_desc = if best.station_left == 0 {
+            "即将进站".to_string()
+        } else {
+            format!("距离还有{}站", best.station_left)
+        };
+        let leave_desc = if (*leave - now).num_seconds() <= 90 {
+            "建议现在就准备出门".to_string()
+        } else {
+            format!("建议{}出门", format_clock_time(*leave))
+        };
+        return format!(
+            "出行提醒。{BUS_LINE_NAME}路开往{BUS_DEST_STATION}方向，预计{}到达{BUS_BOARD_STATION}站，{station_desc}。步行到站约{WALK_TO_STATION_MINS}分钟，{leave_desc}。",
+            format_clock_time(*arrival),
+        );
+    }
+
+    if let Some(nearest) = trips.first() {
+        let eta_mins = ((nearest.eta_secs as f64) / 60.0).round().max(1.0) as i64;
+        return format!(
+            "出行提醒。{BUS_LINE_NAME}路开往{BUS_DEST_STATION}方向，最近一班预计{eta_mins}分钟后到达{BUS_BOARD_STATION}站，步行{WALK_TO_STATION_MINS}分钟来不及赶上，下一班暂未显示，建议9点25分前后出门前再看一眼实时公交。"
+        );
+    }
+
+    format!(
+        "出行提醒。今天建议坐{BUS_LINE_NAME}路公交车，暂时未查到{BUS_LINE_NAME}路开往{BUS_DEST_STATION}方向到{BUS_BOARD_STATION}站的实时到站时间，步行到站约{WALK_TO_STATION_MINS}分钟，建议出门前查看实时公交。"
+    )
+}
+
+async fn fetch_bus_26_arrivals() -> Result<Vec<BusTrip>> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(12))
+        .build()?;
+
+    let line_id = async {
+        let resp: Value = client
+            .get(BJBUS_LINE_SEARCH_URL)
+            .query(&[
+                ("hidden_MapTool", "busex2.BusInfo"),
+                ("city", "%u5317%u4EAC"),
+                ("pageindex", "1"),
+                ("pagesize", "30"),
+                ("fromuser", "bjbus"),
+                ("datasource", "bjbus"),
+                ("clientid", "9db0f8fcb62eb46c"),
+                ("webapp", "mobilewebapp"),
+                ("what", BUS_LINE_NAME),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let features = resp
+            .pointer("/response/resultset/data/feature")
+            .and_then(Value::as_array)
+            .context("bjbus 线路列表缺少 feature")?;
+        features
+            .iter()
+            .find(|item| {
+                item.get("lineName").and_then(Value::as_str) == Some(BUS_LINE_NAME)
+                    && item
+                        .get("lastStationName")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.contains(BUS_DEST_STATION))
+            })
+            .and_then(|item| item.get("lineId").and_then(Value::as_str))
+            .map(String::from)
+            .context("未找到 26 路开往二里庄方向的线路 ID")
+    }
+    .await
+    .unwrap_or_else(|_| BUS_LINE_ID_FALLBACK.to_string());
+
+    let stations_resp: Value = client
+        .post(BJBUS_PROXY_URL)
+        .header("Referer", BJBUS_REFERER)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .header("User-Agent", "Mozilla/5.0")
+        .form(&[("action", "etastation"), ("lineId", line_id.as_str())])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await
+        .context("解析 bjbus 站点列表失败")?;
+
+    let station_id = stations_resp
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|stops| {
+            stops.iter().find(|stop| {
+                stop.get("stopName")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| {
+                        name == BUS_BOARD_STATION || name.contains(BUS_BOARD_STATION)
+                    })
+            })
+        })
+        .and_then(|stop| stop.get("stationId").and_then(Value::as_str))
+        .context("26 路站点列表中未找到三义庙站")?
+        .to_string();
+
+    let condition = format!("{line_id}-{station_id}");
+    let eta_resp: Value = client
+        .post(BJBUS_PROXY_URL)
+        .header("Referer", BJBUS_REFERER)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .header("User-Agent", "Mozilla/5.0")
+        .form(&[("action", "etartime"), ("conditionstr", condition.as_str())])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await
+        .context("解析 bjbus 实时到站失败")?;
+
+    Ok(parse_bus_trips(&eta_resp))
 }
 
 fn home_dir() -> PathBuf {
@@ -1103,6 +1428,7 @@ pub(crate) fn make_script(
     day: NaiveDate,
     calendar_text: &str,
     weather_text: &str,
+    commute_text: &str,
     mail_text: &str,
     todo_text: &str,
 ) -> String {
@@ -1119,7 +1445,7 @@ pub(crate) fn make_script(
     ));
     let mut prefix = vec![intro.clone()];
     let mut prefix_len = intro.chars().count();
-    for extra in [mail_text, todo_text] {
+    for extra in [commute_text, mail_text, todo_text] {
         let spoken = spoken_numbers(extra).trim().to_string();
         let spoken_len = spoken.chars().count();
         if !spoken.is_empty() && prefix_len + spoken_len + 1 <= MAX_SCRIPT_CHARS {
@@ -1333,12 +1659,22 @@ async fn run_prepare(cfg: &Config, day: NaiveDate, preview: bool) -> Result<Stri
         let now = beijing_now();
         let deadline = now
             .date_naive()
-            .and_hms_opt(PLAYBACK_HOUR, 0, 0)
+            .and_hms_opt(PLAYBACK_HOUR, PLAYBACK_MINUTE, 0)
             .unwrap()
             .and_local_timezone(beijing_offset())
             .single()
             .unwrap();
-        let fetch_deadline = deadline - chrono::Duration::minutes(3);
+        let fetch_deadline = now
+            .date_naive()
+            .and_hms_opt(
+                PREPARE_FETCH_DEADLINE_HOUR,
+                PREPARE_FETCH_DEADLINE_MINUTE,
+                0,
+            )
+            .unwrap()
+            .and_local_timezone(beijing_offset())
+            .single()
+            .unwrap();
 
         let calendar_text = match fetch_calendar(&date).await {
             Ok(v) => v,
@@ -1347,13 +1683,20 @@ async fn run_prepare(cfg: &Config, day: NaiveDate, preview: bool) -> Result<Stri
                 String::new()
             }
         };
-        let (weather_text, music_name) = match fetch_weather(&date).await {
-            Ok(v) => v,
+        let (weather_text, music_name, commute_advice) = match fetch_weather(&date).await {
+            Ok(w) => {
+                let advice = recommend_commute(&w);
+                (w.text, w.music, Some(advice))
+            }
             Err(e) => {
                 tracing::warn!(%e, %date, "weather 查询失败");
-                (String::new(), DEFAULT_MUSIC)
+                (String::new(), DEFAULT_MUSIC, None)
             }
         };
+        let commute_text = commute_advice
+            .as_ref()
+            .map(|a| a.morning_text.as_str())
+            .unwrap_or("");
         let mail_text = match fetch_unread_mail().await {
             Ok(v) => v,
             Err(e) => {
@@ -1388,6 +1731,7 @@ async fn run_prepare(cfg: &Config, day: NaiveDate, preview: bool) -> Result<Stri
             day,
             &calendar_text,
             &weather_text,
+            commute_text,
             &mail_text,
             &todo_text,
         );
@@ -1424,6 +1768,10 @@ async fn run_prepare(cfg: &Config, day: NaiveDate, preview: bool) -> Result<Stri
         record["status"] = json!("ready");
         record["text"] = json!(text);
         record["intro_music"] = json!(used_music);
+        if let Some(advice) = &commute_advice {
+            record["commute_mode"] = json!(advice.mode.as_str());
+            record["commute_reason"] = json!(advice.reason);
+        }
         record["prepared_at"] = json!(finished.to_rfc3339());
         save_json(&state.join(format!("{date}{suffix}.json")), &record)?;
         Ok(text)
@@ -1514,6 +1862,101 @@ async fn run_play(cfg: &Config, day: NaiveDate) -> Result<()> {
     }
 }
 
+fn read_saved_commute_mode(state: &Path, date: &str) -> Option<CommuteMode> {
+    let bytes = fs::read(state.join(format!("{date}.json"))).ok()?;
+    let record: Value = serde_json::from_slice(&bytes).ok()?;
+    record
+        .get("commute_mode")
+        .and_then(Value::as_str)
+        .and_then(CommuteMode::from_str)
+}
+
+async fn run_commute_remind(cfg: &Config, day: NaiveDate, preview: bool) -> Result<String> {
+    let state = cfg.data_dir.join("news-broadcast");
+    let _lock = lock_state(&state, preview)?;
+    let date = day.format("%Y-%m-%d").to_string();
+    let commute_path = state.join(format!("{date}-commute.json"));
+
+    if !preview && commute_path.exists() {
+        let prev: Value = serde_json::from_slice(&fs::read(&commute_path)?)?;
+        if matches!(
+            prev.get("status").and_then(Value::as_str),
+            Some("sending" | "done" | "queued" | "skipped" | "uncertain")
+        ) {
+            return Ok(prev
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string());
+        }
+    }
+
+    if !preview {
+        let mode = match read_saved_commute_mode(&state, &date) {
+            Some(mode) => Some(mode),
+            None => match fetch_weather(&date).await {
+                Ok(weather) => Some(recommend_commute(&weather).mode),
+                Err(error) => {
+                    tracing::warn!(%error, %date, "09:15 出行提醒查询天气失败，跳过播报");
+                    None
+                }
+            },
+        };
+        if mode != Some(CommuteMode::Bus) {
+            let record = json!({
+                "date": date,
+                "status": "skipped",
+                "commute_mode": mode.map(CommuteMode::as_str),
+                "checked_at": beijing_now().to_rfc3339(),
+            });
+            save_json(&commute_path, &record)?;
+            return Ok(String::new());
+        }
+    }
+
+    let trips = match fetch_bus_26_arrivals().await {
+        Ok(trips) => trips,
+        Err(error) => {
+            tracing::warn!(%error, %date, "查询 26 路实时到站失败，使用兜底提示");
+            Vec::new()
+        }
+    };
+    let text = spoken_numbers(&format_bus_reminder(beijing_now(), &trips));
+    if preview {
+        return Ok(text);
+    }
+
+    let mut record = json!({
+        "date": date,
+        "status": "sending",
+        "commute_mode": CommuteMode::Bus.as_str(),
+        "text": text,
+        "started_at": beijing_now().to_rfc3339(),
+    });
+    save_json(&commute_path, &record)?;
+
+    match crate::speech::speak_news(cfg, &text).await {
+        Ok(crate::speech::Delivery::Queued(id)) => {
+            record["status"] = json!("queued");
+            record["inbox_id"] = json!(id);
+            save_json(&commute_path, &record)?;
+            Ok(text)
+        }
+        Ok(crate::speech::Delivery::Played) => {
+            record["status"] = json!("done");
+            record["finished_at"] = json!(beijing_now().to_rfc3339());
+            save_json(&commute_path, &record)?;
+            Ok(text)
+        }
+        Err(error) => {
+            record["status"] = json!("uncertain");
+            record["error"] = json!(error.to_string());
+            save_json(&commute_path, &record)?;
+            Err(error)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1550,9 +1993,15 @@ mod tests {
             ("07:09:59", None),
             ("07:10:00", Some(Job::Prepare)),
             ("07:59:59", Some(Job::Prepare)),
-            ("08:00:00", Some(Job::Play)),
-            ("08:00:04", Some(Job::Play)),
-            ("08:00:05", None),
+            ("08:00:00", None),
+            ("08:14:59", None),
+            ("08:15:00", Some(Job::Play)),
+            ("08:15:04", Some(Job::Play)),
+            ("08:15:05", None),
+            ("09:14:59", None),
+            ("09:15:00", Some(Job::CommuteRemind)),
+            ("09:15:04", Some(Job::CommuteRemind)),
+            ("09:15:05", None),
         ] {
             let timestamp =
                 DateTime::parse_from_rfc3339(&format!("2026-11-23T{time}+08:00")).unwrap();
@@ -1600,7 +2049,7 @@ mod tests {
         let page = r#"<a href="/geek/click?d=2026-11-23&amp;c=ai&amp;i=0">昨日稿</a><a href="/geek/click?d=2026-11-24&amp;c=tech&amp;i=0">技术今日稿</a>"#;
         let data = decode_news(page, "2026-11-24").unwrap();
         let day = NaiveDate::from_ymd_opt(2026, 11, 24).unwrap();
-        let text = make_script(Some(&data), day, "", "", "", "");
+        let text = make_script(Some(&data), day, "", "", "", "", "");
         assert!(text.contains("技术雷达。技术今日稿。"));
         assert!(!text.contains("昨日稿"));
         assert!(!text.contains("AI 前沿"));
@@ -1762,11 +2211,13 @@ mod tests {
             day,
             "农历十月廿八。",
             "北京今天有阵雪，最低-1度，最高4度。",
+            "今天有降雪，推荐坐26路公交车，9点15分我会查询实时到站并提醒你出门。",
             "你有2封未读邮件，主题是：账单通知；周报确认。",
             "今天有1项待办：买药。",
         );
         assert!(text.contains("今天是二零二六年十二月六日，星期日。"));
         assert!(text.contains("最低负一度，最高四度。"));
+        assert!(text.contains("推荐坐二十六路公交车，九点十五分"));
         assert!(text.contains("你有二封未读邮件，主题是：账单通知；周报确认。"));
         assert!(text.contains("今天有一项待办：买药。"));
         assert!(text.contains("AI 前沿。AI 头条。"));
@@ -1775,6 +2226,7 @@ mod tests {
         let no_news = make_script(
             None,
             day,
+            "",
             "",
             "",
             "你有1封未读邮件，主题是：账单通知。",
@@ -1792,5 +2244,132 @@ mod tests {
             spoken_numbers("-1.5度，增长12.5%"),
             "负一点五度，增长百分之十二点五"
         );
+    }
+
+    #[test]
+    fn recommend_commute_picks_bike_or_bus_by_weather() {
+        let mild = WeatherReport {
+            text: String::new(),
+            music: DEFAULT_MUSIC,
+            code: 0,
+            low_c: 12,
+            high_c: 22,
+            gust_kmh: 15.0,
+            snowfall_cm: 0.0,
+        };
+        let bike = recommend_commute(&mild);
+        assert_eq!(bike.mode, CommuteMode::Bike);
+        assert!(bike.morning_text.contains("骑自行车"));
+
+        for (case, report) in [
+            (
+                "rain",
+                WeatherReport {
+                    code: 61,
+                    ..mild.clone()
+                },
+            ),
+            (
+                "snow",
+                WeatherReport {
+                    code: 71,
+                    snowfall_cm: 1.0,
+                    ..mild.clone()
+                },
+            ),
+            (
+                "fog",
+                WeatherReport {
+                    code: 45,
+                    ..mild.clone()
+                },
+            ),
+            (
+                "wind",
+                WeatherReport {
+                    gust_kmh: 36.0,
+                    ..mild.clone()
+                },
+            ),
+            (
+                "cold",
+                WeatherReport {
+                    low_c: 0,
+                    high_c: 8,
+                    ..mild.clone()
+                },
+            ),
+            (
+                "hot",
+                WeatherReport {
+                    high_c: 36,
+                    ..mild.clone()
+                },
+            ),
+        ] {
+            let advice = recommend_commute(&report);
+            assert_eq!(advice.mode, CommuteMode::Bus, "case={case}");
+            assert!(advice.morning_text.contains("26路公交车"), "case={case}");
+            assert!(advice.morning_text.contains("9点15分"), "case={case}");
+        }
+    }
+
+    #[test]
+    fn parse_and_format_bus_26_reminder_picks_departure_closest_to_0930() {
+        let raw = json!({
+            "data": [{
+                "datas": {
+                    "trip": [
+                        {"eta": 360, "stationLeft": 2, "distance": 900},
+                        {"eta": 1080, "stationLeft": 5, "distance": 2600},
+                        {"eta": 1680, "stationLeft": 8, "distance": 4200}
+                    ]
+                }
+            }]
+        });
+        let trips = parse_bus_trips(&raw);
+        assert_eq!(trips.len(), 3);
+
+        // At 09:15:
+        // - 360s (6m) -> 09:21, uncatchable (< 10m walk)
+        // - 1080s (18m) -> 09:33, leave 09:23 (7m from 09:30)
+        // - 1680s (28m) -> 09:43, leave 09:33 (3m from 09:30) -> best!
+        let now = DateTime::parse_from_rfc3339("2026-12-16T09:15:00+08:00").unwrap();
+        let text = format_bus_reminder(now, &trips);
+        assert!(text.contains("预计9点43分到达三义庙站"));
+        assert!(text.contains("距离还有8站"));
+        assert!(text.contains("建议9点33分出门"));
+
+        // Only uncatchable bus
+        let tight = format_bus_reminder(now, &trips[..1]);
+        assert!(tight.contains("最近一班预计6分钟后到达三义庙站"));
+        assert!(tight.contains("来不及赶上"));
+
+        // Empty fallback
+        let empty = format_bus_reminder(now, &[]);
+        assert!(empty.contains("暂时未查到26路开往二里庄方向到三义庙站的实时到站时间"));
+    }
+
+    #[tokio::test]
+    async fn commute_remind_skips_when_today_recommends_bike() -> Result<()> {
+        let dir = Path::new("target").join(format!("mr-li-commute-skip-{}", uuid::Uuid::new_v4()));
+        let state = dir.join("news-broadcast");
+        let date = "2026-12-16";
+        save_json(
+            &state.join(format!("{date}.json")),
+            &json!({"date": date, "status": "done", "commute_mode": "bike"}),
+        )?;
+        let mut cfg = Config::fixture();
+        cfg.data_dir = dir.clone();
+
+        let text =
+            run_commute_remind(&cfg, NaiveDate::from_ymd_opt(2026, 12, 16).unwrap(), false).await?;
+        assert!(text.is_empty());
+        let commute: Value =
+            serde_json::from_slice(&fs::read(state.join(format!("{date}-commute.json")))?)?;
+        assert_eq!(commute["status"], "skipped");
+        assert_eq!(commute["commute_mode"], "bike");
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

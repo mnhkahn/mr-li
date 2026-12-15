@@ -557,7 +557,18 @@ impl KindleState {
             "curtain_open" => Ok("已执行：开窗帘".into()),
             "curtain_close" => Ok("已执行：关窗帘".into()),
             "curtain_stop" => Ok("已执行：窗帘停止".into()),
-            "projector_on" => Ok("已执行：投影仪开机".into()),
+            "projector_on" => {
+                if let Some(s) = slots.iter_mut().find(|s| s.id == "projector_on") {
+                    s.active = !s.active;
+                    s.status_text = if s.active {
+                        "已开机".into()
+                    } else {
+                        "已关闭".into()
+                    };
+                    return Ok(format!("投影仪：{}", s.status_text));
+                }
+                anyhow::bail!("未找到投影仪槽位")
+            }
             "lamp_mode" => Ok("已执行：切换台灯模式".into()),
             "tencent_video" => Ok("已执行：打开腾讯视频".into()),
             "purifier" => {
@@ -952,14 +963,22 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
         &[],
         true,
     );
-    let projector_st = find_device(
+    let projector_st = tencent_st.or(find_device(
         states,
         ov.projector.as_deref(),
-        &["button", "media_player", "remote", "switch", "script"],
-        &["投影开机", "投影", "极米", "xgimi", "projector"],
+        &["media_player", "button", "remote", "switch", "script"],
+        &[
+            "统一控制",
+            "极米投影应用",
+            "投影开机",
+            "投影",
+            "极米",
+            "xgimi",
+            "projector",
+        ],
         &["基础遥控", "状态"],
         false,
-    );
+    ));
     let purifier_st = find_device(
         states,
         ov.purifier.as_deref(),
@@ -1032,7 +1051,7 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
         toggle_slot("light", "灯光", "已开启", light_st),
         momentary_slot("lamp_mode", "台灯模式", lamp_mode_st),
         toggle_slot("purifier", "空气净化器", "运行中", purifier_st),
-        momentary_slot("projector_on", "投影仪开机", projector_st),
+        toggle_slot("projector_on", "投影仪", "已开机", projector_st),
         momentary_slot("tencent_video", "腾讯视频", tencent_st),
         toggle_slot("fan", "电扇", "运行中", fan_st),
         momentary_slot("curtain_open", "开窗帘", curtain_st),
@@ -1145,13 +1164,9 @@ fn service_for_slot(
             };
             Ok((svc, "已执行："))
         }
-        "projector_on" => {
-            let svc = match domain {
-                "button" => "button.press".to_string(),
-                d => format!("{d}.turn_on"),
-            };
-            Ok((svc, "已执行："))
-        }
+        "projector_on" if domain == "button" => Ok(("button.press".into(), "已执行：")),
+        "projector_on" if currently_on => Ok((format!("{domain}.turn_off"), "已关闭：")),
+        "projector_on" => Ok((format!("{domain}.turn_on"), "已开启：")),
         "lamp_mode" => {
             let svc = match domain {
                 "script" | "scene" => format!("{domain}.turn_on"),
@@ -1213,10 +1228,10 @@ fn default_placeholder_slots() -> Vec<TileSlot> {
         },
         TileSlot {
             id: "projector_on".into(),
-            title: "投影仪开机".into(),
-            status_text: "".into(),
+            title: "投影仪".into(),
+            status_text: "已关闭".into(),
             active: false,
-            momentary: true,
+            momentary: false,
             placeholder: true,
             clickable: true,
             entity_id: None,
@@ -2410,7 +2425,7 @@ mod tests {
                     .momentary
             );
             assert!(
-                slots
+                !slots
                     .iter()
                     .find(|s| s.id == "projector_on")
                     .unwrap()
@@ -2547,7 +2562,7 @@ mod tests {
                 .unwrap()
                 .entity_id
                 .as_deref(),
-            Some("media_player.xgimi_projector")
+            Some("media_player.ji_mi_unified")
         );
         assert_eq!(
             resolved
@@ -2631,6 +2646,18 @@ mod tests {
                 .unwrap()
                 .0,
             "cover.close_cover"
+        );
+        assert_eq!(
+            service_for_slot("projector_on", "media_player.ji_mi_unified", false)
+                .unwrap()
+                .0,
+            "media_player.turn_on"
+        );
+        assert_eq!(
+            service_for_slot("projector_on", "media_player.ji_mi_unified", true)
+                .unwrap()
+                .0,
+            "media_player.turn_off"
         );
         assert_eq!(
             service_for_slot("light", "light.living_main", true)

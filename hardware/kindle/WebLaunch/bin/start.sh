@@ -65,15 +65,30 @@ if [ -f "$APP_DIR/bin/helper.sh" ]; then
     sh "$APP_DIR/bin/helper.sh" </dev/null >/dev/null 2>&1 &
 fi
 
+# Force frontlight completely off (lipc + warm light + sysfs fallback for older PW/Voyage)
+turn_off_frontlight() {
+    lipc-set-prop com.lab126.powerd alsEnabled 0 2>/dev/null || true
+    lipc-set-prop com.lab126.powerd flIntensity 0 2>/dev/null || true
+    lipc-set-prop com.lab126.powerd warmth 0 2>/dev/null || true
+    for _bl in /sys/class/backlight/*/brightness /sys/devices/system/fl_tps6116x/fl_tps6116x0/fl_intensity; do
+        if [ -w "$_bl" ]; then
+            echo 0 > "$_bl" 2>/dev/null || true
+        fi
+    done
+}
+
 # Delay appmgrd start slightly so KUAL finishes closing first (prevents immediate exit race)
 (
     sleep 1
-    lipc-set-prop com.lab126.powerd flIntensity 0 2>/dev/null || true
+    turn_off_frontlight
     lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null || true
     lipc-set-prop com.lab126.appmgrd stop "$APP_ID" 2>/dev/null || true
     sleep 1
     OUT=$(lipc-set-prop com.lab126.appmgrd start "app://$APP_ID" 2>&1)
     echo "START_OUT=$OUT" >> "$LOG" 2>&1
+    # Re-apply after app launch in case powerd/pillow restores saved brightness
+    sleep 3
+    turn_off_frontlight
 ) </dev/null >/dev/null 2>&1 &
 
 exit 0

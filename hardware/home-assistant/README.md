@@ -97,6 +97,7 @@ auto-deploy 每分钟从 GitHub 提交自动同步本目录里**已安装**的�
 Mr-li 保留原来的 `ha_devices`、`ha_commands`、`ha_control` 三个工具：动态发现统一实体、
 读取它的 `source_list` / `apps` 和可用命令，再通过 `ha_control` 调用。无需替换 Mr-li
 二进制或新增一套 ESP32 MCP。HA 面板的开机、关机、APP 快捷键和音量键也可指向此实体。
+Kindle 的“投影仪”卡片也绑定此实体，按 HA 实时状态在一次点击中切换蓝牙开机或 Wi-Fi 关机。
 
 例如 Mr-li 的 `ha_control` 参数（entity_id 使用实际发现的值）：
 

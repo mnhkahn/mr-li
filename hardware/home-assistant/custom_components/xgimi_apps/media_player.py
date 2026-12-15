@@ -72,6 +72,7 @@ class ProjectorControl(CoordinatorEntity, MediaPlayerEntity):
             raise HomeAssistantError('Configure the BLE wake script in XGIMI Apps options')
         self.coordinator.note_wake()
         await self.hass.services.async_call('script', self.wake_script.split('.', 1)[1], {}, blocking=True)
+        await self.coordinator.async_request_refresh()
 
     async def remote_call(self, service, **data):
         if not self.remote:
@@ -80,6 +81,7 @@ class ProjectorControl(CoordinatorEntity, MediaPlayerEntity):
 
     async def async_turn_off(self):
         await self.remote_call('turn_off')
+        await self.coordinator.async_request_refresh()
 
     async def async_media_play(self):
         await self.remote_call('send_command', command=['ok'])

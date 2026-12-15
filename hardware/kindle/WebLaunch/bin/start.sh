@@ -65,6 +65,11 @@ if [ -f "$APP_DIR/bin/helper.sh" ]; then
     sh "$APP_DIR/bin/helper.sh" </dev/null >/dev/null 2>&1 &
 fi
 
+# Start overnight deep-sleep manager (00:00-08:00 Beijing time) detached from KUAL
+if [ -f "$APP_DIR/bin/night_sleep.sh" ]; then
+    sh "$APP_DIR/bin/night_sleep.sh" </dev/null >/dev/null 2>&1 &
+fi
+
 # Force frontlight completely off (lipc + warm light + sysfs fallback for older PW/Voyage)
 turn_off_frontlight() {
     lipc-set-prop com.lab126.powerd alsEnabled 0 2>/dev/null || true
@@ -81,6 +86,7 @@ turn_off_frontlight() {
 (
     sleep 1
     turn_off_frontlight
+    lipc-set-prop com.lab126.btfd BTenable 0 2>/dev/null || true
     lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null || true
     lipc-set-prop com.lab126.appmgrd stop "$APP_ID" 2>/dev/null || true
     sleep 1

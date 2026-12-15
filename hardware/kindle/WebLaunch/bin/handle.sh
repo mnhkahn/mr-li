@@ -8,6 +8,10 @@ case "$REQ_LINE" in
     printf 'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' "$LEN" "$BODY"
     (
       sleep 1
+      if [ -f /tmp/mrli_sleep.pid ]; then
+        kill "$(cat /tmp/mrli_sleep.pid 2>/dev/null)" 2>/dev/null || true
+        rm -f /tmp/mrli_sleep.pid
+      fi
       lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null || true
       lipc-set-prop com.lab126.winmgr orientationLock U 2>/dev/null || true
       lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home 2>/dev/null || true

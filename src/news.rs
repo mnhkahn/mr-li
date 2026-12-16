@@ -44,6 +44,12 @@ const WEATHER_URL: &str = "https://api.open-meteo.com/v1/forecast";
 const TODO_MAX_LEAD_DAYS: i64 = 7;
 const TODO_LEAD_BASE_DAYS: i64 = 90;
 const MAIL_MAX_SUBJECTS: usize = 2;
+const MAIL_SUBJECT_MAX_CHARS: usize = 24;
+const MAIL_SUMMARY_MAX_CHARS: usize = 40;
+const MAIL_BODY_PROMPT_CHARS: usize = 600;
+const MAIL_SUMMARIZE_SYSTEM_PROMPT: &str = "你是早间语音播报助手。根据下面这封邮件的发件人、主题和正文，用一句自然简短的中文概括核心内容（如为外文请直接翻译并用中文概括），适合语音朗读，不超过35个字。只输出概括后的中文句子，不要引号、序号、前缀或解释。";
+const OPENROUTER_CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
+const MAIL_TRANSLATE_TIMEOUT: Duration = Duration::from_secs(18);
 const TODO_MAX_ITEMS: usize = 3;
 const MAX_SCRIPT_CHARS: usize = 500;
 const CHINESE_DIGITS: [char; 10] = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
@@ -1019,28 +1025,372 @@ pub(crate) fn extract_mail_messages(data: &Value) -> Vec<&Value> {
     out
 }
 
-pub(crate) fn format_unread_mail(messages: &[&Value]) -> String {
-    let unread: Vec<&Value> = messages
-        .iter()
-        .copied()
-        .filter(|m| m.get("unread").and_then(Value::as_bool) == Some(true))
-        .collect();
-    if unread.is_empty() {
-        return String::new();
+fn normalize_mail_subject(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    strip_mail_prefixes(&collapsed).trim().to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MailEntry {
+    pub account: Option<String>,
+    pub uid: Option<String>,
+    pub from: String,
+    pub subject: String,
+    pub snippet: String,
+}
+
+fn value_as_id_string(value: Option<&Value>) -> Option<String> {
+    let v = value?;
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
     }
-    let mut subjects = Vec::new();
-    for msg in &unread {
-        if let Some(raw) = msg.get("subject").and_then(Value::as_str) {
-            let subject = clean_spoken(raw, 24, true);
-            if !subject.is_empty() && !subjects.contains(&subject) {
-                subjects.push(subject);
-                if subjects.len() >= MAIL_MAX_SUBJECTS {
-                    break;
+    if let Some(i) = v.as_i64() {
+        return Some(i.to_string());
+    }
+    if let Some(u) = v.as_u64() {
+        return Some(u.to_string());
+    }
+    None
+}
+
+fn extract_mail_from(msg: &Value) -> String {
+    if let Some(s) = msg.get("from").and_then(Value::as_str) {
+        return clean_spoken(s, 40, false);
+    }
+    if let Some(obj) = msg.get("from").and_then(Value::as_object) {
+        let name = obj.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        let addr = obj
+            .get("address")
+            .or_else(|| obj.get("email"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !name.is_empty() {
+            return clean_spoken(name, 40, false);
+        }
+        if !addr.is_empty() {
+            return clean_spoken(addr, 40, false);
+        }
+    }
+    String::new()
+}
+
+pub(crate) fn extract_mail_body(data: &Value) -> String {
+    let target = data.get("message").unwrap_or(data);
+    for key in ["text", "plain", "body", "content", "snippet", "preview"] {
+        if let Some(raw) = target.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let text = if trimmed.contains('<') && trimmed.contains('>') {
+                    strip_tags(trimmed)
+                } else {
+                    trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+                };
+                if !text.is_empty() {
+                    return text.chars().take(MAIL_BODY_PROMPT_CHARS).collect();
                 }
             }
         }
     }
+    if let Some(html) = target.get("html").and_then(Value::as_str) {
+        let text = strip_tags(html);
+        if !text.is_empty() {
+            return text.chars().take(MAIL_BODY_PROMPT_CHARS).collect();
+        }
+    }
+    String::new()
+}
+
+pub(crate) fn extract_unread_mail_entries(data: &Value) -> (usize, Vec<MailEntry>) {
+    let mut pairs: Vec<(Option<String>, &Value)> = Vec::new();
+    if let Some(arr) = data.as_array() {
+        pairs.extend(arr.iter().filter(|v| v.is_object()).map(|v| (None, v)));
+    } else {
+        let root_account = data
+            .get("account")
+            .or_else(|| data.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if let Some(arr) = data.get("messages").and_then(Value::as_array) {
+            pairs.extend(
+                arr.iter()
+                    .filter(|v| v.is_object())
+                    .map(|v| (root_account.clone(), v)),
+            );
+        }
+        for container in ["results", "accounts"] {
+            if let Some(items) = data.get(container).and_then(Value::as_array) {
+                for item in items {
+                    let acc = item
+                        .get("account")
+                        .or_else(|| item.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    if let Some(arr) = item.get("messages").and_then(Value::as_array) {
+                        pairs.extend(
+                            arr.iter()
+                                .filter(|v| v.is_object())
+                                .map(|v| (acc.clone(), v)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let unread: Vec<(Option<String>, &Value)> = pairs
+        .into_iter()
+        .filter(|(_, m)| m.get("unread").and_then(Value::as_bool) == Some(true))
+        .collect();
     let count = unread.len();
+    if count == 0 {
+        return (0, Vec::new());
+    }
+
+    let mut entries: Vec<MailEntry> = Vec::new();
+    let mut seen_subjects = HashSet::new();
+    for (parent_acc, msg) in unread {
+        let subject = msg
+            .get("subject")
+            .and_then(Value::as_str)
+            .map(normalize_mail_subject)
+            .unwrap_or_default();
+        let uid = value_as_id_string(msg.get("uid").or_else(|| msg.get("id")));
+        let dedup_key = if !subject.is_empty() {
+            subject.clone()
+        } else if let Some(ref id) = uid {
+            format!("id:{id}")
+        } else {
+            continue;
+        };
+        if !seen_subjects.insert(dedup_key) {
+            continue;
+        }
+        let account = msg
+            .get("account")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or(parent_acc);
+        entries.push(MailEntry {
+            account,
+            uid,
+            from: extract_mail_from(msg),
+            subject,
+            snippet: extract_mail_body(msg),
+        });
+        if entries.len() >= MAIL_MAX_SUBJECTS {
+            break;
+        }
+    }
+    (count, entries)
+}
+
+pub(crate) fn sanitize_mail_summary(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_string();
+    while let (Some(start), Some(end)) = (s.find("<think>"), s.find("</think>")) {
+        if end > start {
+            s.replace_range(start..end + "</think>".len(), "");
+        } else {
+            break;
+        }
+    }
+    let line = s
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?
+        .trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | '“' | '”' | '「' | '」' | '《' | '》' | '`')
+        });
+    let line = line
+        .strip_prefix("总结：")
+        .or_else(|| line.strip_prefix("总结:"))
+        .or_else(|| line.strip_prefix("摘要："))
+        .or_else(|| line.strip_prefix("摘要:"))
+        .or_else(|| line.strip_prefix("概括："))
+        .or_else(|| line.strip_prefix("概括:"))
+        .or_else(|| line.strip_prefix("翻译："))
+        .or_else(|| line.strip_prefix("翻译:"))
+        .or_else(|| line.strip_prefix("中文："))
+        .or_else(|| line.strip_prefix("中文:"))
+        .unwrap_or(line)
+        .trim()
+        .trim_end_matches(['。', '.', '!', '！']);
+    let cleaned = clean_spoken(line, MAIL_SUMMARY_MAX_CHARS, true);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+async fn call_chat_completion(
+    url: &str,
+    bearer_token: Option<&str>,
+    model: &str,
+    user_prompt: &str,
+    no_proxy: bool,
+) -> Result<String> {
+    let mut builder = reqwest::Client::builder().timeout(MAIL_TRANSLATE_TIMEOUT);
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build()?;
+    let mut req = client.post(url).json(&json!({
+        "model": model,
+        "temperature": 0,
+        "max_tokens": 96,
+        "messages": [
+            {"role": "system", "content": MAIL_SUMMARIZE_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt}
+        ]
+    }));
+    if let Some(token) = bearer_token {
+        req = req.bearer_auth(token);
+    }
+    let body: Value = req.send().await?.error_for_status()?.json().await?;
+    let content = body
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .context("总结模型响应缺少 content")?;
+    sanitize_mail_summary(content).context("总结模型返回为空")
+}
+
+async fn summarize_via_opencode(cfg: &Config, user_prompt: &str) -> Result<String> {
+    let oc = crate::opencode::OpenCode::new(std::sync::Arc::new(cfg.clone()))?;
+    let sid = tokio::time::timeout(MAIL_TRANSLATE_TIMEOUT, oc.create(None))
+        .await
+        .context("OpenCode 创建邮件总结会话超时")??;
+    let prompt = format!("{MAIL_SUMMARIZE_SYSTEM_PROMPT}\n\n{user_prompt}");
+    let reply = tokio::time::timeout(
+        Duration::from_secs(25),
+        oc.prompt_with_files(&sid, &prompt, None, &[]),
+    )
+    .await;
+    let _ = oc.delete(&format!("/api/session/{sid}")).await;
+    let text = reply.context("OpenCode 总结邮件超时")??;
+    sanitize_mail_summary(&text).context("OpenCode 邮件总结返回为空")
+}
+
+async fn fetch_mail_body(entry: &MailEntry, is_local: bool) -> String {
+    let Some(uid) = entry.uid.as_deref() else {
+        return entry.snippet.clone();
+    };
+    let result = if is_local {
+        run_cyeam(&["mail", "local", "read", uid], Duration::from_secs(15)).await
+    } else if let Some(account) = entry.account.as_deref() {
+        run_cyeam(&["mail", "read", account, uid], Duration::from_secs(15)).await
+    } else {
+        return entry.snippet.clone();
+    };
+    match result {
+        Ok(data) => {
+            let body = extract_mail_body(&data);
+            if body.is_empty() {
+                entry.snippet.clone()
+            } else {
+                body
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, subject = %entry.subject, "读取邮件正文失败，改用主题/摘要");
+            entry.snippet.clone()
+        }
+    }
+}
+
+fn build_mail_summary_prompt(entry: &MailEntry, body: &str) -> String {
+    let mut parts = Vec::new();
+    if !entry.from.is_empty() {
+        parts.push(format!("发件人：{}", entry.from));
+    }
+    if !entry.subject.is_empty() {
+        parts.push(format!("主题：{}", entry.subject));
+    }
+    if !body.is_empty() {
+        parts.push(format!("正文：{body}"));
+    }
+    parts.join("\n")
+}
+
+async fn summarize_mail_entry(cfg: &Config, entry: &MailEntry, body: &str) -> String {
+    let user_prompt = build_mail_summary_prompt(entry, body);
+    let fallback = clean_spoken(&entry.subject, MAIL_SUBJECT_MAX_CHARS, true);
+    if user_prompt.is_empty() {
+        return fallback;
+    }
+
+    let api_key = cfg.openrouter_api_key.trim();
+    if !api_key.is_empty() {
+        match call_chat_completion(
+            OPENROUTER_CHAT_URL,
+            Some(api_key),
+            crate::agent::openrouter::MODEL,
+            &user_prompt,
+            false,
+        )
+        .await
+        {
+            Ok(summary) => return summary,
+            Err(error) => {
+                tracing::warn!(%error, subject = %entry.subject, "OpenRouter 总结邮件失败，尝试备用模型");
+            }
+        }
+    }
+
+    if let Ok(local_url) = std::env::var("MR_LI_LOCAL_ROUTER_URL") {
+        let local_url = local_url.trim();
+        if !local_url.is_empty() {
+            match call_chat_completion(local_url, None, "qwen2.5-0.5b", &user_prompt, true).await {
+                Ok(summary) => return summary,
+                Err(error) => {
+                    tracing::warn!(%error, subject = %entry.subject, "本地模型总结邮件失败，尝试 OpenCode");
+                }
+            }
+        }
+    }
+
+    match summarize_via_opencode(cfg, &user_prompt).await {
+        Ok(summary) => summary,
+        Err(error) => {
+            tracing::warn!(%error, subject = %entry.subject, "模型总结邮件失败，回退主题播报");
+            fallback
+        }
+    }
+}
+
+pub(crate) fn format_mail_summaries(count: usize, summaries: &[String]) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    if summaries.is_empty() {
+        return format!("你有{count}封未读邮件。");
+    }
+    if count == 1 {
+        return format!("你有1封未读邮件：{}。", summaries[0]);
+    }
+    if count <= summaries.len() {
+        return format!("你有{count}封未读邮件：{}。", summaries.join("；"));
+    }
+    format!(
+        "你有{count}封未读邮件，最新{}封：{}。",
+        summaries.len(),
+        summaries.join("；")
+    )
+}
+
+fn format_unread_mail_from_parts(count: usize, subjects: &[String]) -> String {
+    if count == 0 {
+        return String::new();
+    }
     if subjects.is_empty() {
         return format!("你有{count}封未读邮件。");
     }
@@ -1057,15 +1407,51 @@ pub(crate) fn format_unread_mail(messages: &[&Value]) -> String {
     )
 }
 
-async fn fetch_unread_mail() -> Result<String> {
+pub(crate) fn format_unread_mail(messages: &[&Value]) -> String {
+    let unread: Vec<&Value> = messages
+        .iter()
+        .copied()
+        .filter(|m| m.get("unread").and_then(Value::as_bool) == Some(true))
+        .collect();
+    let count = unread.len();
+    if count == 0 {
+        return String::new();
+    }
+    let mut subjects = Vec::new();
+    for msg in &unread {
+        if let Some(raw) = msg.get("subject").and_then(Value::as_str) {
+            let subject = clean_spoken(raw, MAIL_SUBJECT_MAX_CHARS, true);
+            if !subject.is_empty() && !subjects.contains(&subject) {
+                subjects.push(subject);
+                if subjects.len() >= MAIL_MAX_SUBJECTS {
+                    break;
+                }
+            }
+        }
+    }
+    format_unread_mail_from_parts(count, &subjects)
+}
+
+async fn fetch_unread_mail(cfg: &Config) -> Result<String> {
     let all_cmd = ["mail", "list", "--all", "--limit", "20"];
     let local_cmd = ["mail", "local", "list", "--limit", "20"];
     let mut last_error = anyhow!("无法读取未读邮件");
-    for cmd in [&all_cmd[..], &local_cmd[..]] {
+    for (cmd, is_local) in [(&all_cmd[..], false), (&local_cmd[..], true)] {
         match run_cyeam(cmd, Duration::from_secs(20)).await {
             Ok(data) => {
-                let messages = extract_mail_messages(&data);
-                return Ok(format_unread_mail(&messages));
+                let (count, entries) = extract_unread_mail_entries(&data);
+                if count == 0 {
+                    return Ok(String::new());
+                }
+                let mut summaries = Vec::with_capacity(entries.len());
+                for entry in &entries {
+                    let body = fetch_mail_body(entry, is_local).await;
+                    let summary = summarize_mail_entry(cfg, entry, &body).await;
+                    if !summary.is_empty() && !summaries.contains(&summary) {
+                        summaries.push(summary);
+                    }
+                }
+                return Ok(format_mail_summaries(count, &summaries));
             }
             Err(error) => last_error = error,
         }
@@ -1697,7 +2083,7 @@ async fn run_prepare(cfg: &Config, day: NaiveDate, preview: bool) -> Result<Stri
             .as_ref()
             .map(|a| a.morning_text.as_str())
             .unwrap_or("");
-        let mail_text = match fetch_unread_mail().await {
+        let mail_text = match fetch_unread_mail(cfg).await {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(%e, %date, "unread_mail 查询失败");
@@ -2199,6 +2585,51 @@ mod tests {
         assert_eq!(
             format_unread_mail(&extract_mail_messages(&multi)),
             "你有3封未读邮件，最新2封是：航班变更提醒；账单通知。"
+        );
+    }
+
+    #[test]
+    fn mail_entry_extraction_body_and_summary_sanitization() {
+        let multi = json!({
+            "accounts": [
+                {
+                    "account": "gmail",
+                    "messages": [
+                        {"uid": 101, "from": "GitHub <noreply@github.com>", "subject": "Re: Your invoice is ready", "unread": true},
+                        {"uid": 102, "from": "News", "subject": "已读", "unread": false}
+                    ]
+                },
+                {
+                    "account": "icloud",
+                    "messages": [
+                        {"id": "abc", "from": {"name": "招商银行"}, "subject": "账单通知", "unread": true, "body": "<p>本期账单 <b>3200元</b>，请按时还款。</p>"}
+                    ]
+                }
+            ]
+        });
+        let (count, entries) = extract_unread_mail_entries(&multi);
+        assert_eq!(count, 2);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].account.as_deref(), Some("gmail"));
+        assert_eq!(entries[0].uid.as_deref(), Some("101"));
+        assert_eq!(entries[0].subject, "Your invoice is ready");
+        assert_eq!(entries[1].account.as_deref(), Some("icloud"));
+        assert_eq!(entries[1].uid.as_deref(), Some("abc"));
+        assert_eq!(entries[1].from, "招商银行");
+        assert_eq!(entries[1].snippet, "本期账单 3200元，请按时还款。");
+
+        assert_eq!(
+            sanitize_mail_summary("<think>reasoning</think>\n「GitHub 账单已出，请查收。」"),
+            Some("GitHub 账单已出，请查收".to_string())
+        );
+        assert_eq!(
+            sanitize_mail_summary("总结：招商银行提醒本期账单3200元"),
+            Some("招商银行提醒本期账单3200元".to_string())
+        );
+        assert_eq!(sanitize_mail_summary("   "), None);
+        assert_eq!(
+            format_mail_summaries(2, &["GitHub 账单已出".into(), "招行账单3200元".into()]),
+            "你有2封未读邮件：GitHub 账单已出；招行账单3200元。"
         );
     }
 

@@ -151,6 +151,9 @@ async fn main() -> Result<()> {
     ) {
         return news::command(&cfg, &mode).await;
     }
+    if mode == "welcome-preview" {
+        return welcome::command(&cfg, &mode).await;
+    }
     if mode == "speak" || mode == "speak-news" {
         let text = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
         let delivery = if mode == "speak-news" {

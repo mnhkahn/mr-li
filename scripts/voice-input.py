@@ -84,6 +84,7 @@ def local_recognizer(root, sherpa):
     return sherpa.OfflineRecognizer.from_sense_voice(
         model=str(root / "asr/model.int8.onnx"),
         tokens=str(root / "asr/tokens.txt"),
+        language=os.environ.get("MR_LI_VOICE_LANGUAGE", "zh"),
         num_threads=2, use_itn=True,
     )
 

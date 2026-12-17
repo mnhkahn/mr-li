@@ -145,10 +145,7 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    if matches!(
-        mode.as_str(),
-        "news-preview" | "news-prepare" | "news-play" | "commute-preview" | "commute-remind"
-    ) {
+    if matches!(mode.as_str(), "news-preview" | "news-prepare" | "news-play") {
         return news::command(&cfg, &mode).await;
     }
     if mode == "welcome-preview" {

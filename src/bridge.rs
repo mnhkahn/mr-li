@@ -884,7 +884,7 @@ impl Bridge {
                 let words: Vec<_> = args.split_whitespace().collect();
                 match words.as_slice() {
                     [] | ["list"] => Ok(format!(
-                        "Mac mini 定时任务：早间新闻播报（ID：news，每天北京时间 07:10 准备，08:15 播放；若推荐坐公交，09:15 播报 26 路出门提醒）\n{}\n阅读灯（每天北京时间 22:00 点亮，勿扰时关闭）\n{}\n\n当前聊天的定时任务：坐姿监测（ID：posture，每 10 分钟图文汇总）\n{}\n/cron run posture 立即检测一次",
+                        "Mac mini 定时任务：早间新闻播报（ID：news，每天北京时间 07:10 准备，08:15 播放）\n{}\n阅读灯（每天北京时间 22:00 点亮，勿扰时关闭）\n{}\n\n当前聊天的定时任务：坐姿监测（ID：posture，每 10 分钟图文汇总）\n{}\n/cron run posture 立即检测一次",
                         crate::news::status(&self.cfg),
                         if self.cfg.home_assistant.is_some() {
                             "通过 Home Assistant 控制"

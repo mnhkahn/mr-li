@@ -318,7 +318,20 @@ async fn capture_answer(cfg: &Config, question: &str) -> Result<String> {
         .await
         .context("等待麦克风回答超时")??
     {
-        Event::Text { text } if !text.trim().is_empty() => Ok(text),
+        Event::Text { text } if !text.trim().is_empty() => {
+            if goodbye(&text) {
+                let _ = tokio::time::timeout(
+                    ESP32_PROMPT_TIMEOUT,
+                    speech::speak_progress(cfg, "好的，再见。"),
+                )
+                .await;
+                anyhow::bail!(
+                    "用户已主动结束对话（{}），请立即停止提问并结束当前任务，不要再调用 teacher_ask_user_question。",
+                    text.trim()
+                );
+            }
+            Ok(text)
+        }
         Event::Text { .. } | Event::CaptureEnd => anyhow::bail!("没听到清楚的回答"),
         Event::CaptureError { message } => anyhow::bail!("{message}"),
         _ => anyhow::bail!("麦克风返回了意外的回答状态"),
@@ -326,10 +339,48 @@ async fn capture_answer(cfg: &Config, question: &str) -> Result<String> {
 }
 
 fn goodbye(text: &str) -> bool {
-    matches!(
-        text.trim_matches(|c: char| c.is_whitespace() || "，。！？,.!?".contains(c)),
-        "结束对话" | "再见" | "停止对话"
-    )
+    let trimmed = text.trim_matches(|c: char| c.is_whitespace() || "，。！？,.!?、～~".contains(c));
+    if matches!(
+        trimmed,
+        "结束对话"
+            | "再见"
+            | "停止对话"
+            | "退下"
+            | "退下吧"
+            | "下去吧"
+            | "没事了"
+            | "不用了"
+            | "算了"
+            | "取消"
+            | "闭嘴"
+            | "别说了"
+            | "别问了"
+            | "拜拜"
+            | "好的再见"
+            | "行了"
+            | "好了"
+    ) {
+        return true;
+    }
+    if trimmed.chars().count() <= 8 {
+        return [
+            "退下",
+            "下去吧",
+            "结束对话",
+            "停止对话",
+            "别问了",
+            "别说了",
+            "闭嘴",
+            "再见",
+            "拜拜",
+            "不用了",
+            "没事了",
+            "算了",
+        ]
+        .iter()
+        .any(|kw| trimmed.contains(kw));
+    }
+    false
 }
 
 fn expects_follow_up(reply: &str) -> bool {
@@ -880,5 +931,31 @@ resume(False, '好的，再见。')
         store.save_incoming(&origin.id, &json!({}))?;
         assert_eq!(store.voice_origins()?.len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn goodbye_matches_dismiss_phrases() {
+        for phrase in [
+            "退下",
+            "退下吧。",
+            "李老师，退下吧",
+            "别问了",
+            "好了，不用了",
+            "不用了",
+            "算了",
+            "闭嘴",
+            "再见",
+            "结束对话",
+        ] {
+            assert!(goodbye(phrase), "expected goodbye for {phrase}");
+        }
+        for normal in [
+            "帮我查一下退票政策",
+            "明天几点出发",
+            "明天不用带伞了吧？",
+            "退下之后帮我把客厅灯关掉并放首歌",
+        ] {
+            assert!(!goodbye(normal), "unexpected goodbye for {normal}");
+        }
     }
 }

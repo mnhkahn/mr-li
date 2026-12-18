@@ -603,9 +603,17 @@ pub fn render(r: &Reply, store: &Store, key: &str, token: &str) -> Result<Output
     }
     for task in &r.media {
         let p = media(store, key, task)?;
+        let mut content = p["content"].clone();
+        // 微信上传的附件没有飞书 key，投递时要靠这个引用。
+        if let Some(wechat) = p.get("wechat") {
+            content["wechat"] = wechat.clone();
+            if let Some(file_name) = p.get("file_name") {
+                content["file_name"] = file_name.clone();
+            }
+        }
         packets.push(Packet {
             kind: p["msg_type"].as_str().unwrap().into(),
-            content: p["content"].clone(),
+            content,
             token: String::new(),
         });
     }

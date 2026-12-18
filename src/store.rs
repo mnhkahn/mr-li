@@ -77,6 +77,7 @@ impl Store {
           CREATE TABLE IF NOT EXISTS runtime_meta (key TEXT PRIMARY KEY,value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS memories (scope TEXT NOT NULL,label TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(scope,label));
           CREATE TABLE IF NOT EXISTS processing_reactions (job_id TEXT PRIMARY KEY,message_id TEXT NOT NULL,reaction_id TEXT NOT NULL,due INTEGER NOT NULL DEFAULT 0);
+          CREATE TABLE IF NOT EXISTS wechat_context (user_id TEXT PRIMARY KEY, context_token TEXT NOT NULL, updated INTEGER NOT NULL DEFAULT (unixepoch()));
           CREATE TABLE IF NOT EXISTS reminders (id TEXT PRIMARY KEY,scope TEXT NOT NULL,origin_key TEXT NOT NULL,due INTEGER NOT NULL,text TEXT NOT NULL,queued INTEGER NOT NULL DEFAULT 0);
           CREATE INDEX IF NOT EXISTS reminders_due ON reminders(due) WHERE queued=0;
           CREATE INDEX IF NOT EXISTS reminders_scope ON reminders(scope,due);
@@ -272,6 +273,50 @@ impl Store {
             )
             .optional()?;
         raw.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
+    }
+    /// 微信发消息必须带用户最近一条消息的 context_token；按用户保留最新值。
+    pub fn save_wechat_context(&self, user: &str, token: &str) -> Result<()> {
+        self.0.lock().unwrap().execute(
+            "INSERT INTO wechat_context(user_id,context_token) VALUES (?1,?2)
+             ON CONFLICT(user_id) DO UPDATE SET context_token=excluded.context_token, updated=unixepoch()",
+            params![user, token],
+        )?;
+        Ok(())
+    }
+    pub fn wechat_context(&self, user: &str) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT context_token FROM wechat_context WHERE user_id=?1",
+                [user],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    /// 最近一条由白名单用户在飞书私聊里发起的任务所在聊天，用于只在飞书能发的通知。
+    pub fn latest_feishu_chat(&self, allowed: &[String]) -> Result<Option<String>> {
+        let keys: Vec<String> = self
+            .0
+            .lock()
+            .unwrap()
+            .prepare(
+                "SELECT key FROM jobs WHERE key LIKE '%\"oc\\_%' ESCAPE '\\' AND status='done'
+                 ORDER BY created DESC LIMIT 200",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(keys
+            .iter()
+            .filter_map(|k| serde_json::from_str::<Vec<String>>(k).ok())
+            .find(|v| {
+                v.len() == 4
+                    && v[2].starts_with("oc_")
+                    && v[3].is_empty()
+                    && allowed.contains(&v[1])
+            })
+            .map(|v| v[2].clone()))
     }
     pub fn insert(&self, j: &Job) -> Result<bool> {
         let c = self.0.lock().unwrap();

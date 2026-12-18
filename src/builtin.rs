@@ -279,10 +279,16 @@ fn origin(bridge: &Bridge, token: &str) -> Result<Job> {
         .builtin_origin(token)?
         .context("工具上下文已失效，请使用本次请求的 request_token")?;
     let key: Vec<String> = serde_json::from_str(&j.key)?;
+    let wechat_user = crate::wechat::key_is_wechat(&j.key)
+        && bridge
+            .cfg
+            .wechat
+            .as_ref()
+            .is_some_and(|w| w.allowed.contains(&key[1]));
     ensure!(
         key.len() == 4
             && key[0] == bridge.cfg.workspace.to_string_lossy()
-            && bridge.cfg.allowed.contains(&key[1]),
+            && (bridge.cfg.allowed.contains(&key[1]) || wechat_user),
         "用户或工作目录无权限"
     );
     ensure!(
@@ -381,6 +387,11 @@ async fn call(bridge: &Bridge, name: &str, args: &Value) -> Result<Value> {
                             }
                         }
                     }
+                }
+                if notes.is_empty()
+                    && let Some(note) = media["note"].as_str().filter(|s| !s.is_empty())
+                {
+                    notes.push(note);
                 }
                 return Ok(
                     json!({"task_id":j.id,"execution":"completed","media_delivery":if state=="done" {"sent"} else {"pending"},"note":notes.join("\n"),"message":"图片或视频通过原命令的发送流程发到当前聊天；未向Agent提供画面，不得编造画面内容。"}),

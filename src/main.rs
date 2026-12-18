@@ -29,6 +29,7 @@ mod store;
 mod tablet;
 mod trace;
 mod voice;
+mod wechat;
 mod welcome;
 use anyhow::{Context, Result};
 use std::sync::Arc;
@@ -73,6 +74,10 @@ async fn main() -> Result<()> {
     }
     if mode == "reply-check" {
         return reply::check_stdio().await;
+    }
+    if mode == "wechat-login" {
+        // 只需要网络，不读 .env：登录结果要手动写进部署机的 .env。
+        return wechat::login_command().await;
     }
     if mode == "builtin-mcp" {
         return builtin::stdio().await;
@@ -271,10 +276,35 @@ async fn main() -> Result<()> {
             }
         }
     };
+    let wechat_loop = async {
+        if bridge.cfg.wechat.is_none() {
+            std::future::pending::<()>().await;
+        }
+        let mut notified = false;
+        loop {
+            let Err(e) = wechat::run(bridge.cfg.clone(), bridge.store.clone()).await else {
+                unreachable!("微信轮询循环只在出错时返回");
+            };
+            if wechat::is_expired(&e) {
+                tracing::error!(error=%e, "微信登录已失效，10 分钟后重试；请运行 mr-li wechat-login 重新扫码并更新 .env");
+                if !notified {
+                    notified = true;
+                    if let Err(n) = bridge.notify_wechat_expired().await {
+                        tracing::warn!(error=%n, "无法在飞书提醒微信登录失效");
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            } else {
+                tracing::warn!(error=%e, "微信通道异常，60 秒后重连");
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        }
+    };
     tokio::select! {
         r=builtin.serve()=>r?,
         _=builtin::maintain(&bridge.cfg, &oc)=>{},
         _=feishu_loop=>{},
+        _=wechat_loop=>{},
         r=bridge.clone().run()=>r?,
         _=news::maintain(&bridge.cfg)=>{},
         _=lamp::maintain(&bridge.cfg)=>{},

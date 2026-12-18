@@ -43,6 +43,27 @@ fn report_message(note: &str, images: &[(String, String)]) -> Value {
     }
     json!({"msg_type":"post","content":{"zh_cn":{"content":rows}}})
 }
+/// 飞书富文本 post 在微信只剩文字：标题 + 各行 text 标签，图片标签跳过。
+fn post_text(content: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(title) = content["zh_cn"]["title"].as_str().filter(|s| !s.is_empty()) {
+        lines.push(title.to_owned());
+    }
+    for row in content["zh_cn"]["content"].as_array().into_iter().flatten() {
+        let mut line = String::new();
+        for tag in row.as_array().into_iter().flatten() {
+            if tag["tag"] == "text"
+                && let Some(t) = tag["text"].as_str()
+            {
+                line.push_str(t);
+            }
+        }
+        if !line.trim().is_empty() {
+            lines.push(line);
+        }
+    }
+    crate::wechat::plain_text(&lines.join("\n"))
+}
 fn capture_time(at: u64) -> String {
     let seconds = (at + 8 * 3600) % 86400;
     format!("北京时间 {:02}:{:02}", seconds / 3600, seconds % 3600 / 60)
@@ -51,6 +72,9 @@ fn capture_time(at: u64) -> String {
 fn destination(j: &Job) -> Result<String> {
     let values: Vec<String> = serde_json::from_str(&j.key).context("会话标识无效")?;
     ensure!(values.len() == 4, "会话标识无效");
+    if values[2] == crate::wechat::CHAT {
+        return Ok(values[1].clone());
+    }
     // Group messages and scheduled reminders go directly to the chat.
     Ok(if !values[3].is_empty() || j.id.starts_with("reminder:") {
         values[2].clone()
@@ -83,8 +107,32 @@ pub fn split_text(text: &str, limit: usize) -> Vec<String> {
     result
 }
 impl Bridge {
+    fn wechat(&self) -> Result<&crate::wechat::Client> {
+        self.cfg
+            .wechat
+            .as_ref()
+            .map(|w| &w.client)
+            .context("微信通道未启用")
+    }
     async fn start_processing(&self, j: &Job) {
         if j.id.starts_with("builtin:") || crate::voice::is_job(j) {
+            return;
+        }
+        if crate::wechat::is_wechat(j) {
+            // 微信没有表情，用“对方正在输入”表示任务已开始。
+            let typing = async {
+                let to = destination(j)?;
+                let token = self
+                    .store
+                    .wechat_context(&to)?
+                    .context("微信会话上下文缺失")?;
+                self.wechat()?.send_typing(&to, &token).await
+            };
+            match tokio::time::timeout(Duration::from_secs(8), typing).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!(error=%e,"微信输入状态发送失败，继续任务"),
+                Err(_) => tracing::warn!("微信输入状态发送超时，继续任务"),
+            }
             return;
         }
         match tokio::time::timeout(
@@ -233,6 +281,14 @@ impl Bridge {
             let (_, note) = camera::reframe(&self.cfg).await?;
             return self.store.finish(&j.id, &note);
         }
+        if crate::wechat::is_wechat(j)
+            && matches!(
+                camera::Capture::parse(&j.text),
+                Ok(camera::Capture::Video(_))
+            )
+        {
+            anyhow::bail!("微信暂不支持发送视频，请用 /photo 拍照");
+        }
         let mut framing_note = None;
         let posture_check = camera::is_posture_check(&j.text);
         let mut media = if posture_check
@@ -297,15 +353,23 @@ impl Bridge {
             return Ok(());
         }
         let video = media.cover.is_some();
-        let key = self
-            .feishu
-            .upload_camera_media(&media.path, video, media.duration_ms)
-            .await?;
-        let payload = if let Some(cover) = &media.cover {
-            let image_key = self.feishu.upload_camera_media(cover, false, 0).await?;
-            json!({"msg_type":"media", "content":{"file_key":key,"image_key":image_key}})
+        let payload = if crate::wechat::is_wechat(j) {
+            let uploaded = self
+                .wechat()?
+                .upload_media(&media.path, &destination(j)?, crate::wechat::MEDIA_IMAGE)
+                .await?;
+            json!({"msg_type":"post", "content":{}, "note":note.as_deref().unwrap_or(""), "wechat":uploaded})
         } else {
-            image_message(&key, note.as_deref())
+            let key = self
+                .feishu
+                .upload_camera_media(&media.path, video, media.duration_ms)
+                .await?;
+            if let Some(cover) = &media.cover {
+                let image_key = self.feishu.upload_camera_media(cover, false, 0).await?;
+                json!({"msg_type":"media", "content":{"file_key":key,"image_key":image_key}})
+            } else {
+                image_message(&key, note.as_deref())
+            }
         };
         // Persist uploaded keys before attempting delivery; retries never recapture video.
         self.store.finish_output(&j.id, "camera_media", &payload)?;
@@ -318,20 +382,31 @@ impl Bridge {
         );
         let request = crate::files::parse(&j.text)?;
         let file = crate::files::prepare(&self.cfg, &request).await?;
-        let (kind, content) = if request.image {
-            let key = self.feishu.upload_image(&file).await?;
-            ("image", json!({"image_key":key}))
+        let mut payload = if crate::wechat::is_wechat(j) {
+            let media_type = if request.image {
+                crate::wechat::MEDIA_IMAGE
+            } else {
+                crate::wechat::MEDIA_FILE
+            };
+            let uploaded = self
+                .wechat()?
+                .upload_media(&file.path, &destination(j)?, media_type)
+                .await?;
+            json!({"msg_type": if request.image {"image"} else {"file"}, "content": {}, "wechat": uploaded})
         } else {
-            let key = self.feishu.upload_file(&file).await?;
-            ("file", json!({"file_key":key}))
+            let (kind, content) = if request.image {
+                let key = self.feishu.upload_image(&file).await?;
+                ("image", json!({"image_key":key}))
+            } else {
+                let key = self.feishu.upload_file(&file).await?;
+                ("file", json!({"file_key":key}))
+            };
+            json!({"msg_type":kind, "content":content})
         };
-        self.store.finish_output(
-            &j.id,
-            "file_attachment",
-            &json!({
-                "msg_type":kind, "content":content, "file_name":file.name, "size":file.size
-            }),
-        )?;
+        payload["file_name"] = json!(file.name);
+        payload["size"] = json!(file.size);
+        self.store
+            .finish_output(&j.id, "file_attachment", &payload)?;
         Ok(())
     }
     async fn record_posture(
@@ -381,14 +456,16 @@ impl Bridge {
     }
     async fn execute(&self, j: &Job) -> Result<()> {
         let exec_start = std::time::Instant::now();
-        let source = if crate::voice::is_job(j) {
+        let voice = crate::voice::is_job(j);
+        let wechat = crate::wechat::is_wechat(j);
+        let source = if voice {
             "voice"
+        } else if wechat {
+            crate::wechat::CHAT
         } else {
             "feishu"
         };
-        if crate::voice::is_job(j)
-            && let Some(args) = crate::music::voice_command(&j.text)
-        {
+        if voice && let Some(args) = crate::music::voice_command(&j.text) {
             let t_tool = std::time::Instant::now();
             let result = match self.music_command(&args).await {
                 Ok(result) => result,
@@ -686,8 +763,10 @@ impl Bridge {
             self.store.set_agent_session(&j.key, kind.id(), &sid)?;
             sid
         };
-        let files = if crate::voice::is_job(j) {
+        let files = if voice {
             Vec::new()
+        } else if wechat {
+            crate::wechat::incoming_images(&self.store, j).await?
         } else {
             self.feishu.incoming_images(&self.store, j).await?
         };
@@ -698,11 +777,12 @@ impl Bridge {
             j.text
         );
         let prompt = format!("{prompt}\n\n{memory}");
-        let voice = crate::voice::is_job(j);
         let prompt = if voice {
             format!(
                 "{prompt}\n\n[语音输入] 本次文字来自用户麦克风转写。用户要开关台灯或切换灯效时，通过 ha_devices 找到台灯，用 ha_commands 查询能力，再用 ha_control 调用 light.turn_on 或 light.turn_off。切换灯效使用实体 effect_list 中的名称。用适合朗读的简短中文纯文字回复，最多500字，不使用卡片或Markdown。执行多步任务时，可在工具调用前后用独立的 <voice-progress>简短进度</voice-progress> 报告正在执行的步骤、得到的结果或关键判断的简短摘要。每次最多32字，只报告可告诉用户的内容，不包含内部推理、敏感信息或原始工具输出。进度会即时尝试播报，最终回复单独自动播报，不要重复进度或调用teacher_speak。"
             )
+        } else if wechat {
+            format!("{prompt}\n\n{}", crate::wechat::INSTRUCTIONS)
         } else {
             format!("{prompt}\n\n{}", crate::reply::INSTRUCTIONS)
         };
@@ -1129,6 +1209,15 @@ impl Bridge {
                 tracing::warn!(error=%e,"更新取消卡片失败");
             }
             self.store.status(&j.id, "done")?;
+        } else if matches!(cmd, "/model" | "/models" | "/agent") && crate::wechat::is_wechat(j) {
+            self.store.finish(
+                &j.id,
+                &format!(
+                    "微信暂不支持切换卡片。当前 Agent：{}，模型：{}。需要切换请在飞书输入 /model。",
+                    self.selected_agent(&j.key)?.name(),
+                    self.selected_model(&j.key)?
+                ),
+            )?;
         } else if matches!(cmd, "/model" | "/models" | "/agent") {
             let token = uuid::Uuid::new_v4().simple().to_string();
             let available = self.runtime_choices().await;
@@ -1385,6 +1474,9 @@ impl Bridge {
             return Ok(());
         };
         self.agents.approve_pending(&sid).await?;
+        if crate::wechat::is_wechat(j) {
+            return Ok(());
+        }
         let list = self.agents.forms(&sid).await?;
         for p in list.as_array().context("OpenCode 待处理提问格式不兼容")? {
             if p["sessionID"] != sid {
@@ -1509,8 +1601,11 @@ impl Bridge {
             self.store
                 .finish_output(&j.id, "posture_report", &payload)?;
         }
+        let wechat = crate::wechat::is_wechat(j);
         for i in 0..payload["assets"].as_array().unwrap().len() {
-            if payload["assets"][i]["image_key"].is_string() {
+            if (wechat && payload["assets"][i]["wechat"].is_object())
+                || (!wechat && payload["assets"][i]["image_key"].is_string())
+            {
                 continue;
             }
             let asset = &payload["assets"][i];
@@ -1536,33 +1631,71 @@ impl Bridge {
                         &path,
                     )?;
             }
-            let key = self.feishu.upload_camera_media(&path, false, 0).await?;
-            payload["assets"][i]["image_key"] = json!(key);
+            if wechat {
+                let uploaded = self
+                    .wechat()?
+                    .upload_media(&path, &destination(j)?, crate::wechat::MEDIA_IMAGE)
+                    .await?;
+                payload["assets"][i]["wechat"] = json!(uploaded);
+            } else {
+                let key = self.feishu.upload_camera_media(&path, false, 0).await?;
+                payload["assets"][i]["image_key"] = json!(key);
+            }
             self.store
                 .finish_output(&j.id, "posture_report", &payload)?;
             // Keep the bridge heartbeat/control loop responsive between media uploads.
             return Ok(());
         }
-        let images: Vec<(String, String)> = payload["assets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|asset| {
-                Ok((
-                    asset["label"].as_str().context("图片说明缺失")?.into(),
-                    asset["image_key"]
-                        .as_str()
-                        .context("图片上传标识缺失")?
-                        .into(),
-                ))
-            })
-            .collect::<Result<_>>()?;
         let note = payload["note"].as_str().context("汇总文字缺失")?;
-        if images.is_empty() {
-            self.store.finish(&j.id, note)?;
+        if wechat {
+            let assets = payload["assets"].as_array().unwrap();
+            if assets.is_empty() {
+                self.store.finish(&j.id, note)?;
+            } else {
+                let mut packets = vec![crate::reply::Packet {
+                    kind: "text".into(),
+                    content: json!({"text": note}),
+                    token: String::new(),
+                }];
+                for asset in assets {
+                    let uploaded = asset
+                        .get("wechat")
+                        .filter(|v| v.is_object())
+                        .context("微信汇总图片上传信息缺失")?;
+                    packets.push(crate::reply::Packet {
+                        kind: "image".into(),
+                        content: json!({"wechat": uploaded}),
+                        token: String::new(),
+                    });
+                }
+                let out = crate::reply::Output {
+                    packets,
+                    fallback: note.into(),
+                };
+                self.store
+                    .finish_output(&j.id, "rich_reply", &serde_json::to_value(out)?)?;
+            }
         } else {
-            self.store
-                .finish_output(&j.id, "camera_media", &report_message(note, &images))?;
+            let images: Vec<(String, String)> = payload["assets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|asset| {
+                    Ok((
+                        asset["label"].as_str().context("图片说明缺失")?.into(),
+                        asset["image_key"]
+                            .as_str()
+                            .context("图片上传标识缺失")?
+                            .into(),
+                    ))
+                })
+                .collect::<Result<_>>()?;
+            if images.is_empty() {
+                self.store.finish(&j.id, note)?;
+            } else {
+                self.store
+                    .finish_output(&j.id, "camera_media", &report_message(note, &images))?;
+            }
         }
         for asset in payload["assets"].as_array().unwrap() {
             if (asset["kind"] == "posture" || asset["kind"] == "tablet-cloud")
@@ -1717,10 +1850,187 @@ impl Bridge {
         Ok(true)
     }
 
+    /// 微信投递：只有文字、图片、文件；飞书卡片类消息不应进入微信会话。
+    async fn deliver_wechat(&self, j: &Job, kind: &str) -> Result<()> {
+        if kind == "posture_report" {
+            return self.prepare_posture_report(j).await;
+        }
+        let client = self.wechat()?;
+        let to = destination(j)?;
+        let token = self
+            .store
+            .wechat_context(&to)?
+            .context("微信会话上下文缺失，请重新给机器人发一条消息")?;
+        match kind {
+            "text" => {
+                let parts = split_text(&crate::wechat::plain_text(&j.result), 4000);
+                if let Some(part) = parts.get(j.sent) {
+                    client.send_text(&to, &token, part).await?;
+                    self.store.sent(&j.id, j.sent + 1)?;
+                } else {
+                    self.store.status(&j.id, "done")?;
+                }
+            }
+            "rich_reply" => self.deliver_wechat_rich(j, client, &to, &token).await?,
+            "camera_media" | "file_attachment" => {
+                self.deliver_wechat_media(j, client, &to, &token).await?
+            }
+            other => {
+                tracing::warn!(kind=%other, job=%j.id, "微信不支持的消息类型，已跳过");
+                self.store.status(&j.id, "done")?;
+            }
+        }
+        Ok(())
+    }
+    async fn send_wechat_text_parts(
+        client: &crate::wechat::Client,
+        to: &str,
+        token: &str,
+        text: &str,
+    ) -> Result<()> {
+        let plain = crate::wechat::plain_text(text);
+        for part in split_text(&plain, 4000) {
+            client.send_text(to, token, &part).await?;
+        }
+        Ok(())
+    }
+    async fn deliver_wechat_rich(
+        &self,
+        j: &Job,
+        client: &crate::wechat::Client,
+        to: &str,
+        token: &str,
+    ) -> Result<()> {
+        let out: crate::reply::Output = serde_json::from_str(&j.result)?;
+        let Some(packet) = out.packets.get(j.sent) else {
+            self.store.status(&j.id, "done")?;
+            return Ok(());
+        };
+        match packet.kind.as_str() {
+            "text" => {
+                Self::send_wechat_text_parts(
+                    client,
+                    to,
+                    token,
+                    packet.content["text"].as_str().context("回复文字缺失")?,
+                )
+                .await?
+            }
+            "interactive" => {
+                // 卡片在微信显示不了；首条用正文兜底，其余（翻页等）静默跳过。
+                if j.sent == 0 && !out.fallback.trim().is_empty() {
+                    Self::send_wechat_text_parts(client, to, token, &out.fallback).await?;
+                }
+            }
+            "post" => {
+                if let Some(uploaded) = packet.content.get("wechat") {
+                    Self::send_wechat_uploaded(
+                        client,
+                        to,
+                        token,
+                        uploaded,
+                        packet.content["file_name"].as_str().unwrap_or(""),
+                    )
+                    .await?;
+                } else {
+                    Self::send_wechat_text_parts(client, to, token, &post_text(&packet.content))
+                        .await?;
+                }
+            }
+            "image" | "file" => {
+                if let Some(uploaded) = packet.content.get("wechat") {
+                    Self::send_wechat_uploaded(
+                        client,
+                        to,
+                        token,
+                        uploaded,
+                        packet.content["file_name"].as_str().unwrap_or(""),
+                    )
+                    .await?;
+                } else {
+                    client
+                        .send_text(to, token, "附件暂时无法在微信显示。")
+                        .await?;
+                }
+            }
+            "media" => {
+                client
+                    .send_text(to, token, "视频暂时无法在微信显示。")
+                    .await?
+            }
+            other => anyhow::bail!("未知富消息类型：{other}"),
+        }
+        self.store.sent(&j.id, j.sent + 1)?;
+        Ok(())
+    }
+    async fn deliver_wechat_media(
+        &self,
+        j: &Job,
+        client: &crate::wechat::Client,
+        to: &str,
+        token: &str,
+    ) -> Result<()> {
+        let payload: Value = serde_json::from_str(&j.result)?;
+        let note = payload["note"].as_str().unwrap_or("").trim();
+        if j.sent == 0 && !note.is_empty() {
+            Self::send_wechat_text_parts(client, to, token, note).await?;
+            return self.store.sent(&j.id, 1);
+        }
+        let uploaded = payload.get("wechat").context("附件缺少微信上传信息")?;
+        Self::send_wechat_uploaded(
+            client,
+            to,
+            token,
+            uploaded,
+            payload["file_name"].as_str().unwrap_or(""),
+        )
+        .await?;
+        self.store.status(&j.id, "done")
+    }
+    async fn send_wechat_uploaded(
+        client: &crate::wechat::Client,
+        to: &str,
+        token: &str,
+        uploaded: &Value,
+        file_name: &str,
+    ) -> Result<()> {
+        let uploaded: crate::wechat::Uploaded = serde_json::from_value(uploaded.clone())?;
+        if uploaded.media_type == crate::wechat::MEDIA_FILE {
+            client.send_file(to, token, &uploaded, file_name).await
+        } else {
+            client.send_image(to, token, &uploaded).await
+        }
+    }
+    /// 微信登录失效在微信里看不到，只能到飞书提醒。
+    pub async fn notify_wechat_expired(&self) -> Result<()> {
+        let chat = self
+            .store
+            .latest_feishu_chat(&self.cfg.allowed)?
+            .context("没有可用的飞书私聊")?;
+        self.feishu
+            .reply(
+                &chat,
+                "微信登录已失效，机器人已停止接收微信消息。请在开发机运行 mr-li wechat-login 重新扫码，更新 .env 的 WECHAT_BOT_TOKEN / WECHAT_BASE_URL 后重启桥接。",
+                &uuid::Uuid::new_v4().to_string(),
+                false,
+            )
+            .await
+    }
+
     async fn deliver(&self) -> Result<()> {
         // One durable result per tick; failed sends remain in the outbox for retry.
         if let Some(j) = self.store.jobs("replying")?.first() {
             let kind = self.store.output_kind(&j.id)?;
+            if crate::wechat::is_wechat(j) {
+                if let Err(e) = self.deliver_wechat(j, &kind).await {
+                    if crate::wechat::is_expired(&e) {
+                        tracing::error!(error=%e, "微信登录已失效，待发消息将在重新登录后重试");
+                    }
+                    self.store.retry_delivery(&j.id)?;
+                    return Err(e);
+                }
+                return Ok(());
+            }
             if kind == "rich_reply" {
                 return self.deliver_rich_reply(j).await;
             }
@@ -3706,5 +4016,168 @@ mod tests {
         let parts = chunks(&s);
         assert!(parts.iter().all(|p| p.len() <= 6000));
         assert_eq!(parts.concat(), s);
+    }
+    #[test]
+    fn wechat_destination_always_targets_user_even_for_reminders() -> Result<()> {
+        let mut j = Job {
+            id: "wechat:42".into(),
+            message_id: "wx_owner".into(),
+            key: json!(["workspace", "wx_owner", "wechat", ""]).to_string(),
+            text: "hi".into(),
+            result: String::new(),
+            sent: 0,
+        };
+        assert_eq!(destination(&j)?, "wx_owner");
+        j.id = "reminder:r1".into();
+        j.message_id = String::new();
+        assert_eq!(destination(&j)?, "wx_owner");
+        Ok(())
+    }
+    #[test]
+    fn post_text_extracts_title_and_lines_for_wechat() {
+        let post = json!({
+            "zh_cn": {
+                "title": "**日报**",
+                "content": [
+                    [{"tag": "text", "text": "第一行"}, {"tag": "img", "image_key": "img_1"}],
+                    [{"tag": "text", "text": "- 第二行"}]
+                ]
+            }
+        });
+        assert_eq!(post_text(&post), "日报\n第一行\n• 第二行");
+    }
+    #[tokio::test]
+    async fn wechat_delivery_sends_multi_packet_rich_reply_camera_media_and_reminders() -> Result<()>
+    {
+        use axum::{Json, Router, routing::post};
+        use std::sync::Mutex;
+
+        let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sent_s = sent.clone();
+        let app = Router::new().route(
+            "/ilink/bot/sendmessage",
+            post(move |Json(body): Json<Value>| {
+                let sent = sent_s.clone();
+                async move {
+                    sent.lock().unwrap().push(body);
+                    Json(json!({"ret": 0}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+
+        let mut cfg = Config::fixture();
+        cfg.wechat = Some(crate::config::WechatSettings {
+            allowed: vec!["wx_owner".into()],
+            client: crate::wechat::Client::new_for_test(&base, &format!("{base}/c2c"), "tok")?,
+        });
+        let cfg = Arc::new(cfg);
+        let store = Arc::new(Store::open(std::path::Path::new(":memory:"))?);
+        store.save_wechat_context("wx_owner", "ctx_1")?;
+        let b = Bridge {
+            tablet: None,
+            agents: Arc::new(AgentHub::new(cfg.clone())?),
+            feishu: Arc::new(Feishu::new(cfg.clone())?),
+            cfg: cfg.clone(),
+            store: store.clone(),
+        };
+        let key = crate::wechat::job_key(&cfg, "wx_owner");
+
+        // 1. Multi-packet rich_reply: text + image + file must all be delivered before "done".
+        let img = crate::wechat::Uploaded {
+            file_key: "fk1".into(),
+            download_param: "dp1".into(),
+            aes_key_hex: "00112233445566778899aabbccddeeff".into(),
+            file_size: 10,
+            ciphertext_size: 16,
+            media_type: crate::wechat::MEDIA_IMAGE,
+        };
+        let file = crate::wechat::Uploaded {
+            file_key: "fk2".into(),
+            download_param: "dp2".into(),
+            aes_key_hex: "ffeeddccbbaa99887766554433221100".into(),
+            file_size: 20,
+            ciphertext_size: 32,
+            media_type: crate::wechat::MEDIA_FILE,
+        };
+        let rich_job = Job {
+            id: "wechat:rich1".into(),
+            key: key.clone(),
+            message_id: "wx_owner".into(),
+            text: "报告".into(),
+            result: String::new(),
+            sent: 0,
+        };
+        store.insert(&rich_job)?;
+        store.finish_output(
+            &rich_job.id,
+            "rich_reply",
+            &serde_json::to_value(crate::reply::Output {
+                packets: vec![
+                    crate::reply::Packet {
+                        kind: "text".into(),
+                        content: json!({"text": "**汇总**"}),
+                        token: String::new(),
+                    },
+                    crate::reply::Packet {
+                        kind: "image".into(),
+                        content: json!({"wechat": img}),
+                        token: String::new(),
+                    },
+                    crate::reply::Packet {
+                        kind: "file".into(),
+                        content: json!({"wechat": file, "file_name": "report.pdf"}),
+                        token: String::new(),
+                    },
+                ],
+                fallback: "汇总".into(),
+            })?,
+        )?;
+        for _ in 0..4 {
+            b.deliver().await?;
+        }
+        assert!(store.jobs("replying")?.is_empty());
+        {
+            let msgs = sent.lock().unwrap();
+            assert_eq!(msgs.len(), 3);
+            assert_eq!(msgs[0]["msg"]["item_list"][0]["text_item"]["text"], "汇总");
+            assert_eq!(msgs[1]["msg"]["item_list"][0]["type"], 2);
+            assert_eq!(msgs[2]["msg"]["item_list"][0]["type"], 4);
+            assert_eq!(
+                msgs[2]["msg"]["item_list"][0]["file_item"]["file_name"],
+                "report.pdf"
+            );
+        }
+
+        // 2. Reminder job delivers to wx_owner (values[1]), not "wechat" (values[2]).
+        let reminder = Job {
+            id: "reminder:r1".into(),
+            key,
+            message_id: String::new(),
+            text: "喝水".into(),
+            result: String::new(),
+            sent: 0,
+        };
+        store.insert(&reminder)?;
+        store.finish(&reminder.id, "提醒：喝水")?;
+        for _ in 0..2 {
+            b.deliver().await?;
+        }
+        assert!(store.jobs("replying")?.is_empty());
+        {
+            let msgs = sent.lock().unwrap();
+            assert_eq!(msgs.len(), 4);
+            assert_eq!(msgs[3]["msg"]["to_user_id"], "wx_owner");
+            assert_eq!(
+                msgs[3]["msg"]["item_list"][0]["text_item"]["text"],
+                "提醒：喝水"
+            );
+        }
+
+        server.abort();
+        Ok(())
     }
 }

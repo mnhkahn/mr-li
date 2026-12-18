@@ -28,6 +28,9 @@ futures-util = "0.3"
 fs2 = "0.4"
 prost = "0.14"
 rand = "0.9"
+# 微信 iLink CDN 媒体用 AES-128-ECB(PKCS7) 加解密，上传前要报 MD5。
+aes = "0.8"
+md-5 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rusqlite = { version = "0.37", features = ["bundled"] }

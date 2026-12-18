@@ -112,6 +112,7 @@ fn ffmpeg_command(cfg: &Config) -> Command {
         .stderr(Stdio::null());
     for key in [
         "FEISHU_APP_SECRET",
+        "WECHAT_BOT_TOKEN",
         "OPENCODE_SERVER_PASSWORD",
         "HTTP_PROXY",
         "HTTPS_PROXY",

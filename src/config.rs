@@ -6,6 +6,8 @@ pub struct Config {
     pub music_media_dir: String,
     pub desk_lamp_entity: String,
     pub home_assistant: Option<crate::home_assistant::Settings>,
+    /// 配置了 WECHAT_BOT_TOKEN 才启用；缺失时桥接只跑飞书和本地服务。
+    pub wechat: Option<WechatSettings>,
     pub tablet_listen: String,
     pub tablet_public_url: String,
     pub app_id: String,
@@ -51,6 +53,32 @@ pub struct Config {
     pub posture_voice: String,
     pub posture_audio_device: String,
     pub voice: crate::voice::Settings,
+}
+#[derive(Clone)]
+pub struct WechatSettings {
+    pub allowed: Vec<String>,
+    pub client: crate::wechat::Client,
+}
+impl WechatSettings {
+    pub fn from_settings(get: impl Fn(&str, &str) -> String) -> Result<Option<Self>> {
+        let token = get("WECHAT_BOT_TOKEN", "");
+        let token = token.trim();
+        if token.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            allowed: get("WECHAT_ALLOWED_USER_IDS", "")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            client: crate::wechat::Client::new(
+                &get("WECHAT_BASE_URL", crate::wechat::DEFAULT_BASE_URL),
+                token,
+            )?,
+        }))
+    }
 }
 impl Config {
     pub fn load(enrollment: bool) -> Result<Self> {
@@ -126,6 +154,7 @@ impl Config {
             ),
             voice: crate::voice::Settings::from_settings(get),
             home_assistant: crate::home_assistant::Settings::from_settings(get, &env_path)?,
+            wechat: WechatSettings::from_settings(get)?,
             tablet_listen: get("MR_LI_TABLET_LISTEN", "127.0.0.1:8787"),
             tablet_public_url: get("MR_LI_TABLET_PUBLIC_URL", ""),
             app_id: get("FEISHU_APP_ID", "cli_aa9b39cf2f789eef"),
@@ -236,6 +265,7 @@ impl Config {
         Self {
             voice: crate::voice::Settings::from_settings(|_, d| d.into()),
             home_assistant: None,
+            wechat: None,
             music_storefront: crate::music::DEFAULT_STOREFRONT.into(),
             music_media_dir: String::new(),
             desk_lamp_entity: String::new(),

@@ -17,6 +17,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 const STRIPPED_ENV_KEYS: &[&str] = &[
     "XIAOLI_HA_TOKEN",
     "FEISHU_APP_SECRET",
+    "WECHAT_BOT_TOKEN",
     "OPENCODE_SERVER_PASSWORD",
     "OPENROUTER_API_KEY",
     "CLINE_API_KEY",

@@ -309,7 +309,11 @@ pub async fn analyze(cfg: &Config, image: &Path) -> Result<Observation> {
     if !cfg.pose_roi.is_empty() {
         cmd.arg("--roi").arg(&cfg.pose_roi);
     }
-    for key in ["FEISHU_APP_SECRET", "OPENCODE_SERVER_PASSWORD"] {
+    for key in [
+        "FEISHU_APP_SECRET",
+        "WECHAT_BOT_TOKEN",
+        "OPENCODE_SERVER_PASSWORD",
+    ] {
         cmd.env_remove(key);
     }
     let mut child = cmd

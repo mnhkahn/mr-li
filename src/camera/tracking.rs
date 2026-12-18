@@ -103,6 +103,7 @@ async fn locate(cfg: &Config, detector: &Path, image: &Path) -> Result<Detection
             .arg("--detector")
             .arg(detector)
             .env_remove("FEISHU_APP_SECRET")
+            .env_remove("WECHAT_BOT_TOKEN")
             .env_remove("OPENCODE_SERVER_PASSWORD")
             .kill_on_drop(true)
             .stdin(Stdio::null())

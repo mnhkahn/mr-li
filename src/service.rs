@@ -28,7 +28,9 @@ pub fn opencode(cfg: &Config) -> Result<()> {
     .env("OPENCODE_SERVER_PASSWORD", &cfg.password)
     .env("OPENCODE_SERVER_USERNAME", &cfg.username)
     .env_remove("FEISHU_APP_SECRET")
-    .env_remove("FEISHU_ALLOWED_OPEN_IDS");
+    .env_remove("FEISHU_ALLOWED_OPEN_IDS")
+    .env_remove("WECHAT_BOT_TOKEN")
+    .env_remove("WECHAT_ALLOWED_USER_IDS");
     configure_network(&mut cmd, cfg.direct_network);
     Err(cmd.exec()).context("无法启动 OpenCode")
 }

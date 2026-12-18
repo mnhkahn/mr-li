@@ -647,6 +647,7 @@ async fn run_shell_command(workspace: &Path, command: &str) -> String {
     }
     for secret in [
         "FEISHU_APP_SECRET",
+        "WECHAT_BOT_TOKEN",
         "OPENCODE_SERVER_PASSWORD",
         "XIAOLI_HA_TOKEN",
         "OPENROUTER_API_KEY",

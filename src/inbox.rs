@@ -1,10 +1,19 @@
 use crate::{config::Config, models, speech};
 use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Timelike, Utc};
 use rusqlite::{Connection, params};
 use serde::Deserialize;
-use std::{path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+const APPLE_EPOCH_OFFSET_SECS: i64 = 978_307_200;
+const DND_TRIGGER_SCHEDULE: &str = "DNDModeConfigurationScheduleTrigger";
+const DND_ENABLED: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
     Open,
     Sleep,
@@ -29,6 +38,7 @@ impl Focus {
 
 #[derive(Deserialize)]
 struct Assertions {
+    #[serde(default)]
     data: Vec<AssertionStore>,
 }
 
@@ -37,6 +47,8 @@ struct Assertions {
 struct AssertionStore {
     #[serde(default)]
     store_assertion_records: Vec<Assertion>,
+    #[serde(default)]
+    store_invalidation_records: Vec<InvalidationRecord>,
 }
 
 #[derive(Deserialize)]
@@ -51,36 +63,258 @@ struct AssertionDetails {
     assertion_details_mode_identifier: String,
 }
 
-fn decode_focus(bytes: &[u8]) -> Result<Focus> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InvalidationRecord {
+    #[serde(default)]
+    invalidation_assertion: Option<InvalidationAssertion>,
+    #[serde(default)]
+    invalidation_date_timestamp: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InvalidationAssertion {
+    #[serde(default)]
+    assertion_details: Option<AssertionDetails>,
+}
+
+#[derive(Deserialize)]
+struct ModeConfigurations {
+    #[serde(default)]
+    data: Vec<ModeConfigurationStore>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModeConfigurationStore {
+    #[serde(default)]
+    mode_configurations: HashMap<String, ModeConfiguration>,
+}
+
+#[derive(Deserialize)]
+struct ModeConfiguration {
+    #[serde(default)]
+    triggers: Option<ModeTriggers>,
+}
+
+#[derive(Deserialize)]
+struct ModeTriggers {
+    #[serde(default)]
+    triggers: Vec<ModeTrigger>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModeTrigger {
+    #[serde(default)]
+    class: String,
+    #[serde(default)]
+    enabled_setting: u8,
+    #[serde(default)]
+    time_period_start_time_hour: Option<u32>,
+    #[serde(default)]
+    time_period_start_time_minute: Option<u32>,
+    #[serde(default)]
+    time_period_end_time_hour: Option<u32>,
+    #[serde(default)]
+    time_period_end_time_minute: Option<u32>,
+    #[serde(default)]
+    time_period_weekdays: Option<u8>,
+}
+
+fn focus_for_mode(mode: &str) -> Focus {
+    match mode {
+        "com.apple.sleep.sleep-mode" => Focus::Sleep,
+        "com.apple.donotdisturb.mode.default" => Focus::DoNotDisturb,
+        _ => Focus::Open,
+    }
+}
+
+fn merge_focus(a: Focus, b: Focus) -> Focus {
+    match (a, b) {
+        (Focus::Sleep, _) | (_, Focus::Sleep) => Focus::Sleep,
+        (Focus::DoNotDisturb, _) | (_, Focus::DoNotDisturb) => Focus::DoNotDisturb,
+        (Focus::Unavailable, _) | (_, Focus::Unavailable) => Focus::Unavailable,
+        (Focus::Open, Focus::Open) => Focus::Open,
+    }
+}
+
+fn decode_assertions(bytes: &[u8]) -> Result<(Focus, Vec<(String, i64)>)> {
     let state: Assertions = serde_json::from_slice(bytes)?;
     let mut focus = Focus::Open;
-    for record in state
-        .data
-        .into_iter()
-        .flat_map(|data| data.store_assertion_records)
-    {
-        match record
-            .assertion_details
-            .assertion_details_mode_identifier
-            .as_str()
-        {
-            "com.apple.sleep.sleep-mode" => return Ok(Focus::Sleep),
-            "com.apple.donotdisturb.mode.default" => focus = Focus::DoNotDisturb,
-            _ => {}
+    let mut invalidations = Vec::new();
+    for store in state.data {
+        for record in store.store_assertion_records {
+            focus = merge_focus(
+                focus,
+                focus_for_mode(
+                    record
+                        .assertion_details
+                        .assertion_details_mode_identifier
+                        .as_str(),
+                ),
+            );
+        }
+        for inv in store.store_invalidation_records {
+            if let (Some(ts), Some(details)) = (
+                inv.invalidation_date_timestamp,
+                inv.invalidation_assertion.and_then(|a| a.assertion_details),
+            ) && ts.is_finite()
+            {
+                let unix = ts.trunc() as i64 + APPLE_EPOCH_OFFSET_SECS;
+                invalidations.push((details.assertion_details_mode_identifier, unix));
+            }
+        }
+    }
+    Ok((focus, invalidations))
+}
+
+fn weekday_enabled(mask: u8, date: NaiveDate) -> bool {
+    let bit = 1u8 << date.weekday().num_days_from_monday();
+    mask & bit != 0
+}
+
+fn local_at(
+    date: NaiveDate,
+    hour: u32,
+    minute: u32,
+    offset: FixedOffset,
+) -> Option<DateTime<FixedOffset>> {
+    date.and_hms_opt(hour, minute, 0)?
+        .and_local_timezone(offset)
+        .single()
+}
+
+fn active_schedule_window(
+    trigger: &ModeTrigger,
+    now: DateTime<FixedOffset>,
+) -> Option<(DateTime<FixedOffset>, DateTime<FixedOffset>)> {
+    if trigger.class != DND_TRIGGER_SCHEDULE || trigger.enabled_setting != DND_ENABLED {
+        return None;
+    }
+    let sh = trigger.time_period_start_time_hour?;
+    let sm = trigger.time_period_start_time_minute?;
+    let eh = trigger.time_period_end_time_hour?;
+    let em = trigger.time_period_end_time_minute?;
+    if sh >= 24 || sm >= 60 || eh >= 24 || em >= 60 {
+        return None;
+    }
+    let weekdays = trigger.time_period_weekdays.unwrap_or(0x7f);
+    let start_mins = sh * 60 + sm;
+    let end_mins = eh * 60 + em;
+    let now_mins = now.hour() * 60 + now.minute();
+    let today = now.date_naive();
+    let offset = *now.offset();
+
+    if start_mins < end_mins {
+        if weekday_enabled(weekdays, today) && now_mins >= start_mins && now_mins < end_mins {
+            return Some((
+                local_at(today, sh, sm, offset)?,
+                local_at(today, eh, em, offset)?,
+            ));
+        }
+    } else if start_mins > end_mins {
+        if weekday_enabled(weekdays, today) && now_mins >= start_mins {
+            let tomorrow = today.succ_opt()?;
+            return Some((
+                local_at(today, sh, sm, offset)?,
+                local_at(tomorrow, eh, em, offset)?,
+            ));
+        }
+        let yesterday = today.pred_opt()?;
+        if weekday_enabled(weekdays, yesterday) && now_mins < end_mins {
+            return Some((
+                local_at(yesterday, sh, sm, offset)?,
+                local_at(today, eh, em, offset)?,
+            ));
+        }
+    } else if weekday_enabled(weekdays, today) {
+        let tomorrow = today.succ_opt()?;
+        return Some((
+            local_at(today, sh, sm, offset)?,
+            local_at(tomorrow, sh, sm, offset)?,
+        ));
+    }
+    None
+}
+
+fn decode_scheduled_focus(
+    bytes: &[u8],
+    now: DateTime<FixedOffset>,
+    invalidations: &[(String, i64)],
+) -> Result<Focus> {
+    let configs: ModeConfigurations = serde_json::from_slice(bytes)?;
+    let mut focus = Focus::Open;
+    for store in configs.data {
+        for (mode_id, config) in store.mode_configurations {
+            let mode_focus = focus_for_mode(&mode_id);
+            if mode_focus == Focus::Open {
+                continue;
+            }
+            let Some(triggers) = config.triggers else {
+                continue;
+            };
+            for trigger in &triggers.triggers {
+                let Some((start, end)) = active_schedule_window(trigger, now) else {
+                    continue;
+                };
+                let dismissed = invalidations.iter().any(|(inv_mode, inv_ts)| {
+                    inv_mode == &mode_id
+                        && *inv_ts >= start.timestamp()
+                        && *inv_ts < end.timestamp()
+                });
+                if !dismissed {
+                    focus = merge_focus(focus, mode_focus);
+                }
+            }
         }
     }
     Ok(focus)
+}
+
+fn local_now() -> DateTime<FixedOffset> {
+    let now_utc = DateTime::<Utc>::from(SystemTime::now());
+    let secs = now_utc.timestamp() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let offset = unsafe {
+        if !libc::localtime_r(&secs, &mut tm).is_null() {
+            FixedOffset::east_opt(tm.tm_gmtoff as i32)
+        } else {
+            None
+        }
+    };
+    now_utc.with_timezone(&offset.unwrap_or_else(|| FixedOffset::east_opt(8 * 3600).unwrap()))
+}
+
+fn focus_at(assertions_path: &Path, now: DateTime<FixedOffset>) -> Focus {
+    let (assertion_focus, invalidations) = match std::fs::read(assertions_path) {
+        Ok(bytes) => match decode_assertions(&bytes) {
+            Ok(parsed) => parsed,
+            Err(_) => return Focus::Unavailable,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Focus::Open, Vec::new()),
+        Err(_) => return Focus::Unavailable,
+    };
+    if assertion_focus == Focus::Sleep {
+        return Focus::Sleep;
+    }
+    let configs_path = assertions_path.with_file_name("ModeConfigurations.json");
+    let scheduled_focus = match std::fs::read(&configs_path) {
+        Ok(bytes) => {
+            decode_scheduled_focus(&bytes, now, &invalidations).unwrap_or(Focus::Unavailable)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Focus::Open,
+        Err(_) => Focus::Unavailable,
+    };
+    merge_focus(assertion_focus, scheduled_focus)
 }
 
 pub fn focus(cfg: &Config) -> Focus {
     let Some(path) = &cfg.focus_assertions else {
         return Focus::Open;
     };
-    match std::fs::read(path) {
-        Ok(bytes) => decode_focus(&bytes).unwrap_or(Focus::Unavailable),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Focus::Open,
-        Err(_) => Focus::Unavailable,
-    }
+    focus_at(path, local_now())
 }
 
 fn path(cfg: &Config) -> PathBuf {
@@ -341,6 +575,174 @@ mod tests {
             panic!("Entering Sleep should stop and queue the message")
         };
         assert!(contains(&cfg, id)?);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_dnd_is_detected_from_mode_configurations() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("mr-li-dnd-sched-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir)?;
+        let assertions = dir.join("Assertions.json");
+        let configs = dir.join("ModeConfigurations.json");
+        fs::write(&assertions, json!({"data":[{}]}).to_string())?;
+        fs::write(
+            &configs,
+            json!({
+                "data": [{
+                    "modeConfigurations": {
+                        "com.apple.donotdisturb.mode.default": {
+                            "triggers": {
+                                "triggers": [{
+                                    "class": "DNDModeConfigurationScheduleTrigger",
+                                    "enabledSetting": 2,
+                                    "timePeriodStartTimeHour": 0,
+                                    "timePeriodStartTimeMinute": 0,
+                                    "timePeriodEndTimeHour": 8,
+                                    "timePeriodEndTimeMinute": 0,
+                                    "timePeriodWeekdays": 127
+                                }]
+                            }
+                        }
+                    }
+                }]
+            })
+            .to_string(),
+        )?;
+
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap();
+        assert_eq!(
+            focus_at(&assertions, at("2026-12-20T00:00:00+08:00")),
+            Focus::DoNotDisturb
+        );
+        assert_eq!(
+            focus_at(&assertions, at("2026-12-19T00:36:47+08:00")),
+            Focus::DoNotDisturb
+        );
+        assert_eq!(
+            focus_at(&assertions, at("2026-12-20T07:59:59+08:00")),
+            Focus::DoNotDisturb
+        );
+        assert_eq!(
+            focus_at(&assertions, at("2026-12-20T08:00:00+08:00")),
+            Focus::Open
+        );
+        assert_eq!(
+            focus_at(&assertions, at("2026-12-20T22:00:00+08:00")),
+            Focus::Open
+        );
+
+        // Sleep assertion still takes precedence over scheduled DND.
+        write_focus(&assertions, "com.apple.sleep.sleep-mode")?;
+        assert_eq!(
+            focus_at(&assertions, at("2026-12-20T01:00:00+08:00")),
+            Focus::Sleep
+        );
+
+        // Manual invalidation during today's window suppresses today only, not tomorrow.
+        let dismissed_at = at("2026-12-20T00:30:00+08:00").timestamp() - APPLE_EPOCH_OFFSET_SECS;
+        fs::write(
+            &assertions,
+            json!({
+                "data": [{
+                    "storeInvalidationRecords": [{
+                        "invalidationAssertion": {
+                            "assertionDetails": {
+                                "assertionDetailsModeIdentifier": "com.apple.donotdisturb.mode.default"
+                            }
+                        },
+                        "invalidationDateTimestamp": dismissed_at as f64
+                    }]
+                }]
+            })
+            .to_string(),
+        )?;
+        assert_eq!(
+            focus_at(&assertions, at("2026-12-20T01:00:00+08:00")),
+            Focus::Open
+        );
+        assert_eq!(
+            focus_at(&assertions, at("2026-12-21T01:00:00+08:00")),
+            Focus::DoNotDisturb
+        );
+
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn overnight_and_disabled_schedules_respect_weekdays_and_enabled_flag() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("mr-li-dnd-night-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir)?;
+        let assertions = dir.join("Assertions.json");
+        let configs = dir.join("ModeConfigurations.json");
+        // Monday-only overnight 23:00-07:00 (2026-12-21 is Monday), plus a disabled daytime schedule.
+        fs::write(
+            &configs,
+            json!({
+                "data": [{
+                    "modeConfigurations": {
+                        "com.apple.donotdisturb.mode.default": {
+                            "triggers": {
+                                "triggers": [
+                                    {
+                                        "class": "DNDModeConfigurationScheduleTrigger",
+                                        "enabledSetting": 2,
+                                        "timePeriodStartTimeHour": 23,
+                                        "timePeriodStartTimeMinute": 0,
+                                        "timePeriodEndTimeHour": 7,
+                                        "timePeriodEndTimeMinute": 0,
+                                        "timePeriodWeekdays": 1
+                                    },
+                                    {
+                                        "class": "DNDModeConfigurationScheduleTrigger",
+                                        "enabledSetting": 1,
+                                        "timePeriodStartTimeHour": 12,
+                                        "timePeriodStartTimeMinute": 0,
+                                        "timePeriodEndTimeHour": 14,
+                                        "timePeriodEndTimeMinute": 0,
+                                        "timePeriodWeekdays": 127
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }]
+            })
+            .to_string(),
+        )?;
+
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap();
+        // Sunday 23:30: not active
+        assert_eq!(
+            focus_at(&assertions, at("2026-12-20T23:30:00+08:00")),
+            Focus::Open
+        );
+        // Monday 13:00: disabled trigger does not activate
+        assert_eq!(
+            focus_at(&assertions, at("2026-12-21T13:00:00+08:00")),
+            Focus::Open
+        );
+        // Monday 23:30: active
+        assert_eq!(
+            focus_at(&assertions, at("2026-12-21T23:30:00+08:00")),
+            Focus::DoNotDisturb
+        );
+        // Tuesday 06:30: active (overnight tail of Monday)
+        assert_eq!(
+            focus_at(&assertions, at("2026-12-22T06:30:00+08:00")),
+            Focus::DoNotDisturb
+        );
+        // Tuesday 07:00 & 23:30: not active
+        assert_eq!(
+            focus_at(&assertions, at("2026-12-22T07:00:00+08:00")),
+            Focus::Open
+        );
+        assert_eq!(
+            focus_at(&assertions, at("2026-12-22T23:30:00+08:00")),
+            Focus::Open
+        );
+
         fs::remove_dir_all(dir)?;
         Ok(())
     }

@@ -284,7 +284,7 @@ sudo ./scripts/service.sh uninstall system
 | `/tablet` | 通过 Homework CLI 查看已配对平板的连接状态 |
 | `/tasks` | 当前用户、聊天、话题最近 10 项任务 |
 | `/task <ID>`、`/task status <ID>` | 查询本会话任务状态和结果摘要，不可查看其他用户或话题 |
-| `/cron`、`/cron list` | 查看早间新闻、阅读灯定时安排及当前聊天的坐姿监测状态 |
+| `/cron`、`/cron list` | 查看早间新闻定时安排及当前聊天的坐姿监测状态 |
 | `/cron run posture` | 立即执行一次坐姿检测，返回关键点图 |
 | `/memory`、`/memory list` | 查看已保存的长期记忆 |
 | `/reminder`、`/reminder list` | 查看你在当前聊天的提醒及送达状态 |

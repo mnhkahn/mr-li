@@ -36,6 +36,7 @@ pub struct Config {
     pub direct_network: bool,
     pub homebridge_config: PathBuf,
     pub camera_did: String,
+    pub camera_switch_entity: String,
     pub ffmpeg_bin: String,
     pub posture_auto_frame: bool,
     pub pose_bin: String,
@@ -203,6 +204,7 @@ impl Config {
                 ),
             )),
             camera_did: get("MR_LI_CAMERA_DID", ""),
+            camera_switch_entity: get("MR_LI_CAMERA_SWITCH_ENTITY", ""),
             ffmpeg_bin: get("MR_LI_FFMPEG_BIN", "ffmpeg"),
             posture_auto_frame: get("MR_LI_POSTURE_AUTO_FRAME", "true")
                 .parse()
@@ -297,6 +299,7 @@ impl Config {
             direct_network: true,
             homebridge_config: std::env::temp_dir().join("mr-li-no-homebridge.json"),
             camera_did: String::new(),
+            camera_switch_entity: String::new(),
             ffmpeg_bin: "ffmpeg".into(),
             posture_auto_frame: false,
             pose_bin: "mr-li-pose".into(),

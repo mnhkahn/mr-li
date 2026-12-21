@@ -308,6 +308,7 @@ async fn main() -> Result<()> {
         r=bridge.clone().run()=>r?,
         _=news::maintain(&bridge.cfg)=>{},
         _=lamp::maintain(&bridge.cfg)=>{},
+        _=camera::maintain_reminder(&bridge.cfg)=>{},
         _=inbox::maintain(&bridge.cfg)=>{},
         _=voice::maintain(bridge.cfg.clone())=>{},
         r=posture::follow_homework(&bridge.cfg, &store)=>r?,

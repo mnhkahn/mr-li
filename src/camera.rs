@@ -10,7 +10,9 @@ use std::{
 };
 use tokio::process::Command;
 
+mod reminder;
 mod tracking;
+pub use reminder::maintain as maintain_reminder;
 pub use tracking::reframe;
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -964,10 +964,10 @@ impl Bridge {
                 let words: Vec<_> = args.split_whitespace().collect();
                 match words.as_slice() {
                     [] | ["list"] => Ok(format!(
-                        "Mac mini 定时任务：早间新闻播报（ID：news，每天北京时间 07:10 准备，08:15 播放）\n{}\n阅读灯（每天北京时间 22:00 点亮，勿扰时关闭）\n{}\n\n当前聊天的定时任务：坐姿监测（ID：posture，每 10 分钟图文汇总）\n{}\n/cron run posture 立即检测一次",
+                        "Mac mini 定时任务：早间新闻播报（ID：news，每天北京时间 07:10 准备，08:15 播放）\n{}\n摄像头开关提醒（周一至周四工作日北京时间 18:00–20:00，每 5 分钟检测，未开启时语音提醒）\n{}\n\n当前聊天的定时任务：坐姿监测（ID：posture，每 10 分钟图文汇总）\n{}\n/cron run posture 立即检测一次",
                         crate::news::status(&self.cfg),
                         if self.cfg.home_assistant.is_some() {
-                            "通过 Home Assistant 控制"
+                            "通过 Home Assistant 检测"
                         } else {
                             "未配置 Home Assistant"
                         },

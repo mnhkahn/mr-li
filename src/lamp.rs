@@ -1,6 +1,6 @@
-use crate::{config::Config, home_assistant::Settings, inbox, music, news::beijing_now};
+use crate::{config::Config, home_assistant::Settings, music};
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, FixedOffset, NaiveDate, Timelike};
+use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -238,18 +238,17 @@ struct Decision {
     reboot_recovery: bool,
 }
 
-// Layered state machine (priority: quiet > voice > music > base).
+// Layered state machine (priority: voice > music > base).
 // Persisted to disk so restarts and lost replies reconcile cleanly on the next poll.
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
-    evening: Option<String>,
     /// Desired resting mode of the lamp ("off", "on", "阅读", "白灯", ...).
     /// Overlays (voice wake, music playback) temporarily override the lamp
     /// and restore back to `base` when they finish.
     #[serde(default)]
     base: Option<String>,
-    /// True when `base` was changed internally (e.g. 22:00 reading schedule)
-    /// and has not yet been applied to HA.
+    /// True when `base` needs to be applied/retried against HA
+    /// (e.g. after a failed restore).
     #[serde(default)]
     pending_base: bool,
     /// Music playback overlay is active.
@@ -286,29 +285,6 @@ impl State {
             || self.saw_unavailable
     }
 
-    fn update(&mut self, now: DateTime<FixedOffset>, quiet: bool) {
-        let date = now.date_naive();
-        if date >= NaiveDate::from_ymd_opt(2026, 11, 30).unwrap() && now.hour() >= 22 {
-            let day = date.to_string();
-            if self.evening.as_ref() != Some(&day) {
-                self.evening = Some(day);
-                if !quiet {
-                    self.base = Some(READING.into());
-                    self.pending_base = true;
-                }
-            }
-        }
-        if quiet {
-            self.base = Some(OFF.into());
-            self.pending_base = false;
-            self.music_active = false;
-            self.music_applied = false;
-            self.music_overridden = false;
-            self.voice_active = false;
-            self.voice_applied = false;
-        }
-    }
-
     fn apply_manual(&mut self, mode: Option<&str>) {
         if let Some(mode) = mode {
             self.base = Some(mode.to_owned());
@@ -331,7 +307,6 @@ impl State {
         current: &str,
         lamp_last_changed: Option<&str>,
         reboot_marker: Option<&str>,
-        quiet: bool,
         playing: Option<bool>,
         voice_now: bool,
     ) -> Option<Decision> {
@@ -349,23 +324,7 @@ impl State {
             && self.base.as_deref().is_some_and(|m| m != OFF);
         self.saw_unavailable = false;
 
-        // Layer 3 (highest): Quiet / Focus mode always forces the lamp off.
-        if quiet {
-            self.base = Some(OFF.into());
-            self.pending_base = false;
-            self.music_active = false;
-            self.music_applied = false;
-            self.music_overridden = false;
-            self.voice_active = false;
-            self.voice_applied = false;
-            return Some(Decision {
-                mode: OFF.into(),
-                force: false,
-                reboot_recovery: false,
-            });
-        }
-
-        // Layer 2: Voice wake overlay (temporarily switches to 音乐律动).
+        // Layer 2 (highest): Voice wake overlay (temporarily switches to 音乐律动).
         if voice_now {
             if !self.voice_active {
                 if !self.music_active {
@@ -480,15 +439,13 @@ impl State {
         &mut self,
         decision: &Decision,
         sent_command: bool,
-        quiet: bool,
         playing: Option<bool>,
         voice_now: bool,
     ) {
-        if voice_now && decision.mode == MUSIC && !quiet && sent_command {
+        if voice_now && decision.mode == MUSIC && sent_command {
             self.voice_applied = true;
         }
         if !voice_now
-            && !quiet
             && playing == Some(true)
             && self.music_active
             && !self.music_overridden
@@ -496,7 +453,7 @@ impl State {
         {
             self.music_applied = true;
         }
-        if !voice_now && !quiet && (!self.music_active || self.music_overridden) {
+        if !voice_now && (!self.music_active || self.music_overridden) {
             self.pending_base = false;
         }
     }
@@ -529,20 +486,16 @@ async fn run(cfg: &Config, ha: &Settings) -> Result<()> {
     let mut idle_ticks: u8 = IDLE_POLL_TICKS;
     loop {
         let voice_active = is_voice_active();
-        let quiet = !inbox::focus(cfg).allows_speech();
-        let playing = if !quiet && !voice_active {
+        let playing = if !voice_active {
             music::is_playing(&cfg.music_media_dir, &cfg.data_dir)
                 .await
                 .ok()
         } else {
             None
         };
-        state.update(beijing_now(), quiet);
-        state.save_if_changed(&path, &mut saved)?;
 
         let manual_changed = snapshot_manual().epoch != seen_manual_epoch;
-        let should_poll = quiet
-            || voice_active
+        let should_poll = voice_active
             || playing == Some(true)
             || manual_changed
             || state.needs_fast_poll()
@@ -573,7 +526,6 @@ async fn run(cfg: &Config, ha: &Settings) -> Result<()> {
                     current,
                     lamp.last_changed,
                     lamp.reboot_marker,
-                    quiet,
                     playing,
                     voice_active,
                 );
@@ -581,16 +533,10 @@ async fn run(cfg: &Config, ha: &Settings) -> Result<()> {
                 if let Some(decision) = decision {
                     let needs_send = decision.force || decision.mode != current;
                     if needs_send {
-                        if decision.mode != OFF && !inbox::focus(cfg).allows_speech() {
-                            return Ok(());
-                        }
                         if let Err(err) = ha.run("ha_control", lamp.command(&decision.mode)?).await
                         {
                             // Retry restoring base on the next poll if HA failed.
-                            if !voice_active
-                                && !quiet
-                                && (!state.music_active || state.music_overridden)
-                            {
+                            if !voice_active && (!state.music_active || state.music_overridden) {
                                 state.pending_base = true;
                                 let _ = state.save_if_changed(&path, &mut saved);
                             }
@@ -610,7 +556,7 @@ async fn run(cfg: &Config, ha: &Settings) -> Result<()> {
                             );
                         }
                     }
-                    state.commit_decision(&decision, needs_send, quiet, playing, voice_active);
+                    state.commit_decision(&decision, needs_send, playing, voice_active);
                     state.save_if_changed(&path, &mut saved)?;
                 }
                 Ok(())
@@ -733,60 +679,37 @@ mod tests {
 
     fn tick_full(
         state: &mut State,
-        time: &str,
-        quiet: bool,
         playing: Option<bool>,
         voice_active: bool,
         current: &str,
         lamp_last_changed: Option<&str>,
         reboot_marker: Option<&str>,
     ) -> Option<Decision> {
-        let now = DateTime::parse_from_rfc3339(time).unwrap();
-        state.update(now, quiet);
         let decision = state.reconcile(
             current,
             lamp_last_changed,
             reboot_marker,
-            quiet,
             playing,
             voice_active,
         );
         if let Some(ref d) = decision {
             let sent = d.force || d.mode != current;
-            state.commit_decision(d, sent, quiet, playing, voice_active);
+            state.commit_decision(d, sent, playing, voice_active);
         }
         decision
     }
 
     fn tick_voice(
         state: &mut State,
-        time: &str,
-        quiet: bool,
         playing: bool,
         voice_active: bool,
         current: &str,
     ) -> Option<String> {
-        tick_full(
-            state,
-            time,
-            quiet,
-            Some(playing),
-            voice_active,
-            current,
-            None,
-            None,
-        )
-        .map(|d| d.mode)
+        tick_full(state, Some(playing), voice_active, current, None, None).map(|d| d.mode)
     }
 
-    fn tick(
-        state: &mut State,
-        time: &str,
-        quiet: bool,
-        playing: bool,
-        current: &str,
-    ) -> Option<String> {
-        tick_voice(state, time, quiet, playing, false, current)
+    fn tick(state: &mut State, playing: bool, current: &str) -> Option<String> {
+        tick_voice(state, playing, false, current)
     }
 
     #[test]
@@ -811,116 +734,54 @@ mod tests {
     }
 
     #[test]
-    fn reading_starts_on_requested_evening_once_per_day() {
+    fn music_restores_previous_mode_and_persists_state() {
         let mut s = State::default();
-        for time in ["2026-11-29T22:00:00+08:00", "2026-11-30T21:59:59+08:00"] {
-            assert_eq!(tick(&mut s, time, false, false, OFF), None);
-        }
-        assert_eq!(
-            tick(&mut s, "2026-11-30T22:00:00+08:00", false, false, OFF),
-            Some(READING.into())
-        );
-        assert_eq!(
-            tick(&mut s, "2026-11-30T22:05:00+08:00", false, false, OFF),
-            None
-        );
-        assert_eq!(
-            tick(&mut s, "2026-12-01T22:00:00+08:00", false, false, OFF),
-            Some(READING.into())
-        );
-    }
-
-    #[test]
-    fn music_restores_previous_mode_and_picks_up_reading_schedule() {
-        let mut s = State::default();
-        let t = "2026-11-30T21:00:00+08:00";
-        assert_eq!(tick(&mut s, t, false, true, "夜灯"), Some(MUSIC.into()));
-        assert_eq!(tick(&mut s, t, false, false, MUSIC), Some("夜灯".into()));
-        assert_eq!(tick(&mut s, t, false, true, "夜灯"), Some(MUSIC.into()));
-        let night = "2026-11-30T22:00:00+08:00";
-        assert_eq!(tick(&mut s, night, false, true, MUSIC), Some(MUSIC.into()));
-        let mut resumed = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
-        assert_eq!(
-            tick(&mut resumed, night, false, false, MUSIC),
-            Some(READING.into())
-        );
-        assert_eq!(tick(&mut s, night, true, true, MUSIC), Some(OFF.into()));
-        assert_eq!(tick(&mut s, night, false, false, OFF), None);
+        assert_eq!(tick(&mut s, true, "夜灯"), Some(MUSIC.into()));
+        assert_eq!(tick(&mut s, false, MUSIC), Some("夜灯".into()));
+        assert_eq!(tick(&mut s, true, "夜灯"), Some(MUSIC.into()));
+        let mut resumed: State = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(tick(&mut resumed, false, MUSIC), Some("夜灯".into()));
     }
 
     #[test]
     fn manual_ha_command_during_music_survives_poll_and_pause() {
         let mut state = State::default();
-        let t = "2026-11-30T20:00:00+08:00";
-        assert_eq!(tick(&mut state, t, false, true, OFF), Some(MUSIC.into()));
-        assert_eq!(tick(&mut state, t, false, true, READING), None);
-        assert_eq!(tick(&mut state, t, false, false, READING), None);
-        assert_eq!(
-            tick(&mut state, t, false, true, READING),
-            Some(MUSIC.into())
-        );
-        assert_eq!(tick(&mut state, t, false, false, OFF), None);
-    }
-
-    #[test]
-    fn quiet_at_ten_skips_reading_even_if_music_is_playing() {
-        let mut s = State::default();
-        let night = "2026-11-30T22:00:00+08:00";
-        assert_eq!(tick(&mut s, night, true, true, "夜灯"), Some(OFF.into()));
-        assert_eq!(tick(&mut s, night, false, false, OFF), None);
+        assert_eq!(tick(&mut state, true, OFF), Some(MUSIC.into()));
+        assert_eq!(tick(&mut state, true, READING), None);
+        assert_eq!(tick(&mut state, false, READING), None);
+        assert_eq!(tick(&mut state, true, READING), Some(MUSIC.into()));
+        assert_eq!(tick(&mut state, false, OFF), None);
     }
 
     #[test]
     fn voice_wake_switches_to_music_mode_and_restores_previous_state() {
         let mut s = State::default();
-        let t = "2026-11-30T21:00:00+08:00";
         // Off -> wake -> mode 5 (音乐律动) -> end -> off
-        assert_eq!(
-            tick_voice(&mut s, t, false, false, true, OFF),
-            Some(MUSIC.into())
-        );
-        assert_eq!(
-            tick_voice(&mut s, t, false, false, true, MUSIC),
-            Some(MUSIC.into())
-        );
-        assert_eq!(
-            tick_voice(&mut s, t, false, false, false, MUSIC),
-            Some(OFF.into())
-        );
-        assert_eq!(tick_voice(&mut s, t, false, false, false, OFF), None);
+        assert_eq!(tick_voice(&mut s, false, true, OFF), Some(MUSIC.into()));
+        assert_eq!(tick_voice(&mut s, false, true, MUSIC), Some(MUSIC.into()));
+        assert_eq!(tick_voice(&mut s, false, false, MUSIC), Some(OFF.into()));
+        assert_eq!(tick_voice(&mut s, false, false, OFF), None);
 
-        // Night light -> wake -> 22:00 arrives during wake -> end -> reading
-        assert_eq!(
-            tick_voice(&mut s, t, false, false, true, "夜灯"),
-            Some(MUSIC.into())
-        );
-        let night = "2026-11-30T22:00:00+08:00";
-        assert_eq!(
-            tick_voice(&mut s, night, false, false, true, MUSIC),
-            Some(MUSIC.into())
-        );
-        assert_eq!(
-            tick_voice(&mut s, night, false, false, false, MUSIC),
-            Some(READING.into())
-        );
+        // Night light -> wake -> end -> night light
+        assert_eq!(tick_voice(&mut s, false, true, "夜灯"), Some(MUSIC.into()));
+        assert_eq!(tick_voice(&mut s, false, false, MUSIC), Some("夜灯".into()));
     }
 
     #[test]
     fn short_voice_wake_still_force_restores_even_with_stale_ha_state() {
         let mut s = State::default();
-        let t = "2026-11-30T21:00:00+08:00";
         // Lamp was OFF; voice wakes and commands MUSIC.
-        let d1 = tick_full(&mut s, t, false, Some(false), true, OFF, None, None).unwrap();
+        let d1 = tick_full(&mut s, Some(false), true, OFF, None, None).unwrap();
         assert_eq!(d1.mode, MUSIC);
         // Voice ends within <1s before ESP32 MQTT state arrives, so HA still reports OFF.
-        let d2 = tick_full(&mut s, t, false, Some(false), false, OFF, None, None).unwrap();
+        let d2 = tick_full(&mut s, Some(false), false, OFF, None, None).unwrap();
         assert_eq!(d2.mode, OFF);
         assert!(d2.force, "must force-send OFF to cancel in-flight MUSIC");
 
         // Same test when lamp was READING before wake.
-        let d3 = tick_full(&mut s, t, false, Some(false), true, READING, None, None).unwrap();
+        let d3 = tick_full(&mut s, Some(false), true, READING, None, None).unwrap();
         assert_eq!(d3.mode, MUSIC);
-        let d4 = tick_full(&mut s, t, false, Some(false), false, READING, None, None).unwrap();
+        let d4 = tick_full(&mut s, Some(false), false, READING, None, None).unwrap();
         assert_eq!(d4.mode, READING);
         assert!(
             d4.force,
@@ -931,45 +792,32 @@ mod tests {
     #[test]
     fn voice_wake_interoperates_with_music_and_manual_override() {
         let mut s = State::default();
-        let t = "2026-11-30T20:00:00+08:00";
         // Music playing (base = "夜灯") -> wake -> end -> stays MUSIC -> music stops -> "夜灯"
-        assert_eq!(tick(&mut s, t, false, true, "夜灯"), Some(MUSIC.into()));
-        assert_eq!(
-            tick_voice(&mut s, t, false, true, true, MUSIC),
-            Some(MUSIC.into())
-        );
-        assert_eq!(
-            tick_voice(&mut s, t, false, true, false, MUSIC),
-            Some(MUSIC.into())
-        );
-        assert_eq!(tick(&mut s, t, false, false, MUSIC), Some("夜灯".into()));
+        assert_eq!(tick(&mut s, true, "夜灯"), Some(MUSIC.into()));
+        assert_eq!(tick_voice(&mut s, true, true, MUSIC), Some(MUSIC.into()));
+        assert_eq!(tick_voice(&mut s, true, false, MUSIC), Some(MUSIC.into()));
+        assert_eq!(tick(&mut s, false, MUSIC), Some("夜灯".into()));
 
         // Music playing + manual override to READING -> wake -> MUSIC -> end -> restores READING
-        assert_eq!(tick(&mut s, t, false, true, OFF), Some(MUSIC.into()));
-        assert_eq!(tick(&mut s, t, false, true, READING), None);
+        assert_eq!(tick(&mut s, true, OFF), Some(MUSIC.into()));
+        assert_eq!(tick(&mut s, true, READING), None);
+        assert_eq!(tick_voice(&mut s, true, true, READING), Some(MUSIC.into()));
         assert_eq!(
-            tick_voice(&mut s, t, false, true, true, READING),
-            Some(MUSIC.into())
-        );
-        assert_eq!(
-            tick_voice(&mut s, t, false, true, false, MUSIC),
+            tick_voice(&mut s, true, false, MUSIC),
             Some(READING.into())
         );
-        assert_eq!(tick(&mut s, t, false, true, READING), None);
+        assert_eq!(tick(&mut s, true, READING), None);
     }
 
     #[test]
     fn esp32_reboot_restores_previous_on_mode_but_manual_off_stays_off() {
         let mut s = State::default();
-        let t = "2026-12-06T21:15:00+08:00";
         let boot1 = "2026-12-06T19:23:48+08:00";
         let lamp_on_ts = "2026-12-06T21:13:45+08:00";
         // Normal resting state: lamp is ON (READING).
         assert_eq!(
             tick_full(
                 &mut s,
-                t,
-                false,
                 Some(false),
                 false,
                 READING,
@@ -985,8 +833,6 @@ mod tests {
         let lamp_reboot_off = "2026-12-06T23:25:55.583+08:00";
         let d = tick_full(
             &mut s,
-            "2026-12-06T23:26:00+08:00",
-            false,
             Some(false),
             false,
             OFF,
@@ -1001,8 +847,6 @@ mod tests {
         s.note_unavailable();
         let d2 = tick_full(
             &mut s,
-            "2026-12-06T23:30:00+08:00",
-            false,
             Some(false),
             false,
             OFF,
@@ -1017,8 +861,6 @@ mod tests {
         assert_eq!(
             tick_full(
                 &mut s,
-                "2026-12-06T23:35:00+08:00",
-                false,
                 Some(false),
                 false,
                 OFF,
@@ -1032,8 +874,6 @@ mod tests {
         assert_eq!(
             tick_full(
                 &mut s,
-                "2026-12-06T23:40:05+08:00",
-                false,
                 Some(false),
                 false,
                 OFF,
@@ -1047,33 +887,14 @@ mod tests {
     #[test]
     fn manual_command_after_voice_supersedes_voice_restore() {
         let mut s = State::default();
-        let t = "2026-12-06T20:00:00+08:00";
         // Lamp was OFF -> voice wakes -> switches to MUSIC.
-        assert_eq!(
-            tick_voice(&mut s, t, false, false, true, OFF),
-            Some(MUSIC.into())
-        );
+        assert_eq!(tick_voice(&mut s, false, true, OFF), Some(MUSIC.into()));
         // User said "打开台灯" and fast rule executed before lamp::run processed voice end.
         s.apply_manual(Some(READING));
         // Voice ends -> should NOT turn lamp back OFF!
-        let d = tick_full(&mut s, t, false, Some(false), false, READING, None, None);
+        let d = tick_full(&mut s, Some(false), false, READING, None, None);
         assert_eq!(d.as_ref().map(|x| x.mode.as_str()), Some(READING));
         assert!(!d.unwrap().force);
-    }
-
-    #[test]
-    fn quiet_overrides_voice_wake() {
-        let mut s = State::default();
-        let t = "2026-11-30T21:00:00+08:00";
-        assert_eq!(
-            tick_voice(&mut s, t, false, false, true, "夜灯"),
-            Some(MUSIC.into())
-        );
-        assert_eq!(
-            tick_voice(&mut s, t, true, false, true, MUSIC),
-            Some(OFF.into())
-        );
-        assert_eq!(tick_voice(&mut s, t, false, false, false, OFF), None);
     }
 
     #[test]
@@ -1091,7 +912,6 @@ mod tests {
     fn legacy_desk_lamp_json_deserializes_cleanly() {
         let legacy = br#"{"evening":"2026-12-06","pending":null,"before_music":null,"music_applied":false,"before_voice":null}"#;
         let state: State = serde_json::from_slice(legacy).unwrap();
-        assert_eq!(state.evening.as_deref(), Some("2026-12-06"));
         assert_eq!(state.base, None);
         assert!(!state.voice_active);
     }

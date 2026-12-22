@@ -8,26 +8,32 @@ use crate::home_assistant;
 use anyhow::Result;
 use axum::{
     Json, Router,
-    extract::{Query, State},
-    http::header,
+    extract::{Path, Query, State},
+    http::{StatusCode, header},
     response::{Html, IntoResponse},
     routing::{get, post},
 };
 use chrono::{Datelike, Timelike};
+use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 const WEATHER_URL: &str = "https://api.open-meteo.com/v1/forecast";
 const SLOGAN_URL: &str = "https://www.cyeam.com/api/slogan";
 const CALENDAR_URL: &str = "https://www.cyeam.com/api/calendar/dates";
+const BING_HP_URL: &str = "https://cn.bing.com/HPImageArchive.aspx?format=js&idx=0&n=1&mkt=zh-CN";
+const KINDLE_WALLPAPER_W: u32 = 1072;
+const KINDLE_WALLPAPER_H: u32 = 1448;
+const BING_CHECK_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const DEFAULT_CITY: &str = "北京";
 const DEFAULT_LAT: &str = "39.9042";
 const DEFAULT_LON: &str = "116.4074";
@@ -36,7 +42,7 @@ const SLOGAN_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const CALENDAR_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const POLL_INTERVAL_SECS: u64 = 15 * 60; // 15 minutes short-poll, diff-only updates
 const QUIET_END_HOUR: u32 = 8; // Overnight quiet hours: 00:00-08:00 Beijing time
-const UI_VERSION: u32 = 15;
+const UI_VERSION: u32 = 17;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WeatherSnapshot {
@@ -82,6 +88,7 @@ pub struct DashboardState {
     pub battery_line: String,
     pub indoor_note: String,
     pub slogan: String,
+    pub wallpaper_version: String,
     pub slots: Vec<TileSlot>,
 }
 
@@ -169,6 +176,8 @@ pub struct KindleState {
     weather: tokio::sync::Mutex<Option<CachedWeather>>,
     slogan: tokio::sync::Mutex<Option<CachedSlogan>>,
     calendar: tokio::sync::Mutex<Option<CachedCalendar>>,
+    wallpapers_dir: PathBuf,
+    bing_cache: tokio::sync::Mutex<Option<(Instant, String)>>,
     city: String,
     lat: String,
     lon: String,
@@ -191,6 +200,11 @@ impl KindleState {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_LON.to_string());
+        let wallpapers_dir = std::env::var("MR_LI_KINDLE_WALLPAPERS_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".data/kindle/wallpapers"));
         Self {
             ha,
             overrides: EntityOverrides::load(),
@@ -198,6 +212,8 @@ impl KindleState {
             weather: tokio::sync::Mutex::new(None),
             slogan: tokio::sync::Mutex::new(None),
             calendar: tokio::sync::Mutex::new(None),
+            wallpapers_dir,
+            bing_cache: tokio::sync::Mutex::new(None),
             city,
             lat,
             lon,
@@ -374,6 +390,8 @@ impl KindleState {
         let date_note = self.current_date_note(now.year(), &date_key).await;
         let weather = self.current_weather(force_weather).await;
         let slogan = self.current_slogan().await;
+        self.ensure_bing_daily_wallpaper(force_weather).await;
+        let (wallpaper_version, _) = self.list_wallpapers();
 
         if let Some(ha) = &self.ha {
             match ha.states().await {
@@ -397,6 +415,7 @@ impl KindleState {
                         battery_line: resolved.battery_line,
                         indoor_note: resolved.indoor_note,
                         slogan,
+                        wallpaper_version,
                         slots: resolved.slots,
                     };
                 }
@@ -422,6 +441,7 @@ impl KindleState {
                         battery_line: "--".into(),
                         indoor_note: "等待 HA 恢复连接".into(),
                         slogan,
+                        wallpaper_version,
                         slots,
                     };
                 }
@@ -449,8 +469,98 @@ impl KindleState {
             battery_line: "--".into(),
             indoor_note: "待接入 HA 传感器".into(),
             slogan,
+            wallpaper_version,
             slots,
         }
+    }
+
+    async fn ensure_bing_daily_wallpaper(&self, force: bool) {
+        if std::env::var("MR_LI_KINDLE_BING_DAILY")
+            .ok()
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off"
+                )
+            })
+            .unwrap_or(false)
+        {
+            return;
+        }
+        {
+            let guard = self.bing_cache.lock().await;
+            if !force
+                && let Some((checked_at, _)) = guard.as_ref()
+                && checked_at.elapsed() < BING_CHECK_TTL
+            {
+                return;
+            }
+        }
+
+        let last_date = {
+            let guard = self.bing_cache.lock().await;
+            guard.as_ref().map(|(_, d)| d.clone())
+        };
+        let out_path = self.wallpapers_dir.join("00_bing_daily.png");
+        let fetched = fetch_and_render_bing_wallpaper(last_date.as_deref(), &out_path).await;
+        let mut guard = self.bing_cache.lock().await;
+        match fetched {
+            Ok(date_tag) => {
+                *guard = Some((Instant::now(), date_tag));
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Kindle Bing 每日壁纸更新失败，继续沿用已有壁纸");
+                // Back off re-check for BING_CHECK_TTL unless forced
+                if guard.is_none() {
+                    *guard = Some((Instant::now(), String::new()));
+                } else if let Some((ts, _)) = guard.as_mut() {
+                    *ts = Instant::now();
+                }
+            }
+        }
+    }
+
+    fn list_wallpapers(&self) -> (String, Vec<(String, PathBuf)>) {
+        let mut map: BTreeMap<String, PathBuf> = BTreeMap::new();
+        // Built-in curated wallpapers first, then user/dynamic dir overrides or extends
+        let dirs = [
+            PathBuf::from("hardware/kindle/WebLaunch/screensavers"),
+            self.wallpapers_dir.clone(),
+        ];
+        for dir in dirs {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') || !name.to_ascii_lowercase().ends_with(".png") {
+                    continue;
+                }
+                map.insert(name.to_string(), path);
+            }
+        }
+        let mut hasher = Md5::new();
+        let mut list = Vec::with_capacity(map.len());
+        for (name, path) in map {
+            let meta = std::fs::metadata(&path).ok();
+            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            hasher.update(format!("{name}:{len}:{mtime}\n").as_bytes());
+            list.push((name, path));
+        }
+        let digest = hasher.finalize();
+        let version = format!("{digest:x}");
+        (version, list)
     }
 
     async fn execute_action(&self, id: &str) -> Result<String> {
@@ -1435,6 +1545,107 @@ async fn api_action(
     })
 }
 
+async fn fetch_and_render_bing_wallpaper(
+    last_date: Option<&str>,
+    out_path: &std::path::Path,
+) -> Result<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()?;
+    let meta: Value = client
+        .get(BING_HP_URL)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let item = meta["images"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| anyhow::anyhow!("Bing 返回空图片列表"))?;
+    let date_tag = item["startdate"].as_str().unwrap_or("").trim().to_string();
+    if !date_tag.is_empty() && last_date == Some(date_tag.as_str()) && out_path.exists() {
+        return Ok(date_tag);
+    }
+    let rel_url = item["url"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("Bing 响应缺少图片 URL"))?;
+    let full_url = if rel_url.starts_with("http://") || rel_url.starts_with("https://") {
+        rel_url.to_string()
+    } else {
+        format!("https://cn.bing.com{rel_url}")
+    };
+    let bytes = client
+        .get(&full_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    let out_owned = out_path.to_path_buf();
+    tokio::task::spawn_blocking(move || render_eink_wallpaper(&bytes, &out_owned)).await??;
+    tracing::info!(date = %date_tag, path = %out_path.display(), "Kindle Bing 每日壁纸已更新");
+    Ok(date_tag)
+}
+
+fn render_eink_wallpaper(raw: &[u8], out_path: &std::path::Path) -> Result<()> {
+    let img = image::load_from_memory(raw)?;
+    let resized = img.resize_to_fill(
+        KINDLE_WALLPAPER_W,
+        KINDLE_WALLPAPER_H,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let gray = resized.grayscale().adjust_contrast(12.0).to_luma8();
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = out_path.with_extension("png.tmp");
+    gray.save_with_format(&tmp, image::ImageFormat::Png)?;
+    std::fs::rename(&tmp, out_path)?;
+    Ok(())
+}
+
+async fn api_wallpapers_manifest(State(state): State<Arc<KindleState>>) -> impl IntoResponse {
+    state.ensure_bing_daily_wallpaper(false).await;
+    let (version, items) = state.list_wallpapers();
+    let mut body = format!("VERSION {version}\n");
+    for (name, _) in items {
+        body.push_str(&name);
+        body.push('\n');
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+}
+
+async fn api_wallpaper_file(
+    State(state): State<Arc<KindleState>>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if name.contains('/') || name.contains('\\') || name.contains("..") || name.starts_with('.') {
+        return (StatusCode::BAD_REQUEST, Vec::new()).into_response();
+    }
+    let (_, items) = state.list_wallpapers();
+    let Some((_, path)) = items.into_iter().find(|(n, _)| n == &name) else {
+        return (StatusCode::NOT_FOUND, Vec::new()).into_response();
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, Vec::new()).into_response(),
+    }
+}
+
 async fn index_html() -> impl IntoResponse {
     (
         [(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")],
@@ -1449,6 +1660,8 @@ pub fn router(state: Arc<KindleState>) -> Router {
         .route("/kindle/api/wait", get(api_wait))
         .route("/kindle/api/refresh", post(api_refresh))
         .route("/kindle/api/action", post(api_action))
+        .route("/kindle/api/wallpapers.txt", get(api_wallpapers_manifest))
+        .route("/kindle/api/wallpapers/{name}", get(api_wallpaper_file))
         .with_state(state)
 }
 
@@ -1834,7 +2047,9 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
   var lastState = null;
   var pollTimer = null;
   var pollIntervalMs = 900000; // 15 min fallback
-  var PAGE_UI_VERSION = 15;
+  var PAGE_UI_VERSION = 17;
+  var lastSyncAt = 0;
+  var lastWallpaperVer = '';
 
   function byId(id) {
     return document.getElementById(id);
@@ -2135,6 +2350,14 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     if (next.poll_interval_secs && next.poll_interval_secs >= 60) {
       pollIntervalMs = next.poll_interval_secs * 1000;
     }
+    if (next.wallpaper_version && next.wallpaper_version !== lastWallpaperVer) {
+      lastWallpaperVer = next.wallpaper_version;
+      try {
+        var img = new Image();
+        img.src = 'http://127.0.0.1:18999/sync-ss?v=' + encodeURIComponent(next.wallpaper_version);
+      } catch (e) {}
+    }
+    lastSyncAt = new Date().getTime();
     lastState = next;
   }
 
@@ -2376,6 +2599,35 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     }
   }
 
+  function syncNow(retryDelayMs) {
+    refreshKindleBattery();
+    xhrJson('GET', '/kindle/api/state', null, function (err, data) {
+      if (!err && data) {
+        applyState(data);
+        schedulePoll(nextPollDelayMs(data));
+      } else {
+        schedulePoll(retryDelayMs || 120000);
+      }
+    });
+  }
+
+  function onResumeWake() {
+    var now = new Date().getTime();
+    if (now - lastSyncAt < 30000) return;
+    lastSyncAt = now;
+    // Wait briefly for Kindle Wi-Fi to reconnect after Suspend-to-RAM wake
+    setTimeout(function () {
+      syncNow(15000);
+    }, 2500);
+  }
+
+  if (window.addEventListener) {
+    window.addEventListener('focus', onResumeWake, false);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) onResumeWake();
+    }, false);
+  }
+
   ensureLandscape();
   window.onresize = ensureLandscape;
 
@@ -2468,6 +2720,7 @@ mod tests {
             battery_line: "温湿度计 100%".into(),
             indoor_note: "HA 实时传感 (1/5)".into(),
             slogan: "12月13日，今天是冬月初五。".into(),
+            wallpaper_version: "test-ver".into(),
             slots: default_placeholder_slots(),
         };
         state.publish(&snap);

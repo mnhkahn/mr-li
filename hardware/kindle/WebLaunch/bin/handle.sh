@@ -2,6 +2,14 @@
 # Per-request handler for local Kindle helper on 127.0.0.1:18999
 read -r REQ_LINE
 case "$REQ_LINE" in
+  *"/sync-ss"*)
+    BODY="OK"
+    LEN=$(printf '%s' "$BODY" | wc -c | tr -d ' ')
+    printf 'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' "$LEN" "$BODY"
+    if [ -f /mnt/us/extensions/WebLaunch/bin/screensaver.sh ]; then
+      sh /mnt/us/extensions/WebLaunch/bin/screensaver.sh sync </dev/null >/dev/null 2>&1 &
+    fi
+    ;;
   *"/exit"*)
     BODY="OK"
     LEN=$(printf '%s' "$BODY" | wc -c | tr -d ' ')

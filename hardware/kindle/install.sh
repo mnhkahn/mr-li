@@ -22,6 +22,13 @@ cp "$ROOT/WebLaunch/url.txt" "$TARGET/url.txt"
 cp "$ROOT/WebLaunch/settings.js" "$TARGET/settings.js"
 cp "$ROOT/WebLaunch/bin/"* "$TARGET/bin/"
 
+if [[ -d "$ROOT/WebLaunch/screensavers" ]]; then
+  mkdir -p "$TARGET/screensavers"
+  rm -f "$TARGET/screensavers/"*.png 2>/dev/null || true
+  cp "$ROOT/WebLaunch/screensavers/"*.png "$TARGET/screensavers/" 2>/dev/null || true
+  rm -f "$TARGET/screensavers"/._* 2>/dev/null || true
+fi
+
 if [[ -n "$URL_OVERRIDE" ]]; then
   printf '%s\n' "$URL_OVERRIDE" > "$TARGET/url.txt"
   printf 'var settings = { url: "%s" };\n' "$URL_OVERRIDE" > "$TARGET/settings.js"

@@ -7,7 +7,7 @@ description = "李老师：飞书与 OpenCode 的轻量桥接"
 default-run = "mr-li"
 
 [features]
-pose = ["dep:ort", "dep:ort-sys", "dep:image", "dep:fontdue"]
+pose = ["dep:ort", "dep:ort-sys", "dep:fontdue"]
 
 [[bin]]
 name = "mr-li-pose"
@@ -43,7 +43,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "v5"] }
 ort = { version = "=2.0.0-rc.4", default-features = false, features = ["load-dynamic"], optional = true }
 ort-sys = { version = "=2.0.0-rc.4", default-features = false, features = ["load-dynamic"], optional = true }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"], optional = true }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 fontdue = { version = "0.9.4", optional = true }
 

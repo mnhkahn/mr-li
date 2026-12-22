@@ -802,10 +802,7 @@ mod tests {
         assert_eq!(tick(&mut s, true, OFF), Some(MUSIC.into()));
         assert_eq!(tick(&mut s, true, READING), None);
         assert_eq!(tick_voice(&mut s, true, true, READING), Some(MUSIC.into()));
-        assert_eq!(
-            tick_voice(&mut s, true, false, MUSIC),
-            Some(READING.into())
-        );
+        assert_eq!(tick_voice(&mut s, true, false, MUSIC), Some(READING.into()));
         assert_eq!(tick(&mut s, true, READING), None);
     }
 

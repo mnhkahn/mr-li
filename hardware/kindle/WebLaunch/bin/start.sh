@@ -65,9 +65,16 @@ if [ -f "$APP_DIR/bin/helper.sh" ]; then
     sh "$APP_DIR/bin/helper.sh" </dev/null >/dev/null 2>&1 &
 fi
 
-# Start overnight deep-sleep manager (00:00-08:00 Beijing time) detached from KUAL
-if [ -f "$APP_DIR/bin/night_sleep.sh" ]; then
-    sh "$APP_DIR/bin/night_sleep.sh" </dev/null >/dev/null 2>&1 &
+# Stop legacy night_sleep daemon if still running (native cover/button sleep is now enabled)
+if [ -f /tmp/mrli_sleep.pid ]; then
+    kill "$(cat /tmp/mrli_sleep.pid 2>/dev/null)" 2>/dev/null || true
+    rm -f /tmp/mrli_sleep.pid
+fi
+
+# Apply cached custom E-Ink wallpapers immediately, then sync latest over Wi-Fi in background
+if [ -f "$APP_DIR/bin/screensaver.sh" ]; then
+    sh "$APP_DIR/bin/screensaver.sh" </dev/null >/dev/null 2>&1 || true
+    sh "$APP_DIR/bin/screensaver.sh" sync </dev/null >/dev/null 2>&1 &
 fi
 
 # Force frontlight completely off (lipc + warm light + sysfs fallback for older PW/Voyage)
@@ -87,7 +94,8 @@ turn_off_frontlight() {
     sleep 1
     turn_off_frontlight
     lipc-set-prop com.lab126.btfd BTenable 0 2>/dev/null || true
-    lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null || true
+    # Allow native Kindle screensaver & Suspend-to-RAM on cover close / power button / idle
+    lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null || true
     lipc-set-prop com.lab126.appmgrd stop "$APP_ID" 2>/dev/null || true
     sleep 1
     OUT=$(lipc-set-prop com.lab126.appmgrd start "app://$APP_ID" 2>&1)

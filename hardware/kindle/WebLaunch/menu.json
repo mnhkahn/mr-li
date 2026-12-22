@@ -5,6 +5,18 @@
       "action": "bin/start.sh"
     },
     {
+      "name": "Sync Wallpapers (Wi-Fi)",
+      "action": "bin/screensaver.sh sync"
+    },
+    {
+      "name": "Apply Local Wallpapers",
+      "action": "bin/screensaver.sh"
+    },
+    {
+      "name": "Restore Stock Wallpapers",
+      "action": "bin/screensaver.sh restore"
+    },
+    {
       "name": "Restore Reading Mode",
       "action": "bin/restore.sh"
     }

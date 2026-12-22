@@ -52,7 +52,12 @@ async fn is_workday(date: NaiveDate) -> bool {
         return false;
     }
     let day = date.to_string();
-    match news::run_cyeam(&["date", "holiday", &day, "--json"], Duration::from_secs(15)).await {
+    match news::run_cyeam(
+        &["date", "holiday", &day, "--json"],
+        Duration::from_secs(15),
+    )
+    .await
+    {
         Ok(data) => parse_workday(date, Some(&data)),
         Err(error) => {
             tracing::warn!(%error, date = %day, "查询节假日失败，按周一至周四判断工作日");
@@ -148,13 +153,21 @@ async fn check_once(cfg: &Config, ha: &Settings) {
             tracing::debug!(entity_id, "摄像头已开启");
         }
         CameraPower::Off => {
-            tracing::info!(entity_id, state = raw_state, "工作日学习时段摄像头未开启，播放语音提醒");
+            tracing::info!(
+                entity_id,
+                state = raw_state,
+                "工作日学习时段摄像头未开启，播放语音提醒"
+            );
             if let Err(error) = speech::speak_progress(cfg, REMINDER_TEXT).await {
                 tracing::warn!(%error, "摄像头开启提醒语音播报失败");
             }
         }
         CameraPower::Unknown => {
-            tracing::debug!(entity_id, state = raw_state, "摄像头开关状态未知，跳过本次提醒");
+            tracing::debug!(
+                entity_id,
+                state = raw_state,
+                "摄像头开关状态未知，跳过本次提醒"
+            );
         }
     }
 }
@@ -212,10 +225,7 @@ mod tests {
         );
         assert_eq!(
             check_slot(parse("2026-12-21T19:55:00+08:00")),
-            Some((
-                NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(),
-                19 * 12 + 11
-            ))
+            Some((NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(), 19 * 12 + 11))
         );
         assert_eq!(check_slot(parse("2026-12-21T20:00:00+08:00")), None);
     }
@@ -235,19 +245,23 @@ mod tests {
         assert!(!parse_workday(sun, None));
 
         // Friday is always skipped even when not a holiday
-        let normal_fri = json!({"date": "2026-12-25", "is_holiday": false, "is_adjusted_workday": false});
+        let normal_fri =
+            json!({"date": "2026-12-25", "is_holiday": false, "is_adjusted_workday": false});
         assert!(!parse_workday(fri, Some(&normal_fri)));
 
         // Weekday that is a national holiday -> NOT workday
-        let holiday = json!({"date": "2026-12-21", "is_holiday": true, "is_adjusted_workday": false});
+        let holiday =
+            json!({"date": "2026-12-21", "is_holiday": true, "is_adjusted_workday": false});
         assert!(!parse_workday(mon, Some(&holiday)));
 
         // Weekend that is an adjusted workday (调休补班) -> workday
-        let adjusted = json!({"date": "2026-12-20", "is_holiday": false, "is_adjusted_workday": true});
+        let adjusted =
+            json!({"date": "2026-12-20", "is_holiday": false, "is_adjusted_workday": true});
         assert!(parse_workday(sun, Some(&adjusted)));
 
         // Regular weekday with calendar data
-        let normal = json!({"date": "2026-12-21", "is_holiday": false, "is_adjusted_workday": false});
+        let normal =
+            json!({"date": "2026-12-21", "is_holiday": false, "is_adjusted_workday": false});
         assert!(parse_workday(mon, Some(&normal)));
     }
 
@@ -269,7 +283,8 @@ mod tests {
         assert_eq!(camera_power(found), CameraPower::Off);
 
         // Explicit entity override
-        let explicit = find_camera_switch(&states, "switch.zhimi_cn_53735372_m1_on_p_2_1", "").unwrap();
+        let explicit =
+            find_camera_switch(&states, "switch.zhimi_cn_53735372_m1_on_p_2_1", "").unwrap();
         assert_eq!(
             explicit["entity_id"].as_str(),
             Some("switch.zhimi_cn_53735372_m1_on_p_2_1")

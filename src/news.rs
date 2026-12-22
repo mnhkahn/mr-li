@@ -922,11 +922,7 @@ pub(crate) fn parse_mail_beijing_date(msg: &Value) -> Option<NaiveDate> {
     None
 }
 
-pub(crate) fn extract_recent_mail_entries(
-    data: &Value,
-    yesterday: NaiveDate,
-    today: NaiveDate,
-) -> (usize, Vec<MailEntry>) {
+fn extract_mail_pairs(data: &Value) -> Vec<(Option<String>, &Value)> {
     let mut pairs: Vec<(Option<String>, &Value)> = Vec::new();
     if let Some(arr) = data.as_array() {
         pairs.extend(arr.iter().filter(|v| v.is_object()).map(|v| (None, v)));
@@ -966,6 +962,52 @@ pub(crate) fn extract_recent_mail_entries(
             }
         }
     }
+    pairs
+}
+
+pub(crate) fn collect_unread_mail_ids_by_account(
+    data: &Value,
+    yesterday: NaiveDate,
+    today: NaiveDate,
+) -> Vec<(String, Vec<String>)> {
+    let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
+    for (parent_acc, msg) in extract_mail_pairs(data) {
+        if msg.get("unread").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        if !matches!(parse_mail_beijing_date(msg), Some(d) if d == yesterday || d == today) {
+            continue;
+        }
+        let Some(uid) = value_as_id_string(msg.get("uid").or_else(|| msg.get("id"))) else {
+            continue;
+        };
+        let Some(account) = msg
+            .get("account")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or(parent_acc)
+        else {
+            continue;
+        };
+        if let Some((_, ids)) = grouped.iter_mut().find(|(acc, _)| acc == &account) {
+            if !ids.contains(&uid) {
+                ids.push(uid);
+            }
+        } else {
+            grouped.push((account, vec![uid]));
+        }
+    }
+    grouped
+}
+
+pub(crate) fn extract_recent_mail_entries(
+    data: &Value,
+    yesterday: NaiveDate,
+    today: NaiveDate,
+) -> (usize, Vec<MailEntry>) {
+    let pairs = extract_mail_pairs(data);
 
     let matched: Vec<(Option<String>, &Value)> = pairs
         .into_iter()
@@ -1404,7 +1446,39 @@ pub(crate) fn format_unread_mail(messages: &[&Value]) -> String {
     format_unread_mail_from_parts(count, &subjects)
 }
 
-async fn fetch_unread_mail(cfg: &Config, today: NaiveDate) -> Result<String> {
+async fn mark_mails_read(data: &Value, yesterday: NaiveDate, today: NaiveDate) {
+    for (account, ids) in collect_unread_mail_ids_by_account(data, yesterday, today) {
+        let count = ids.len();
+        let result = if count == 1 {
+            run_cyeam(
+                &["mail", "mark-read", &account, &ids[0]],
+                Duration::from_secs(20),
+            )
+            .await
+        } else {
+            let joined = ids.join(",");
+            run_cyeam(
+                &["mail", "mark-read", &account, "--uids", &joined],
+                Duration::from_secs(20),
+            )
+            .await
+        };
+        match result {
+            Ok(_) => {
+                tracing::info!(
+                    account = %account,
+                    count,
+                    "早间播报已将读取的未读邮件标记为已读"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%error, account = %account, count, "标记早间邮件已读失败");
+            }
+        }
+    }
+}
+
+async fn fetch_unread_mail(cfg: &Config, today: NaiveDate, mark_read: bool) -> Result<String> {
     let yesterday = today - chrono::Duration::days(1);
     let all_cmd = ["mail", "list", "--all", "--limit", MAIL_LIST_LIMIT];
     let local_cmd = ["mail", "local", "list", "--limit", MAIL_LIST_LIMIT];
@@ -1432,9 +1506,6 @@ async fn fetch_unread_mail(cfg: &Config, today: NaiveDate) -> Result<String> {
                     selected_count = selected.len(),
                     "早间邮件模型筛选完成"
                 );
-                if selected.is_empty() {
-                    continue;
-                }
                 let mut summaries = Vec::with_capacity(selected.len());
                 for entry in selected {
                     let body = fetch_mail_body(entry, is_local).await;
@@ -1442,6 +1513,9 @@ async fn fetch_unread_mail(cfg: &Config, today: NaiveDate) -> Result<String> {
                     if !summary.is_empty() && !summaries.contains(&summary) {
                         summaries.push(summary);
                     }
+                }
+                if !is_local && mark_read {
+                    mark_mails_read(&data, yesterday, today).await;
                 }
                 if summaries.is_empty() {
                     continue;
@@ -2081,7 +2155,7 @@ async fn run_prepare(cfg: &Config, day: NaiveDate, preview: bool) -> Result<Stri
             .as_ref()
             .map(|a| a.morning_text.as_str())
             .unwrap_or("");
-        let mail_text = match fetch_unread_mail(cfg, day).await {
+        let mail_text = match fetch_unread_mail(cfg, day, !preview).await {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(%e, %date, "unread_mail 查询失败");
@@ -2524,6 +2598,17 @@ mod tests {
         assert_eq!(entries[3].uid.as_deref(), Some("abc"));
         assert_eq!(entries[3].from, "招商银行");
         assert_eq!(entries[3].snippet, "本期账单 3200元，请按时还款。");
+
+        assert_eq!(
+            collect_unread_mail_ids_by_account(&multi, yesterday, today),
+            vec![
+                (
+                    "gmail".to_string(),
+                    vec!["101".to_string(), "104".to_string()]
+                ),
+                ("icloud".to_string(), vec!["abc".to_string()]),
+            ]
+        );
 
         assert_eq!(
             parse_selected_mail_indices("<think>pick 2</think>\n2, 5", 6),

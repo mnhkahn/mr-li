@@ -75,6 +75,7 @@ pub fn tools() -> Value {
         {"name":"teacher_posture","description":"单次坐姿检测并发送标注图，或开启/停止当前聊天的定时坐姿监测。定时监测跟随平板作业计时，默认每60秒采样、每10分钟汇总；interval_seconds支持30–3600。","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["check","start","stop"]},"interval_seconds":{"type":"integer","minimum":30,"maximum":3600}},"required":["action"]}},
         {"name":"teacher_notice","description":"给学习平板首页发送文字通知，或取消当前用户在当前聊天尚未送达的通知。保存/排队不代表送达；用teacher_query notices查询确认。","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["send","cancel"]},"text":{"type":"string","minLength":1,"maxLength":2000},"device_id":{"type":"string"},"notice_id":{"type":"string"}},"required":["action"]}},
         {"name":"teacher_proxy","description":"查询Mac mini代理节点、按国家/地区筛选、测试延迟或按用户要求切换。status/countries/list为查询；test无country测当前节点，有country批量测3次并排名（all为全部）；auto按country测速并切换最低延迟节点，未指定国家时比较全部节点。延迟不是下载带宽，国家按节点名称识别。set需要node唯一名称或关键字。仅在用户要求切换时使用set/auto。","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","list","countries","test","set","auto"]},"country":{"type":"string","minLength":1,"maxLength":80},"node":{"type":"string","minLength":1,"maxLength":200}},"required":["action"]}},
+        {"name":"teacher_download","description":"高并发下载文件（基于 aria2c，默认16线程并发，支持多任务并行）。外网链接默认自动检测并使用本地 Clash/Mihomo 代理，内网/国内链接自动直连；也可用 proxy 参数强制 on/off。start 提交一个或多个链接（空格分隔）开始下载，短时间完成直接返回路径，大文件转后台下载并在完成后自动通知；status 查看进度；list 列出任务；cancel 取消任务。","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","status","list","cancel"]},"url":{"type":"string","minLength":1,"maxLength":4096,"description":"start 时必填，一个或多个下载链接（空格分隔），支持 http/https/ftp/sftp/magnet"},"proxy":{"type":"string","enum":["auto","on","off"],"description":"代理策略：auto（默认，外网自动走Clash）、on（强制Clash）、off（强制直连）"},"file_name":{"type":"string","minLength":1,"maxLength":200,"description":"可选，自定义保存文件名（仅单链接有效）"},"sub_dir":{"type":"string","minLength":1,"maxLength":200,"description":"可选，保存到下载目录下的相对子目录"},"connections":{"type":"integer","minimum":1,"maximum":16,"description":"可选，单文件并发连接数（1-16，默认16）"},"task_id":{"type":"string","minLength":1,"maxLength":80,"description":"status 可选，cancel 必填"}},"required":["action"]}},
         {"name":"teacher_music","description":"控制 Mac mini 音乐 App。play 开始或恢复播放，也可传歌曲名（命令行播放模式）或资料库歌曲 ID（音乐 App 模式）；artist 按歌手名随机播放资料库中的一首歌；random 随机播放资料库中的一首歌；playlist 按名称顺序播放本地歌单；album 按曲序播放本地专辑；playlists 列出本地歌单；pause 暂停；next 下一首；prev 上一首；status 查看当前歌曲和播放状态；search 在线搜歌，find 搜索资料库；list 列出资料库歌曲，可传页码；open 用 Apple Music 歌曲链接打开歌曲页。parameter 按操作传歌曲 ID、关键词、页码或链接。打开歌曲页后需要在 App 点播放。","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["play","artist","random","playlist","playlists","album","pause","next","prev","status","search","find","list","open"]},"parameter":{"type":"string","minLength":1,"maxLength":1024}},"required":["action"]}},
         {"name":"teacher_memory","description":"保存、更新或忘记一条长期记忆。只在当前用户明确要求时操作；同标签保存会更新已有内容。删除前调用 teacher_query memory 核对标签。","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["save","forget"]},"label":{"type":"string","minLength":1,"maxLength":100},"value":{"type":"string","minLength":1,"maxLength":2000,"description":"保存或更新时必填"}},"required":["action","label"]}},
         {"name":"teacher_query","description":"只读查询当前会话任务、状态、设备入口、定时任务、通知送达、播报收件箱、已保存的长期记忆、技能或MCP连接。task需要task_id。查询范围由当前请求决定。","inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["tasks","task","status","channel","cron","posture","notices","inbox","memory","skills","mcp","help"]},"task_id":{"type":"string"}},"required":["kind"]},"annotations":{"readOnlyHint":true}}
@@ -207,6 +208,56 @@ async fn command(bridge: &Bridge, name: &str, args: &Value) -> Result<String> {
             );
             format!("/music {action} {parameter}").trim_end().to_owned()
         }
+        "teacher_download" => match action {
+            "list" => "/download list".into(),
+            "status" => match args["task_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(_) => format!("/download status {}", identifier(args, "task_id")?),
+                None => "/download status".into(),
+            },
+            "cancel" => format!("/download cancel {}", identifier(args, "task_id")?),
+            "start" => {
+                let url = argument(args, "url")?.trim();
+                ensure!(
+                    !url.chars().any(char::is_control),
+                    "下载链接不能包含控制字符"
+                );
+                let mut parts = vec!["/download".to_owned(), url.to_owned()];
+                match args["proxy"].as_str().unwrap_or("auto") {
+                    "on" => parts.push("--proxy".into()),
+                    "off" => parts.push("--direct".into()),
+                    _ => {}
+                }
+                if let Some(name) = args["file_name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    crate::files::validate_name(name)?;
+                    parts.push("--name".into());
+                    parts.push(format!("\"{}\"", name.replace('"', "\\\"")));
+                }
+                if let Some(dir) = args["sub_dir"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ensure!(!dir.chars().any(char::is_control), "子目录不能包含控制字符");
+                    parts.push("--dir".into());
+                    parts.push(format!("\"{}\"", dir.replace('"', "\\\"")));
+                }
+                if args.get("connections").is_some() {
+                    let conns = number(args, "connections", 16, 1, 16)?;
+                    parts.push("-x".into());
+                    parts.push(conns.to_string());
+                }
+                parts.join(" ")
+            }
+            _ => bail!("未知下载操作"),
+        },
         "teacher_proxy" => {
             let country = args["country"].as_str().unwrap_or("").trim();
             let node = args["node"].as_str().unwrap_or("").trim();
@@ -331,6 +382,8 @@ async fn call(bridge: &Bridge, name: &str, args: &Value) -> Result<Value> {
                 Some("status" | "search" | "list" | "find" | "playlists")
             ))
         || (name == "teacher_proxy" && !matches!(args["action"].as_str(), Some("set" | "auto")))
+        || (name == "teacher_download"
+            && matches!(args["action"].as_str(), Some("status" | "list")))
     {
         let mut j = parent.clone();
         j.text = text;
@@ -795,6 +848,21 @@ mod tests {
                 "/proxy set HK-1",
             ),
             (
+                "teacher_download",
+                json!({"action":"start","url":"https://github.com/a/b.tar.gz","proxy":"on","connections":16}),
+                "/download https://github.com/a/b.tar.gz --proxy -x 16",
+            ),
+            (
+                "teacher_download",
+                json!({"action":"list"}),
+                "/download list",
+            ),
+            (
+                "teacher_download",
+                json!({"action":"cancel","task_id":"dl-12345678"}),
+                "/download cancel dl-12345678",
+            ),
+            (
                 "teacher_camera",
                 json!({"action":"video","seconds":30}),
                 "/video 30",
@@ -869,7 +937,7 @@ mod tests {
         ] {
             assert!(command(&f.bridge, "teacher_proxy", &args).await.is_err());
         }
-        assert_eq!(tools().as_array().unwrap().len(), 12);
+        assert_eq!(tools().as_array().unwrap().len(), 13);
         let music = json!({"action":"find","parameter":"周杰伦 晴天"});
         assert_eq!(
             command(&f.bridge, "teacher_music", &music).await?,

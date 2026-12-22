@@ -268,7 +268,7 @@ async fn ui_page() -> Html<&'static str> {
     Html(TRACE_HTML)
 }
 
-pub async fn serve(data_dir: PathBuf) -> Result<()> {
+pub async fn serve(data_dir: PathBuf, download_dir: PathBuf) -> Result<()> {
     let hub = TraceHub::init(&data_dir);
     let addr = listen_addr();
     let ha = crate::home_assistant::Settings::load().ok().flatten();
@@ -281,9 +281,10 @@ pub async fn serve(data_dir: PathBuf) -> Result<()> {
         .route("/api/traces/stream", get(api_stream))
         .route("/api/test-route", post(api_test_route))
         .with_state(hub)
-        .merge(crate::kindle::router(kindle_state));
+        .merge(crate::kindle::router(kindle_state))
+        .merge(crate::download::router(download_dir));
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!(addr = %addr, "Web 服务已启动（Trace: / ，Kindle 中控: /kindle）");
+    tracing::info!(addr = %addr, "Web 服务已启动（Trace: / ，Kindle 中控: /kindle ，共享下载: /downloads/）");
     axum::serve(listener, app).await?;
     Ok(())
 }

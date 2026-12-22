@@ -43,7 +43,8 @@ const MAIL_BODY_PROMPT_CHARS: usize = 600;
 const MAIL_SELECT_SYSTEM_PROMPT: &str = "你是早间邮件筛选助手。从下面昨天到今早的邮件列表中，挑出最多2封最有价值的邮件（如工作沟通、账单还款、行程航班、重要通知、安全提醒、个人来信等；未读邮件可优先），过滤掉明显的广告促销和垃圾群发。只输出选中的邮件编号，用英文逗号分隔（如 2,5）；如果全部都是纯广告垃圾才输出 NONE。不要解释。";
 const MAIL_SUMMARIZE_SYSTEM_PROMPT: &str = "你是早间语音播报助手。根据下面这封邮件的发件人、主题和正文，用一句自然简短的中文概括核心内容（如为外文请直接翻译并用中文概括），适合语音朗读，不超过35个字。只输出概括后的中文句子，不要引号、序号、前缀或解释。";
 const OPENROUTER_CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
-const MAIL_TRANSLATE_TIMEOUT: Duration = Duration::from_secs(18);
+const MAIL_TRANSLATE_TIMEOUT: Duration = Duration::from_secs(30);
+const LLM_MIN_MAX_TOKENS: u32 = 4096;
 const TODO_MAX_ITEMS: usize = 3;
 const MAX_SCRIPT_CHARS: usize = 500;
 const CHINESE_DIGITS: [char; 10] = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
@@ -1135,7 +1136,16 @@ async fn call_chat_completion_raw(
     let content = body
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
-        .context("模型响应缺少 content")?;
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| {
+            let finish_reason = body
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let resp_model = body.get("model").and_then(Value::as_str).unwrap_or(model);
+            format!("模型响应缺少 content (model={resp_model}, finish_reason={finish_reason})")
+        })?;
     Ok(content.to_string())
 }
 
@@ -1162,6 +1172,7 @@ pub(crate) async fn call_llm(
     task_label: &str,
 ) -> Result<String> {
     let mut last_error = anyhow!("{task_label}无可用模型");
+    let effective_max_tokens = max_tokens.max(LLM_MIN_MAX_TOKENS);
 
     let api_key = cfg.openrouter_api_key.trim();
     if !api_key.is_empty() {
@@ -1171,7 +1182,7 @@ pub(crate) async fn call_llm(
             crate::agent::openrouter::MODEL,
             system_prompt,
             user_prompt,
-            max_tokens,
+            effective_max_tokens,
             false,
         )
         .await
@@ -1247,7 +1258,15 @@ async fn select_valuable_mail_entries<'a>(
         .collect::<Vec<_>>()
         .join("\n");
 
-    match call_llm(cfg, MAIL_SELECT_SYSTEM_PROMPT, &list_text, 48, "筛选邮件").await {
+    match call_llm(
+        cfg,
+        MAIL_SELECT_SYSTEM_PROMPT,
+        &list_text,
+        LLM_MIN_MAX_TOKENS,
+        "筛选邮件",
+    )
+    .await
+    {
         Ok(raw) => match parse_selected_mail_indices(&raw, entries.len()) {
             Some(indices) => indices.into_iter().map(|idx| &entries[idx]).collect(),
             None => {
@@ -1314,7 +1333,7 @@ async fn summarize_mail_entry(cfg: &Config, entry: &MailEntry, body: &str) -> St
         cfg,
         MAIL_SUMMARIZE_SYSTEM_PROMPT,
         &user_prompt,
-        96,
+        LLM_MIN_MAX_TOKENS,
         "总结邮件",
     )
     .await
@@ -1408,9 +1427,13 @@ async fn fetch_unread_mail(cfg: &Config, today: NaiveDate) -> Result<String> {
                     continue;
                 }
                 let selected = select_valuable_mail_entries(cfg, &entries).await;
-                tracing::info!(selected_count = selected.len(), "早间邮件模型筛选完成");
+                tracing::info!(
+                    is_local,
+                    selected_count = selected.len(),
+                    "早间邮件模型筛选完成"
+                );
                 if selected.is_empty() {
-                    return Ok(String::new());
+                    continue;
                 }
                 let mut summaries = Vec::with_capacity(selected.len());
                 for entry in selected {
@@ -1419,6 +1442,9 @@ async fn fetch_unread_mail(cfg: &Config, today: NaiveDate) -> Result<String> {
                     if !summary.is_empty() && !summaries.contains(&summary) {
                         summaries.push(summary);
                     }
+                }
+                if summaries.is_empty() {
+                    continue;
                 }
                 return Ok(format_mail_summaries(count, &summaries));
             }

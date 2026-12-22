@@ -54,6 +54,11 @@ pub struct Config {
     pub posture_voice: String,
     pub posture_audio_device: String,
     pub voice: crate::voice::Settings,
+    pub download_dir: PathBuf,
+    pub aria2_bin: String,
+    pub download_proxy: String,
+    pub download_max_concurrent: usize,
+    pub download_connections: u8,
 }
 #[derive(Clone)]
 pub struct WechatSettings {
@@ -257,7 +262,99 @@ impl Config {
                 "false" => false,
                 _ => bail!("MR_LI_DIRECT_NETWORK 必须是 true 或 false"),
             },
+            download_dir: PathBuf::from(get("MR_LI_DOWNLOAD_DIR", "downloads")),
+            aria2_bin: get("MR_LI_ARIA2_BIN", "aria2c"),
+            download_proxy: get("MR_LI_DOWNLOAD_PROXY", ""),
+            download_max_concurrent: get(
+                "MR_LI_DOWNLOAD_MAX_CONCURRENT",
+                &crate::download::DEFAULT_MAX_CONCURRENT.to_string(),
+            )
+            .parse::<usize>()
+            .context("MR_LI_DOWNLOAD_MAX_CONCURRENT 必须是正整数")?
+            .clamp(1, 32),
+            download_connections: get(
+                "MR_LI_DOWNLOAD_CONNECTIONS",
+                &crate::download::DEFAULT_CONNECTIONS.to_string(),
+            )
+            .parse::<u8>()
+            .context("MR_LI_DOWNLOAD_CONNECTIONS 必须是 1–16 的整数")?
+            .clamp(1, 16),
         })
+    }
+
+    /// Minimal configuration for standalone CLI `mr-li download ...` without Feishu/OpenCode env vars.
+    pub fn standalone_download(workspace: PathBuf) -> Self {
+        let get = |k: &str, d: &str| env::var(k).unwrap_or_else(|_| d.into());
+        Self {
+            voice: crate::voice::Settings::from_settings(|_, d| d.into()),
+            home_assistant: None,
+            wechat: None,
+            music_storefront: crate::music::DEFAULT_STOREFRONT.into(),
+            music_media_dir: String::new(),
+            desk_lamp_entity: String::new(),
+            tablet_listen: "127.0.0.1:8787".into(),
+            tablet_public_url: String::new(),
+            app_id: String::new(),
+            app_secret: String::new(),
+            feishu_base_url: "https://open.feishu.cn".into(),
+            allowed: vec![],
+            allowed_chats: vec![],
+            opencode_url: "http://127.0.0.1:4096".into(),
+            password: String::new(),
+            username: "opencode".into(),
+            workspace,
+            data_dir: PathBuf::from(get("MR_LI_DATA_DIR", ".data")),
+            homework_cli: "cyeam".into(),
+            model: None,
+            agent: "build".into(),
+            task_timeout: Duration::from_secs(1800),
+            opencode_bin: "opencode".into(),
+            antigravity_bin: "agy".into(),
+            kilo_bin: "kilo".into(),
+            trae_bin: "traecli".into(),
+            cline_bin: "cline".into(),
+            cline_model: String::new(),
+            openrouter_api_key: String::new(),
+            amap_api_key: String::new(),
+            free_only: true,
+            direct_network: true,
+            homebridge_config: PathBuf::new(),
+            camera_did: String::new(),
+            camera_switch_entity: String::new(),
+            ffmpeg_bin: "ffmpeg".into(),
+            posture_auto_frame: false,
+            pose_bin: "bin/mr-li-pose".into(),
+            pose_model: PathBuf::new(),
+            pose_detector: None,
+            pose_roi: String::new(),
+            photo_archive_dir: PathBuf::from("photos"),
+            resource_dir: PathBuf::from("resource"),
+            speech_program: "/usr/bin/say".into(),
+            focus_assertions: None,
+            news_enabled: false,
+            speak_voice: "Ting-Ting".into(),
+            speak_audio_device: "Built-in Output".into(),
+            posture_speech: false,
+            posture_voice: "Ting-Ting".into(),
+            posture_audio_device: "Built-in Output".into(),
+            download_dir: PathBuf::from(get("MR_LI_DOWNLOAD_DIR", "downloads")),
+            aria2_bin: get("MR_LI_ARIA2_BIN", "aria2c"),
+            download_proxy: get("MR_LI_DOWNLOAD_PROXY", ""),
+            download_max_concurrent: get(
+                "MR_LI_DOWNLOAD_MAX_CONCURRENT",
+                &crate::download::DEFAULT_MAX_CONCURRENT.to_string(),
+            )
+            .parse::<usize>()
+            .unwrap_or(crate::download::DEFAULT_MAX_CONCURRENT)
+            .clamp(1, 32),
+            download_connections: get(
+                "MR_LI_DOWNLOAD_CONNECTIONS",
+                &crate::download::DEFAULT_CONNECTIONS.to_string(),
+            )
+            .parse::<u8>()
+            .unwrap_or(crate::download::DEFAULT_CONNECTIONS)
+            .clamp(1, 16),
+        }
     }
 }
 
@@ -317,6 +414,11 @@ impl Config {
             posture_speech: false,
             posture_voice: "Ting-Ting".into(),
             posture_audio_device: "Built-in Output".into(),
+            download_dir: PathBuf::from("downloads"),
+            aria2_bin: "aria2c".into(),
+            download_proxy: String::new(),
+            download_max_concurrent: crate::download::DEFAULT_MAX_CONCURRENT,
+            download_connections: crate::download::DEFAULT_CONNECTIONS,
         }
     }
 }

@@ -277,7 +277,7 @@ async fn generate_welcome_text(
     history: &[String],
 ) -> (String, &'static str) {
     let prompt = build_welcome_prompt(homework_summary, history);
-    match news::call_llm(cfg, WELCOME_SYSTEM_PROMPT, &prompt, 180, "生成欢迎语").await {
+    match news::call_llm(cfg, WELCOME_SYSTEM_PROMPT, &prompt, 4096, "生成欢迎语").await {
         Ok(raw) => {
             if let Some(cleaned) = sanitize_welcome_text(&raw)
                 && !history.iter().any(|h| h == &cleaned)

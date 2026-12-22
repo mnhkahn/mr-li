@@ -4,6 +4,7 @@ mod builtin;
 mod camera;
 mod commands;
 mod config;
+mod download;
 mod feishu;
 mod files;
 mod forms;
@@ -49,6 +50,19 @@ async fn main() -> Result<()> {
     if mode == "proxy" {
         let args = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
         println!("{}", proxy::command(&args).await?);
+        return Ok(());
+    }
+    if mode == "download" {
+        let args = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
+        let cfg = config::Config::load(true).unwrap_or_else(|_| {
+            let mut c = config::Config::load(true).ok();
+            c.take().unwrap_or_else(|| {
+                // Allow standalone CLI `mr-li download <url>` even without Feishu/OpenCode env vars.
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                config::Config::standalone_download(cwd)
+            })
+        });
+        println!("{}", download::command(&cfg, &args, true, None).await?);
         return Ok(());
     }
     if mode == "music-playlist-worker" {
@@ -104,7 +118,10 @@ async fn main() -> Result<()> {
     }
     if mode == "trace-server" {
         let data_dir = std::env::var("MR_LI_DATA_DIR").unwrap_or_else(|_| ".data".into());
-        return trace::serve(std::path::PathBuf::from(data_dir)).await;
+        let download_dir = std::env::var("MR_LI_DOWNLOAD_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("downloads"));
+        return trace::serve(std::path::PathBuf::from(data_dir), download_dir).await;
     }
     let cfg = Arc::new(config::Config::load(mode == "enroll")?);
     if mode == "memory-import" {
@@ -313,7 +330,10 @@ async fn main() -> Result<()> {
         _=voice::maintain(bridge.cfg.clone())=>{},
         r=posture::follow_homework(&bridge.cfg, &store)=>r?,
         r=tablet.serve()=>r?,
-        r=trace::serve(bridge.cfg.data_dir.clone())=>r?,
+        r=trace::serve(
+            bridge.cfg.data_dir.clone(),
+            download::resolve_download_dir(&bridge.cfg, None)?,
+        )=>r?,
         _=async {if let Some(ha)=&bridge.cfg.home_assistant {ha.maintain(&oc).await}else{std::future::pending::<()>().await}}=>{},
         _=welcome::maintain(bridge.cfg.clone())=>{},
         _=tokio::signal::ctrl_c()=>{},

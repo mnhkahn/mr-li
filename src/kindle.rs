@@ -42,7 +42,7 @@ const SLOGAN_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const CALENDAR_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const POLL_INTERVAL_SECS: u64 = 15 * 60; // 15 minutes short-poll, diff-only updates
 const QUIET_END_HOUR: u32 = 8; // Overnight quiet hours: 00:00-08:00 Beijing time
-const UI_VERSION: u32 = 17;
+const UI_VERSION: u32 = 18;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WeatherSnapshot {
@@ -124,7 +124,7 @@ struct EntityOverrides {
     light: Option<String>,
     lamp_mode: Option<String>,
     curtain: Option<String>,
-    curtain_stop: Option<String>,
+    camera: Option<String>,
     projector: Option<String>,
     tencent: Option<String>,
     purifier: Option<String>,
@@ -157,7 +157,8 @@ impl EntityOverrides {
                 .or_else(|| get_opt("MR_LI_DESK_LAMP_ENTITY")),
             lamp_mode: get_opt("MR_LI_KINDLE_LAMP_MODE_ENTITY"),
             curtain: get_opt("MR_LI_KINDLE_CURTAIN_ENTITY"),
-            curtain_stop: get_opt("MR_LI_KINDLE_CURTAIN_STOP_ENTITY"),
+            camera: get_opt("MR_LI_KINDLE_CAMERA_ENTITY")
+                .or_else(|| get_opt("MR_LI_CAMERA_SWITCH_ENTITY")),
             projector: get_opt("MR_LI_KINDLE_PROJECTOR_ENTITY"),
             tencent: get_opt("MR_LI_KINDLE_TENCENT_ENTITY"),
             purifier: get_opt("MR_LI_KINDLE_PURIFIER_ENTITY"),
@@ -577,7 +578,7 @@ impl KindleState {
                 "light" => "MR_LI_KINDLE_LIGHT_ENTITY",
                 "lamp_mode" => "MR_LI_KINDLE_LAMP_MODE_ENTITY",
                 "curtain_open" | "curtain_close" => "MR_LI_KINDLE_CURTAIN_ENTITY",
-                "curtain_stop" => "MR_LI_KINDLE_CURTAIN_STOP_ENTITY",
+                "camera" => "MR_LI_CAMERA_SWITCH_ENTITY",
                 "projector_on" => "MR_LI_KINDLE_PROJECTOR_ENTITY",
                 "tencent_video" => "MR_LI_KINDLE_TENCENT_ENTITY",
                 "purifier" => "MR_LI_KINDLE_PURIFIER_ENTITY",
@@ -666,7 +667,18 @@ impl KindleState {
             }
             "curtain_open" => Ok("已执行：开窗帘".into()),
             "curtain_close" => Ok("已执行：关窗帘".into()),
-            "curtain_stop" => Ok("已执行：窗帘停止".into()),
+            "camera" => {
+                if let Some(s) = slots.iter_mut().find(|s| s.id == "camera") {
+                    s.active = !s.active;
+                    s.status_text = if s.active {
+                        "已开启".into()
+                    } else {
+                        "已关闭".into()
+                    };
+                    return Ok(format!("摄像头：{}", s.status_text));
+                }
+                anyhow::bail!("未找到摄像头槽位")
+            }
             "projector_on" => {
                 if let Some(s) = slots.iter_mut().find(|s| s.id == "projector_on") {
                     s.active = !s.active;
@@ -1041,12 +1053,12 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
         &[],
         false,
     );
-    let curtain_stop_st = find_device(
+    let camera_st = find_device(
         states,
-        ov.curtain_stop.as_deref(),
-        &["script", "cover", "button"],
-        &["停止", "stop"],
-        &["学习", "learn", "确认", "启用", "禁用", "enable", "disable"],
+        ov.camera.as_deref(),
+        &["switch"],
+        &["摄像头", "摄像机", "camera"],
+        &["巡航", "指示灯", "indicator", "夜视", "侦测"],
         false,
     );
     let tencent_st = find_device(
@@ -1165,7 +1177,7 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
         momentary_slot("tencent_video", "腾讯视频", tencent_st),
         toggle_slot("fan", "电扇", "运行中", fan_st),
         momentary_slot("curtain_open", "开窗帘", curtain_st),
-        momentary_slot("curtain_stop", "停窗帘", curtain_stop_st),
+        toggle_slot("camera", "摄像头", "已开启", camera_st),
         momentary_slot("curtain_close", "关窗帘", curtain_st),
     ];
 
@@ -1285,15 +1297,6 @@ fn service_for_slot(
             };
             Ok((svc, "已执行："))
         }
-        "curtain_stop" => {
-            let svc = match domain {
-                "cover" => "cover.stop_cover".to_string(),
-                "button" => "button.press".to_string(),
-                "script" | "scene" => format!("{domain}.turn_on"),
-                d => format!("{d}.turn_on"),
-            };
-            Ok((svc, "已执行："))
-        }
         _ => {
             if currently_on {
                 Ok((format!("{domain}.turn_off"), "已关闭："))
@@ -1377,11 +1380,11 @@ fn default_placeholder_slots() -> Vec<TileSlot> {
             entity_id: None,
         },
         TileSlot {
-            id: "curtain_stop".into(),
-            title: "停窗帘".into(),
-            status_text: "".into(),
+            id: "camera".into(),
+            title: "摄像头".into(),
+            status_text: "已关闭".into(),
             active: false,
-            momentary: true,
+            momentary: false,
             placeholder: true,
             clickable: true,
             entity_id: None,
@@ -2047,7 +2050,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
   var lastState = null;
   var pollTimer = null;
   var pollIntervalMs = 900000; // 15 min fallback
-  var PAGE_UI_VERSION = 17;
+  var PAGE_UI_VERSION = 18;
   var lastSyncAt = 0;
   var lastWallpaperVer = '';
 
@@ -2121,14 +2124,19 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
         '<path d="M16 10l-1.5 2L16 14"/>' +
         '</svg>';
     }
-    if (id === 'curtain_stop') {
-      /* Half-drawn curtains with pause bars */
+    if (id === 'camera') {
+      /* Security camera with lens; crossed out when off */
+      if (active) {
+        return base +
+          '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/>' +
+          '<circle cx="12" cy="13" r="3.5"/>' +
+          onBadge +
+          '</svg>';
+      }
       return base +
-        '<path d="M2 4h20"/>' +
-        '<path d="M4 4v16h5V4"/>' +
-        '<path d="M20 4v16h-5V4"/>' +
-        '<path d="M11 9v6"/>' +
-        '<path d="M13.5 9v6"/>' +
+        '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/>' +
+        '<circle cx="12" cy="13" r="3.5"/>' +
+        '<path d="M3 3l18 18"/>' +
         '</svg>';
     }
     if (id === 'lamp_mode') {
@@ -2683,6 +2691,7 @@ mod tests {
                     .unwrap()
                     .momentary
             );
+            assert!(!slots.iter().find(|s| s.id == "camera").unwrap().momentary);
         }
         state.apply_placeholder_action("purifier").unwrap();
         state.apply_placeholder_action("fan").unwrap();
@@ -2758,6 +2767,8 @@ mod tests {
             json!({"entity_id":"script.cycle_desk_lamp_effect","state":"off","attributes":{"friendly_name":"台灯循环模式"}}),
             json!({"entity_id":"scene.tai_deng_yue_du_mo_shi","state":"2026-12-04T09:21:38.933228+00:00","attributes":{"friendly_name":"台灯 阅读模式"}}),
             json!({"entity_id":"script.mr_li_curtain_stop","state":"off","attributes":{"friendly_name":"窗帘停止"}}),
+            json!({"entity_id":"switch.xiaomi_camera_on","state":"off","attributes":{"friendly_name":"摄像头 开关"}}),
+            json!({"entity_id":"switch.xiaomi_camera_cruise","state":"on","attributes":{"friendly_name":"摄像头 巡航开关"}}),
             json!({"entity_id":"script.mr_li_curtain_learn_up","state":"off","attributes":{"friendly_name":"窗帘学习上升（三次短按）"}}),
             json!({"entity_id":"fan.xiaomi_purifier","state":"on","attributes":{"friendly_name":"空气净化器"}}),
             json!({"entity_id":"fan.standing_fan","state":"off","attributes":{"friendly_name":"客厅电扇"}}),
@@ -2850,11 +2861,11 @@ mod tests {
             resolved
                 .slots
                 .iter()
-                .find(|s| s.id == "curtain_stop")
+                .find(|s| s.id == "camera")
                 .unwrap()
                 .entity_id
                 .as_deref(),
-            Some("script.mr_li_curtain_stop")
+            Some("switch.xiaomi_camera_on")
         );
         assert_eq!(
             pick_tencent_source(
@@ -2925,16 +2936,16 @@ mod tests {
             "script.turn_on"
         );
         assert_eq!(
-            service_for_slot("curtain_stop", "script.mr_li_curtain_stop", false)
+            service_for_slot("camera", "switch.xiaomi_camera_on", false)
                 .unwrap()
                 .0,
-            "script.turn_on"
+            "switch.turn_on"
         );
         assert_eq!(
-            service_for_slot("curtain_stop", "cover.living_curtain", false)
+            service_for_slot("camera", "switch.xiaomi_camera_on", true)
                 .unwrap()
                 .0,
-            "cover.stop_cover"
+            "switch.turn_off"
         );
     }
 

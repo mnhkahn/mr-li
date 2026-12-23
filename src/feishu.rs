@@ -270,26 +270,27 @@ impl Feishu {
             ensure!(response["code"] == 0, "读取消息失败：{}", response["code"]);
             response["data"]["items"][0].clone()
         };
-        let raw = message["content"]
-            .as_str()
-            .or_else(|| message["body"]["content"].as_str())
-            .unwrap_or("{}");
-        let content: Value = serde_json::from_str(raw)?;
-        let file_key = content["file_key"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .context("文件消息缺少 file_key")?;
+        let content: Value = match message
+            .get("content")
+            .or_else(|| message["body"].get("content"))
+        {
+            Some(Value::String(s)) => serde_json::from_str(s)?,
+            Some(v @ Value::Object(_)) => v.clone(),
+            _ => json!({}),
+        };
+        let (file_key, file_name) = message_file_attachment(&content)
+            .context("消息中未找到文件附件，请直接发送 .torrent 种子文件")?;
         ensure!(
             file_key
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
             "file_key 格式无效"
         );
-        let file_name = content["file_name"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("download.torrent")
-            .to_owned();
+        let file_name = if file_name.is_empty() {
+            "download.torrent".to_owned()
+        } else {
+            file_name
+        };
         let response = self
             .http
             .get(format!(
@@ -1023,7 +1024,11 @@ fn message_text(content: &Value) -> String {
                         parts.push(t.into());
                     }
                 } else {
-                    for v in m.values() {
+                    let has_content = m.get("content").is_some_and(|v| !v.is_null());
+                    for (k, v) in m {
+                        if k == "content_v2" && has_content {
+                            continue;
+                        }
                         visit(v, parts);
                     }
                 }
@@ -1038,6 +1043,52 @@ fn message_text(content: &Value) -> String {
     }
     visit(content, &mut parts);
     parts.join("\n")
+}
+fn file_attachments(content: &Value) -> Vec<(String, String)> {
+    fn visit(v: &Value, out: &mut Vec<(String, String)>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(key) = m
+                    .get("file_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let name = m
+                        .get("file_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if !out.iter().any(|(k, _)| k == key) {
+                        out.push((key.to_owned(), name));
+                    }
+                }
+                let has_content = m.get("content").is_some();
+                for (k, child) in m {
+                    if k == "content_v2" && has_content {
+                        continue;
+                    }
+                    visit(child, out);
+                }
+            }
+            Value::Array(a) => {
+                for child in a {
+                    visit(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    visit(content, &mut out);
+    out
+}
+fn message_file_attachment(content: &Value) -> Option<(String, String)> {
+    let files = file_attachments(content);
+    files
+        .iter()
+        .find(|(_, name)| name.to_ascii_lowercase().ends_with(".torrent"))
+        .or_else(|| files.first())
+        .cloned()
 }
 fn image_keys(content: &Value) -> Vec<String> {
     let mut keys = Vec::new();
@@ -1122,6 +1173,17 @@ pub fn parse_job(v: &Value, c: &Config, bot: &str) -> Result<Option<Job>> {
             return Ok(None);
         }
         "/download --feishu-file".to_owned()
+    } else if msg_type == "post" {
+        let files = file_attachments(&content);
+        let has_torrent = files
+            .iter()
+            .any(|(_, name)| name.to_ascii_lowercase().ends_with(".torrent"));
+        let body_text = message_text(&content);
+        if has_torrent || (!files.is_empty() && body_text.trim().is_empty()) {
+            "/download --feishu-file".to_owned()
+        } else {
+            body_text
+        }
     } else {
         message_text(&content)
     };
@@ -1534,6 +1596,50 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn post_with_torrent_file_becomes_download_command() -> Result<()> {
+        let mut cfg = Config::fixture();
+        cfg.allowed = vec!["ou_owner".into()];
+        cfg.allowed_chats = vec!["oc_chat".into()];
+        let post = image_event(
+            "post",
+            json!({
+                "title":"",
+                "content":[[{"tag":"text","text":"下载这个电影","style":[]}]],
+                "content_v2":[[{"tag":"text","text":"下载这个电影","style":[]}]],
+                "files":[{"file_key":"file_v3_xxx","file_name":"Pirates.torrent","is_folder":false}]
+            }),
+        );
+        let job = parse_job(&post, &cfg, "ou_bot")?.unwrap();
+        assert_eq!(job.text, "/download --feishu-file");
+
+        let post_plain = image_event(
+            "post",
+            json!({
+                "title":"",
+                "content":[[{"tag":"text","text":"下载这个电影","style":[]}]],
+                "content_v2":[[{"tag":"text","text":"下载这个电影","style":[]}]]
+            }),
+        );
+        assert_eq!(
+            parse_job(&post_plain, &cfg, "ou_bot")?.unwrap().text,
+            "下载这个电影"
+        );
+
+        let post_tag_file = image_event(
+            "post",
+            json!({"zh_cn":{"content":[[
+                {"tag":"text","text":"帮我下载"},
+                {"tag":"file","file_key":"file_inline_1","file_name":"demo.torrent"}
+            ]]}}),
+        );
+        assert_eq!(
+            parse_job(&post_tag_file, &cfg, "ou_bot")?.unwrap().text,
+            "/download --feishu-file"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn downloads_torrent_attachment_from_message_resource() -> Result<()> {
         use axum::{Router, extract::Request, response::IntoResponse, routing::any};
@@ -1579,6 +1685,22 @@ mod tests {
             .await?;
         assert_eq!(name2, "demo.torrent");
         assert_eq!(bytes2, torrent_bytes);
+
+        // Rich-text post message carrying a torrent in files[] metadata.
+        let post_event = image_event(
+            "post",
+            json!({
+                "content":[[{"tag":"text","text":"下载这个电影"}]],
+                "content_v2":[[{"tag":"text","text":"下载这个电影"}]],
+                "files":[{"file_key":"file_torrent_1","file_name":"post-demo.torrent"}]
+            }),
+        );
+        store.save_incoming("om_post_torrent", &post_event["event"]["message"])?;
+        let (name3, bytes3) = feishu
+            .download_message_file(&store, "om_post_torrent", 1024 * 1024)
+            .await?;
+        assert_eq!(name3, "post-demo.torrent");
+        assert_eq!(bytes3, torrent_bytes);
 
         server.abort();
         Ok(())

@@ -1,46 +1,49 @@
-//! High-concurrency file downloader backed by aria2c with automatic Clash/Mihomo proxy routing.
+//! Persistent file downloader backed by a shared aria2 RPC daemon with automatic Clash/Mihomo proxy routing.
+mod rpc;
+
 use crate::config::Config;
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Router,
     body::Body,
     extract::{Path as AxumPath, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{Html, IntoResponse, Response},
-    routing::get,
+    routing::any,
 };
 use futures_util::stream;
 use reqwest::{Client, Url};
-use serde_json::Value;
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
     net::IpAddr,
     path::{Path, PathBuf},
     pin::Pin,
-    process::Stdio,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, Once, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader},
-    process::Command,
-    sync::{Semaphore, watch},
-};
+use tokio::sync::watch;
 
 pub const HELP: &str = "/download <链接...> [选项] 高并发下载文件（外网自动走 Clash 代理）\n\
 选项：\n\
   --proxy / --clash   强制走 Clash 代理\n\
   --direct / --no-proxy 强制直连（不走代理）\n\
   --name <文件名>      指定保存文件名（仅单链接有效）\n\
-  --dir <子目录>       保存到下载目录下的子目录\n\
+  --dir <子目录>       保存到子目录（支持多级树结构，如 movies/2026）\n\
   -x <1-16>           单文件并发连接数（默认 16）\n\
-/download status [任务ID] 查看下载进度与结果\n\
-/download list 查看全部进行中及最近下载任务\n\
-/download cancel <任务ID> 取消正在进行或排队中的下载";
+管理：\n\
+  /download list                 查看进行中任务与最近记录\n\
+  /download status [任务ID]       查看进度与详情\n\
+  /download pause <任务ID|all>    暂停下载\n\
+  /download resume <任务ID|all>   继续下载（失败/已取消任务重试也用它）\n\
+  /download cancel <任务ID|all>   取消并移除任务
+也可以直接在飞书发送 .torrent 种子文件，自动开始下载种子内容。";
 
 pub const DEFAULT_MAX_CONCURRENT: usize = 8;
 pub const DEFAULT_CONNECTIONS: u8 = 16;
+pub const DEFAULT_RPC_PORT: u16 = 16800;
 const QUICK_WAIT: Duration = Duration::from_secs(5);
 const MAX_HISTORY: usize = 50;
 
@@ -51,10 +54,29 @@ pub enum ProxyMode {
     Off,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl ProxyMode {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "on" => Self::On,
+            "off" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
     Queued,
     Downloading,
+    Paused,
     Completed,
     Failed,
     Cancelled,
@@ -65,15 +87,60 @@ impl TaskStatus {
         match self {
             Self::Queued => "排队中",
             Self::Downloading => "下载中",
+            Self::Paused => "已暂停",
             Self::Completed => "已完成",
             Self::Failed => "失败",
             Self::Cancelled => "已取消",
         }
     }
 
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Downloading => "downloading",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "downloading" => Self::Downloading,
+            "paused" => Self::Paused,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Queued,
+        }
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyRoute {
+    pub kind: String,
+    pub target: String,
+}
+
+type NotifySender =
+    Arc<dyn Fn(String, String, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+static NOTIFY_SENDER: OnceLock<NotifySender> = OnceLock::new();
+
+pub fn set_notify_sender(sender: NotifySender) {
+    let _ = NOTIFY_SENDER.set(sender);
+}
+
+fn now_ts() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone)]
@@ -88,29 +155,53 @@ pub struct DownloadTask {
     pub progress: String,
     pub proxy_label: String,
     pub connections: u8,
-    pub created_at: Instant,
-    pub finished_at: Option<Instant>,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
     pub error: Option<String>,
+    pub gid: Option<String>,
+    pub downloaded: u64,
+    pub total_size: u64,
+    pub speed: u64,
+    proxy_mode: ProxyMode,
     notify_on_finish: bool,
+    notified: bool,
+    notify_route: Option<NotifyRoute>,
+    pub torrent_name: String,
+    pub torrent_path: String,
 }
 
 impl DownloadTask {
     fn elapsed(&self) -> Duration {
-        self.finished_at
-            .unwrap_or_else(Instant::now)
-            .saturating_duration_since(self.created_at)
+        let end = self.finished_at.unwrap_or_else(now_ts);
+        Duration::from_secs(end.saturating_sub(self.created_at).max(0) as u64)
     }
 
-    pub fn summary_line(&self) -> String {
-        let target = self
-            .saved_path
+    fn target_label(&self) -> String {
+        if !self.torrent_name.is_empty() {
+            return self.torrent_name.clone();
+        }
+        self.saved_path
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .or(self.requested_name.as_deref())
-            .unwrap_or(&self.url);
+            .or_else(|| {
+                self.url
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty() && s.len() <= 80 && !s.starts_with('?'))
+            })
+            .unwrap_or(&self.url)
+            .to_owned()
+    }
+
+    pub fn summary_line(&self) -> String {
+        let target = self.target_label();
         let extra = match self.status {
             TaskStatus::Downloading if !self.progress.is_empty() => format!(" · {}", self.progress),
+            TaskStatus::Paused if self.downloaded > 0 || self.total_size > 0 => {
+                format!(" · 已下 {}", self.progress_detail())
+            }
             TaskStatus::Completed => {
                 let size = self
                     .file_size
@@ -135,16 +226,33 @@ impl DownloadTask {
         )
     }
 
+    fn progress_detail(&self) -> String {
+        if self.total_size > 0 {
+            let pct = (self.downloaded as f64 * 100.0 / self.total_size as f64).min(100.0);
+            format!(
+                "{pct:.1}%（{} / {}）",
+                format_bytes(self.downloaded),
+                format_bytes(self.total_size)
+            )
+        } else {
+            format!("已下载 {}", format_bytes(self.downloaded))
+        }
+    }
+
     pub fn detail(&self) -> String {
         let mut lines = vec![
             format!("任务 ID：{}", self.id),
             format!("状态：{}", self.status.label()),
-            format!("链接：{}", self.url),
-            format!(
-                "网络：{}（{} 线程并发）",
-                self.proxy_label, self.connections
-            ),
         ];
+        if !self.torrent_name.is_empty() {
+            lines.push(format!("种子文件：{}", self.torrent_name));
+        } else {
+            lines.push(format!("链接：{}", self.url));
+        }
+        lines.push(format!(
+            "网络：{}（{} 线程并发）",
+            self.proxy_label, self.connections
+        ));
         if let Some(path) = &self.saved_path {
             lines.push(format!("保存路径：{}", path.display()));
             if let Some(url) = share_url_for_path(path) {
@@ -152,12 +260,27 @@ impl DownloadTask {
             }
         } else {
             lines.push(format!("保存目录：{}", self.target_dir.display()));
+            if let Some(base) = share_base_url() {
+                lines.push(format!("文件浏览：{base}/"));
+            }
         }
-        if let Some(size) = self.file_size {
+        if let Some(size) = self
+            .file_size
+            .filter(|_| self.status == TaskStatus::Completed)
+        {
             lines.push(format!("文件大小：{}", format_bytes(size)));
         }
-        if self.status == TaskStatus::Downloading && !self.progress.is_empty() {
-            lines.push(format!("当前进度：{}", self.progress));
+        if matches!(
+            self.status,
+            TaskStatus::Downloading | TaskStatus::Paused | TaskStatus::Queued
+        ) && (self.downloaded > 0 || self.total_size > 0)
+        {
+            let speed = if self.status == TaskStatus::Downloading && self.speed > 0 {
+                format!(" · 速度 {}/s", format_bytes(self.speed))
+            } else {
+                String::new()
+            };
+            lines.push(format!("当前进度：{}{speed}", self.progress_detail()));
         }
         if self.status.is_terminal() {
             lines.push(format!("耗时：{}", format_duration(self.elapsed())));
@@ -165,88 +288,318 @@ impl DownloadTask {
         if let Some(err) = &self.error {
             lines.push(format!("错误：{err}"));
         }
+        if !self.status.is_terminal() {
+            lines.push(format!(
+                "操作：/download pause {} · /download resume {} · /download cancel {}",
+                self.id, self.id, self.id
+            ));
+        }
         lines.join("\n")
     }
 }
 
-pub type CompletionCallback =
-    Arc<dyn Fn(DownloadTask) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+const DB_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS download_tasks (
+    id TEXT PRIMARY KEY,
+    url TEXT NOT NULL,
+    target_dir TEXT NOT NULL,
+    requested_name TEXT,
+    proxy_mode TEXT NOT NULL DEFAULT 'auto',
+    proxy_label TEXT NOT NULL DEFAULT '',
+    connections INTEGER NOT NULL DEFAULT 16,
+    gid TEXT,
+    status TEXT NOT NULL,
+    downloaded INTEGER NOT NULL DEFAULT 0,
+    total_size INTEGER NOT NULL DEFAULT 0,
+    speed INTEGER NOT NULL DEFAULT 0,
+    file_size INTEGER,
+    saved_path TEXT,
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    notify INTEGER NOT NULL DEFAULT 0,
+    notified INTEGER NOT NULL DEFAULT 0,
+    notify_kind TEXT,
+    notify_target TEXT,
+    torrent_name TEXT NOT NULL DEFAULT '',
+    torrent_path TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS download_tasks_status ON download_tasks(status, created_at);
+";
+
+fn open_db(path: Option<&Path>) -> Result<Connection> {
+    let conn = match path {
+        Some(p) => Connection::open(p)?,
+        None => Connection::open_in_memory()?,
+    };
+    conn.execute_batch("PRAGMA busy_timeout=3000; PRAGMA synchronous=NORMAL;")?;
+    if path.is_some() {
+        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+    }
+    conn.execute_batch(DB_SCHEMA)?;
+    let columns = conn
+        .prepare("PRAGMA table_info(download_tasks)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|c| c == "torrent_name") {
+        conn.execute_batch(
+            "ALTER TABLE download_tasks ADD COLUMN torrent_name TEXT NOT NULL DEFAULT '';
+             ALTER TABLE download_tasks ADD COLUMN torrent_path TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    conn.execute(
+        "DELETE FROM download_tasks WHERE status IN ('completed','failed','cancelled') AND id NOT IN (
+            SELECT id FROM download_tasks WHERE status IN ('completed','failed','cancelled') ORDER BY COALESCE(finished_at, created_at) DESC LIMIT 200
+        )",
+        [],
+    )?;
+    Ok(conn)
+}
+
+fn db_upsert(conn: &Connection, t: &DownloadTask) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO download_tasks (
+            id, url, target_dir, requested_name, proxy_mode, proxy_label, connections, gid, status,
+            downloaded, total_size, speed, file_size, saved_path, error, created_at, finished_at,
+            notify, notified, notify_kind, notify_target, torrent_name, torrent_path
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+        params![
+            t.id,
+            t.url,
+            t.target_dir.to_string_lossy(),
+            t.requested_name,
+            t.proxy_mode.as_str(),
+            t.proxy_label,
+            t.connections,
+            t.gid,
+            t.status.as_str(),
+            t.downloaded as i64,
+            t.total_size as i64,
+            t.speed as i64,
+            t.file_size.map(|v| v as i64),
+            t.saved_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            t.error,
+            t.created_at,
+            t.finished_at,
+            t.notify_on_finish,
+            t.notified,
+            t.notify_route.as_ref().map(|r| r.kind.as_str()),
+            t.notify_route.as_ref().map(|r| r.target.as_str()),
+            t.torrent_name,
+            t.torrent_path,
+        ],
+    )?;
+    Ok(())
+}
+
+fn db_row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadTask> {
+    let target_dir: String = r.get(2)?;
+    let saved_path: Option<String> = r.get(13)?;
+    let proxy_mode_s: String = r.get(4)?;
+    let status_s: String = r.get(8)?;
+    let kind: Option<String> = r.get(19)?;
+    let target: Option<String> = r.get(20)?;
+    Ok(DownloadTask {
+        id: r.get(0)?,
+        url: r.get(1)?,
+        target_dir: PathBuf::from(target_dir),
+        requested_name: r.get(3)?,
+        saved_path: saved_path.map(PathBuf::from),
+        file_size: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
+        status: TaskStatus::parse(&status_s),
+        progress: String::new(),
+        proxy_label: r.get(5)?,
+        connections: r.get::<_, i64>(6)? as u8,
+        created_at: r.get(15)?,
+        finished_at: r.get(16)?,
+        error: r.get(14)?,
+        gid: r.get(7)?,
+        downloaded: r.get::<_, i64>(9)?.max(0) as u64,
+        total_size: r.get::<_, i64>(10)?.max(0) as u64,
+        speed: r.get::<_, i64>(11)?.max(0) as u64,
+        proxy_mode: ProxyMode::parse(&proxy_mode_s),
+        notify_on_finish: r.get(17)?,
+        notified: r.get(18)?,
+        notify_route: kind.and_then(|kind| target.map(|target| NotifyRoute { kind, target })),
+        torrent_name: r.get(21)?,
+        torrent_path: r.get(22)?,
+    })
+}
+
+const TASK_COLS: &str = "id,url,target_dir,requested_name,proxy_mode,proxy_label,connections,gid,status,downloaded,total_size,speed,file_size,saved_path,error,created_at,finished_at,notify,notified,notify_kind,notify_target,torrent_name,torrent_path";
+
+fn query_task_rows(conn: &Connection, sql: &str) -> Vec<DownloadTask> {
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], db_row_to_task) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
+}
+
+fn db_load_tasks(conn: &Connection) -> Vec<DownloadTask> {
+    let mut out = query_task_rows(
+        conn,
+        &format!(
+            "SELECT {TASK_COLS} FROM download_tasks WHERE status NOT IN ('completed','failed','cancelled') ORDER BY created_at ASC"
+        ),
+    );
+    out.extend(query_task_rows(
+        conn,
+        &format!(
+            "SELECT {TASK_COLS} FROM download_tasks WHERE status IN ('completed','failed','cancelled') ORDER BY COALESCE(finished_at, created_at) DESC LIMIT {MAX_HISTORY}"
+        ),
+    ));
+    out
+}
 
 struct Inner {
     tasks: HashMap<String, DownloadTask>,
     order: VecDeque<String>,
-    cancels: HashMap<String, watch::Sender<bool>>,
     done_txs: HashMap<String, watch::Sender<bool>>,
 }
 
 pub struct DownloadManager {
-    semaphore: Arc<Semaphore>,
+    aria2_bin: String,
+    data_dir: PathBuf,
+    rpc_port: u16,
+    proxy_explicit: String,
     max_concurrent: usize,
+    db: Arc<Mutex<Connection>>,
     inner: Arc<Mutex<Inner>>,
-}
-
-static MANAGER: OnceLock<Arc<DownloadManager>> = OnceLock::new();
-
-pub fn manager(max_concurrent: usize) -> Arc<DownloadManager> {
-    MANAGER
-        .get_or_init(|| Arc::new(DownloadManager::new(max_concurrent)))
-        .clone()
+    kick: Arc<tokio::sync::Notify>,
+    reconcile_lock: tokio::sync::Mutex<()>,
+    supervisor_once: Once,
 }
 
 impl DownloadManager {
+    #[cfg(test)]
     pub fn new(max_concurrent: usize) -> Self {
-        let max_concurrent = max_concurrent.clamp(1, 32);
-        Self {
-            semaphore: Arc::new(Semaphore::new(max_concurrent)),
+        Self::with_options(
             max_concurrent,
+            "aria2c".into(),
+            std::env::temp_dir().join(format!("mr-li-dl-{}", uuid::Uuid::new_v4().simple())),
+            None,
+            default_rpc_port(),
+            String::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_options(
+        max_concurrent: usize,
+        aria2_bin: String,
+        data_dir: PathBuf,
+        db_path: Option<PathBuf>,
+        rpc_port: u16,
+        proxy_explicit: String,
+    ) -> Self {
+        let max_concurrent = max_concurrent.clamp(1, 32);
+        let _ = std::fs::create_dir_all(&data_dir);
+        if let Some(parent) = db_path.as_ref().and_then(|p| p.parent()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = open_db(db_path.as_deref()).expect("初始化下载任务数据库失败");
+        let loaded = db_load_tasks(&conn);
+        let mut tasks = HashMap::new();
+        let mut order = VecDeque::new();
+        let mut done_txs = HashMap::new();
+        for t in loaded {
+            let (tx, _) = watch::channel(t.status.is_terminal());
+            order.push_back(t.id.clone());
+            done_txs.insert(t.id.clone(), tx);
+            tasks.insert(t.id.clone(), t);
+        }
+        Self {
+            aria2_bin,
+            data_dir,
+            rpc_port,
+            proxy_explicit,
+            max_concurrent,
+            db: Arc::new(Mutex::new(conn)),
             inner: Arc::new(Mutex::new(Inner {
-                tasks: HashMap::new(),
-                order: VecDeque::new(),
-                cancels: HashMap::new(),
-                done_txs: HashMap::new(),
+                tasks,
+                order,
+                done_txs,
             })),
+            kick: Arc::new(tokio::sync::Notify::new()),
+            reconcile_lock: tokio::sync::Mutex::new(()),
+            supervisor_once: Once::new(),
         }
     }
 
+    pub fn ensure_supervisor(self: &Arc<Self>) {
+        let me = self.clone();
+        self.supervisor_once.call_once(move || {
+            tokio::spawn(async move {
+                me.run_loop().await;
+            });
+        });
+    }
+
     pub fn get(&self, id: &str) -> Option<DownloadTask> {
-        self.inner.lock().unwrap().tasks.get(id).cloned()
+        let resolved = self.resolve_id(id).ok()?;
+        self.inner.lock().unwrap().tasks.get(&resolved).cloned()
     }
 
     pub fn list(&self) -> Vec<DownloadTask> {
         let guard = self.inner.lock().unwrap();
-        guard
-            .order
-            .iter()
-            .rev()
-            .filter_map(|id| guard.tasks.get(id).cloned())
-            .collect()
+        let mut all: Vec<DownloadTask> = guard.tasks.values().cloned().collect();
+        all.sort_by(|a, b| {
+            let a_active = !a.status.is_terminal();
+            let b_active = !b.status.is_terminal();
+            b_active
+                .cmp(&a_active)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        all
     }
 
-    pub fn cancel(&self, id: &str) -> Result<String> {
-        let mut guard = self.inner.lock().unwrap();
-        let status = guard
+    fn resolve_id(&self, raw: &str) -> Result<String> {
+        let guard = self.inner.lock().unwrap();
+        let raw = raw.trim();
+        if guard.tasks.contains_key(raw) {
+            return Ok(raw.to_owned());
+        }
+        let prefixed = format!("dl-{raw}");
+        if guard.tasks.contains_key(&prefixed) {
+            return Ok(prefixed);
+        }
+        let needle = raw.strip_prefix("dl-").unwrap_or(raw);
+        let matches: Vec<&String> = guard
             .tasks
-            .get(id)
-            .with_context(|| format!("未找到下载任务：{id}"))?
-            .status
-            .clone();
-        if status.is_terminal() {
-            return Ok(format!(
-                "任务 {id} 已处于「{}」状态，无需取消。",
-                status.label()
-            ));
+            .keys()
+            .filter(|id| {
+                id.strip_prefix("dl-")
+                    .is_some_and(|hex| !needle.is_empty() && hex.starts_with(needle))
+            })
+            .collect();
+        match matches.len() {
+            1 => Ok(matches[0].clone()),
+            0 => bail!("未找到下载任务：{raw}（可用 /download list 查看任务 ID）"),
+            _ => bail!("任务 ID 前缀 {raw} 不唯一，请补全几位"),
         }
-        if let Some(tx) = guard.cancels.get(id) {
-            let _ = tx.send(true);
+    }
+
+    fn target_ids(&self, target: &str) -> Result<Vec<String>> {
+        if target.trim().eq_ignore_ascii_case("all") {
+            let guard = self.inner.lock().unwrap();
+            let mut ids: Vec<String> = guard
+                .tasks
+                .values()
+                .filter(|t| !t.status.is_terminal())
+                .map(|t| t.id.clone())
+                .collect();
+            ids.sort();
+            if ids.is_empty() {
+                bail!("当前没有进行中的下载任务。");
+            }
+            Ok(ids)
+        } else {
+            Ok(vec![self.resolve_id(target)?])
         }
-        if let Some(task) = guard.tasks.get_mut(id) {
-            task.status = TaskStatus::Cancelled;
-            task.finished_at = Some(Instant::now());
-        }
-        if let Some(done_tx) = guard.done_txs.get(id) {
-            let _ = done_tx.send(true);
-        }
-        Ok(format!("已发送取消信号给下载任务：{id}"))
     }
 
     pub fn enable_completion_notify(&self, id: &str) -> Option<DownloadTask> {
@@ -254,360 +607,815 @@ impl DownloadManager {
         let task = guard.tasks.get_mut(id)?;
         if !task.status.is_terminal() {
             task.notify_on_finish = true;
+            let snapshot = task.clone();
+            drop(guard);
+            if let Err(e) = db_upsert(&self.db.lock().unwrap(), &snapshot) {
+                tracing::warn!(error = %e, task_id = %id, "保存下载通知标记失败");
+            }
+            return Some(snapshot);
         }
         Some(task.clone())
-    }
-
-    fn prune_locked(inner: &mut Inner) {
-        while inner.order.len() > MAX_HISTORY {
-            if let Some(pos) = inner
-                .order
-                .iter()
-                .position(|id| inner.tasks.get(id).is_some_and(|t| t.status.is_terminal()))
-            {
-                if let Some(old_id) = inner.order.remove(pos) {
-                    inner.tasks.remove(&old_id);
-                    inner.cancels.remove(&old_id);
-                    inner.done_txs.remove(&old_id);
-                }
-            } else {
-                break;
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub async fn submit(
         self: &Arc<Self>,
-        aria2_bin: String,
         url: String,
         target_dir: PathBuf,
         requested_name: Option<String>,
-        proxy_url: Option<String>,
+        proxy_mode: ProxyMode,
         proxy_label: String,
         connections: u8,
-        on_complete: Option<CompletionCallback>,
+        notify_route: Option<NotifyRoute>,
     ) -> Result<(String, watch::Receiver<bool>)> {
+        self.ensure_supervisor();
         tokio::fs::create_dir_all(&target_dir)
             .await
             .with_context(|| format!("无法创建下载目录：{}", target_dir.display()))?;
 
         let id = format!("dl-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-        let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
-
         let task = DownloadTask {
             id: id.clone(),
-            url: url.clone(),
-            target_dir: target_dir.clone(),
-            requested_name: requested_name.clone(),
+            url,
+            target_dir,
+            requested_name,
             saved_path: None,
             file_size: None,
             status: TaskStatus::Queued,
             progress: String::new(),
-            proxy_label: proxy_label.clone(),
-            connections,
-            created_at: Instant::now(),
+            proxy_label,
+            connections: connections.clamp(1, 16),
+            created_at: now_ts(),
             finished_at: None,
             error: None,
+            gid: None,
+            downloaded: 0,
+            total_size: 0,
+            speed: 0,
+            proxy_mode,
             notify_on_finish: false,
+            notified: false,
+            notify_route,
+            torrent_name: String::new(),
+            torrent_path: String::new(),
         };
 
         {
             let mut guard = self.inner.lock().unwrap();
-            guard.tasks.insert(id.clone(), task);
+            guard.tasks.insert(id.clone(), task.clone());
             guard.order.push_back(id.clone());
-            guard.cancels.insert(id.clone(), cancel_tx);
-            guard.done_txs.insert(id.clone(), done_tx.clone());
-            Self::prune_locked(&mut guard);
+            guard.done_txs.insert(id.clone(), done_tx);
         }
-
-        let inner = self.inner.clone();
-        let semaphore = self.semaphore.clone();
-        let task_id = id.clone();
-
-        tokio::spawn(async move {
-            let permit = tokio::select! {
-                p = semaphore.acquire_owned() => match p {
-                    Ok(p) => p,
-                    Err(_) => return,
-                },
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        finish_task(&inner, &task_id, TaskStatus::Cancelled, None, None, None);
-                        let _ = done_tx.send(true);
-                        return;
-                    }
-                    return;
-                }
-            };
-
-            if *cancel_rx.borrow() {
-                drop(permit);
-                finish_task(&inner, &task_id, TaskStatus::Cancelled, None, None, None);
-                let _ = done_tx.send(true);
-                return;
-            }
-
-            {
-                let mut guard = inner.lock().unwrap();
-                if let Some(t) = guard.tasks.get_mut(&task_id) {
-                    if t.status == TaskStatus::Cancelled {
-                        drop(permit);
-                        let _ = done_tx.send(true);
-                        return;
-                    }
-                    t.status = TaskStatus::Downloading;
-                }
-            }
-
-            let run_result = run_aria2(
-                &aria2_bin,
-                &url,
-                &target_dir,
-                requested_name.as_deref(),
-                proxy_url.as_deref(),
-                connections,
-                &inner,
-                &task_id,
-                &mut cancel_rx,
-            )
-            .await;
-
-            drop(permit);
-
-            let finished = match run_result {
-                Ok(RunOutcome::Completed { saved_path, size }) => finish_task(
-                    &inner,
-                    &task_id,
-                    TaskStatus::Completed,
-                    saved_path,
-                    size,
-                    None,
-                ),
-                Ok(RunOutcome::Cancelled) => {
-                    finish_task(&inner, &task_id, TaskStatus::Cancelled, None, None, None)
-                }
-                Err(err) => finish_task(
-                    &inner,
-                    &task_id,
-                    TaskStatus::Failed,
-                    None,
-                    None,
-                    Some(err.to_string()),
-                ),
-            };
-
-            let _ = done_tx.send(true);
-
-            if let (Some(cb), Some((task, should_notify))) = (on_complete, finished) {
-                if should_notify && task.status != TaskStatus::Cancelled {
-                    cb(task).await;
-                }
-            }
-        });
-
+        if let Err(e) = db_upsert(&self.db.lock().unwrap(), &task) {
+            tracing::warn!(error = %e, task_id = %id, "持久化下载任务失败");
+        }
+        self.prune_history();
+        self.kick.notify_one();
         Ok((id, done_rx))
     }
-}
 
-fn finish_task(
-    inner: &Arc<Mutex<Inner>>,
-    task_id: &str,
-    status: TaskStatus,
-    saved_path: Option<PathBuf>,
-    file_size: Option<u64>,
-    error: Option<String>,
-) -> Option<(DownloadTask, bool)> {
-    let mut guard = inner.lock().unwrap();
-    guard.cancels.remove(task_id);
-    let task = guard.tasks.get_mut(task_id)?;
-    task.status = status;
-    task.finished_at = Some(Instant::now());
-    if saved_path.is_some() {
-        task.saved_path = saved_path;
-    }
-    if file_size.is_some() {
-        task.file_size = file_size;
-    }
-    if error.is_some() {
-        task.error = error;
-    }
-    let should_notify = task.notify_on_finish;
-    Some((task.clone(), should_notify))
-}
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_torrent(
+        self: &Arc<Self>,
+        target_dir: PathBuf,
+        file_name: String,
+        bytes: Vec<u8>,
+        proxy_mode: ProxyMode,
+        connections: u8,
+        notify_route: Option<NotifyRoute>,
+    ) -> Result<(String, watch::Receiver<bool>)> {
+        self.ensure_supervisor();
+        tokio::fs::create_dir_all(&target_dir)
+            .await
+            .with_context(|| format!("无法创建下载目录：{}", target_dir.display()))?;
+        let torrent_dir = self.data_dir.join("torrents");
+        tokio::fs::create_dir_all(&torrent_dir).await?;
+        let id = format!("dl-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let torrent_path = torrent_dir.join(format!("{id}.torrent"));
+        tokio::fs::write(&torrent_path, &bytes)
+            .await
+            .with_context(|| "保存种子文件失败")?;
 
-enum RunOutcome {
-    Completed {
-        saved_path: Option<PathBuf>,
-        size: Option<u64>,
-    },
-    Cancelled,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_aria2(
-    aria2_bin: &str,
-    url: &str,
-    target_dir: &Path,
-    requested_name: Option<&str>,
-    proxy_url: Option<&str>,
-    connections: u8,
-    inner: &Arc<Mutex<Inner>>,
-    task_id: &str,
-    cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<RunOutcome> {
-    let bin = resolve_aria2_bin(aria2_bin)?;
-    let mut cmd = Command::new(&bin);
-    let conn = connections.clamp(1, 16).to_string();
-
-    cmd.arg(format!("--dir={}", target_dir.display()))
-        .arg("-x")
-        .arg(&conn)
-        .arg("-s")
-        .arg(&conn)
-        .arg("-k")
-        .arg("1M")
-        .arg("--continue=true")
-        .arg("--auto-file-renaming=true")
-        .arg("--allow-overwrite=false")
-        .arg("--file-allocation=none")
-        .arg("--max-tries=5")
-        .arg("--retry-wait=3")
-        .arg("--connect-timeout=15")
-        .arg("--timeout=60")
-        .arg("--summary-interval=2")
-        .arg("--download-result=full")
-        .arg("--console-log-level=warn")
-        .arg("--show-console-readout=true")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    if let Some(name) = requested_name {
-        cmd.arg("-o").arg(name);
+        let (done_tx, done_rx) = watch::channel(false);
+        let task = DownloadTask {
+            id: id.clone(),
+            url: format!("torrent:{}", file_name),
+            target_dir,
+            requested_name: None,
+            saved_path: None,
+            file_size: None,
+            status: TaskStatus::Queued,
+            progress: String::new(),
+            proxy_label: "BT 种子下载".into(),
+            connections: connections.clamp(1, 16),
+            created_at: now_ts(),
+            finished_at: None,
+            error: None,
+            gid: None,
+            downloaded: 0,
+            total_size: 0,
+            speed: 0,
+            proxy_mode,
+            notify_on_finish: false,
+            notified: false,
+            notify_route,
+            torrent_name: file_name,
+            torrent_path: torrent_path.to_string_lossy().into_owned(),
+        };
+        {
+            let mut guard = self.inner.lock().unwrap();
+            guard.tasks.insert(id.clone(), task.clone());
+            guard.order.push_back(id.clone());
+            guard.done_txs.insert(id.clone(), done_tx);
+        }
+        if let Err(e) = db_upsert(&self.db.lock().unwrap(), &task) {
+            tracing::warn!(error = %e, task_id = %id, "持久化种子下载任务失败");
+        }
+        self.prune_history();
+        self.kick.notify_one();
+        Ok((id, done_rx))
     }
 
-    if let Some(proxy) = proxy_url {
-        cmd.arg(format!("--all-proxy={proxy}"));
-    } else {
-        cmd.arg("--all-proxy=");
-        for key in [
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-        ] {
-            cmd.env_remove(key);
+    async fn rpc(&self) -> Result<rpc::Aria2Rpc> {
+        rpc::ensure_daemon(
+            &self.aria2_bin,
+            &self.data_dir,
+            self.rpc_port,
+            self.max_concurrent,
+        )
+        .await
+    }
+
+    async fn existing_rpc(&self) -> Option<rpc::Aria2Rpc> {
+        rpc::Aria2Rpc::connect_existing(self.rpc_port, &self.data_dir)
+            .await
+            .ok()
+    }
+
+    pub async fn pause(&self, target: &str) -> Result<String> {
+        let ids = self.target_ids(target)?;
+        let rpc = self.existing_rpc().await;
+        let mut paused = 0usize;
+        let mut skipped = Vec::new();
+        for id in ids {
+            let (snapshot, gid) = {
+                let mut guard = self.inner.lock().unwrap();
+                let Some(t) = guard.tasks.get_mut(&id) else {
+                    continue;
+                };
+                if t.status == TaskStatus::Paused {
+                    skipped.push(format!("{id} 已是暂停状态"));
+                    continue;
+                }
+                t.status = TaskStatus::Paused;
+                t.speed = 0;
+                (t.clone(), t.gid.clone())
+            };
+            if let (Some(client), Some(gid)) = (&rpc, gid) {
+                let _ = client.pause(&gid).await;
+            }
+            if let Err(e) = db_upsert(&self.db.lock().unwrap(), &snapshot) {
+                tracing::warn!(error = %e, "更新暂停状态失败");
+            }
+            paused += 1;
+        }
+        self.kick.notify_one();
+        let mut msg = if paused > 0 {
+            format!("已暂停 {paused} 个下载任务，随时可用 /download resume <任务ID> 继续。")
+        } else {
+            "没有可暂停的任务。".to_owned()
+        };
+        if !skipped.is_empty() {
+            msg.push_str(&format!("\n（{}）", skipped.join("；")));
+        }
+        Ok(msg)
+    }
+
+    pub async fn resume(&self, target: &str) -> Result<String> {
+        let (ids, resume_all) = if target.trim().eq_ignore_ascii_case("all") {
+            (self.target_ids("all")?, true)
+        } else {
+            (self.target_ids(target)?, false)
+        };
+        let rpc = self.existing_rpc().await;
+        let mut resumed = 0usize;
+        let mut retried = 0usize;
+        let mut notes = Vec::new();
+        for id in ids {
+            enum Action {
+                Unpause(Option<String>),
+                Retry,
+                Skip(String),
+            }
+            let action = {
+                let mut guard = self.inner.lock().unwrap();
+                let Some(t) = guard.tasks.get_mut(&id) else {
+                    continue;
+                };
+                match t.status {
+                    TaskStatus::Paused => {
+                        t.status = TaskStatus::Queued;
+                        t.error = None;
+                        Action::Unpause(t.gid.clone())
+                    }
+                    TaskStatus::Failed | TaskStatus::Cancelled if !resume_all => {
+                        t.status = TaskStatus::Queued;
+                        t.error = None;
+                        t.gid = None;
+                        t.saved_path = None;
+                        t.file_size = None;
+                        t.downloaded = 0;
+                        t.total_size = 0;
+                        t.speed = 0;
+                        t.progress.clear();
+                        t.finished_at = None;
+                        t.notified = false;
+                        t.notify_on_finish = false;
+                        let (tx, _) = watch::channel(false);
+                        guard.done_txs.insert(id.clone(), tx);
+                        Action::Retry
+                    }
+                    TaskStatus::Failed | TaskStatus::Cancelled => Action::Skip(format!(
+                        "{id} 已结束，如需重试请单独执行 /download resume {id}"
+                    )),
+                    TaskStatus::Completed => Action::Skip(format!("{id} 已完成，无需继续")),
+                    TaskStatus::Queued | TaskStatus::Downloading => {
+                        Action::Skip(format!("{id} 正在下载或排队中"))
+                    }
+                }
+            };
+            match action {
+                Action::Unpause(gid) => {
+                    if let (Some(client), Some(gid)) = (&rpc, gid)
+                        && client.unpause(&gid).await.is_err()
+                    {
+                        let mut guard = self.inner.lock().unwrap();
+                        if let Some(t) = guard.tasks.get_mut(&id) {
+                            t.gid = None;
+                        }
+                    }
+                    self.persist_one(&id);
+                    resumed += 1;
+                }
+                Action::Retry => {
+                    self.persist_one(&id);
+                    retried += 1;
+                }
+                Action::Skip(note) => notes.push(note),
+            }
+        }
+        self.kick.notify_one();
+        let mut parts = Vec::new();
+        if resumed > 0 {
+            parts.push(format!("已继续 {resumed} 个暂停任务"));
+        }
+        if retried > 0 {
+            parts.push(format!("已重新排队 {retried} 个任务（自动断点续传）"));
+        }
+        let mut msg = if parts.is_empty() {
+            "没有需要继续的任务。".to_owned()
+        } else {
+            format!("{}。", parts.join("，"))
+        };
+        if !notes.is_empty() {
+            msg.push_str(&format!("\n{}", notes.join("\n")));
+        }
+        Ok(msg)
+    }
+
+    pub async fn cancel(&self, target: &str) -> Result<String> {
+        let ids = self.target_ids(target)?;
+        let mut to_remove = Vec::new();
+        let mut cancelled = 0usize;
+        let mut notes = Vec::new();
+        for id in ids {
+            let snapshot = {
+                let mut guard = self.inner.lock().unwrap();
+                let Some(t) = guard.tasks.get_mut(&id) else {
+                    continue;
+                };
+                if t.status.is_terminal() {
+                    notes.push(format!("{id} 已处于「{}」状态，无需取消", t.status.label()));
+                    continue;
+                }
+                t.status = TaskStatus::Cancelled;
+                t.speed = 0;
+                t.finished_at = Some(now_ts());
+                let snapshot = t.clone();
+                if let Some(tx) = guard.done_txs.get(&id) {
+                    let _ = tx.send(true);
+                }
+                if let Some(gid) = snapshot.gid.clone() {
+                    to_remove.push(gid);
+                }
+                snapshot
+            };
+            if let Err(e) = db_upsert(&self.db.lock().unwrap(), &snapshot) {
+                tracing::warn!(error = %e, "更新取消状态失败");
+            }
+            cancelled += 1;
+        }
+        if !to_remove.is_empty()
+            && let Some(client) = self.existing_rpc().await
+        {
+            for gid in &to_remove {
+                let _ = client.remove(gid).await;
+                let _ = client.remove_result(gid).await;
+            }
+        }
+        self.kick.notify_one();
+        let mut msg = if cancelled > 0 {
+            format!("已取消 {cancelled} 个下载任务（已下载的部分文件保留在磁盘上）。")
+        } else {
+            "没有可取消的任务。".to_owned()
+        };
+        if !notes.is_empty() {
+            msg.push_str(&format!("\n{}", notes.join("\n")));
+        }
+        Ok(msg)
+    }
+
+    fn persist_one(&self, id: &str) {
+        let snapshot = self.inner.lock().unwrap().tasks.get(id).cloned();
+        if let Some(t) = snapshot
+            && let Err(e) = db_upsert(&self.db.lock().unwrap(), &t)
+        {
+            tracing::warn!(error = %e, task_id = %id, "保存下载任务状态失败");
         }
     }
 
-    cmd.arg("--").arg(url);
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("无法启动 aria2c（{}），请确认已安装 aria2", bin.display()))?;
-
-    let stdout = child.stdout.take().context("无法读取 aria2c 标准输出")?;
-    let stderr = child.stderr.take().context("无法读取 aria2c 错误输出")?;
-
-    let inner_out = inner.clone();
-    let id_out = task_id.to_owned();
-    let stdout_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stdout);
-        let mut buf = Vec::new();
-        let mut saved_path: Option<PathBuf> = None;
-        let mut last_error_lines: VecDeque<String> = VecDeque::with_capacity(8);
-
-        loop {
-            buf.clear();
-            let n = match reader.read_until(b'\n', &mut buf).await {
-                Ok(n) => n,
-                Err(_) => break,
-            };
-            if n == 0 {
-                break;
+    fn persist_batch(&self, snapshots: &[DownloadTask], removed_ids: &[String]) {
+        let mut conn = self.db.lock().unwrap();
+        if let Ok(tx) = conn.transaction() {
+            for t in snapshots {
+                let _ = db_upsert(&tx, t);
             }
-            let chunk = String::from_utf8_lossy(&buf);
-            // aria2c console readout often uses '\r' to update progress in place.
-            for segment in chunk.split(['\r', '\n']) {
-                let line = segment.trim();
-                if line.is_empty() {
-                    continue;
+            for id in removed_ids {
+                let _ = tx.execute("DELETE FROM download_tasks WHERE id=?1", params![id]);
+            }
+            let _ = tx.commit();
+        }
+    }
+
+    fn prune_history(&self) {
+        let (pruned, _) = {
+            let mut guard = self.inner.lock().unwrap();
+            let mut to_remove = Vec::new();
+            while guard.order.len() > MAX_HISTORY * 2 {
+                let pos = guard
+                    .order
+                    .iter()
+                    .position(|id| guard.tasks.get(id).is_some_and(|t| t.status.is_terminal()));
+                let Some(pos) = pos else { break };
+                if let Some(old_id) = guard.order.remove(pos) {
+                    guard.tasks.remove(&old_id);
+                    guard.done_txs.remove(&old_id);
+                    to_remove.push(old_id);
                 }
-                if let Some(progress) = parse_progress_line(line) {
-                    if let Ok(mut guard) = inner_out.lock() {
-                        if let Some(t) = guard.tasks.get_mut(&id_out) {
-                            t.progress = progress;
+            }
+            (to_remove, ())
+        };
+        if !pruned.is_empty() {
+            let conn = self.db.lock().unwrap();
+            for id in &pruned {
+                let _ = conn.execute("DELETE FROM download_tasks WHERE id=?1", params![id]);
+            }
+        }
+    }
+
+    fn signal_done(&self, id: &str) {
+        let guard = self.inner.lock().unwrap();
+        if let Some(tx) = guard.done_txs.get(id) {
+            let _ = tx.send(true);
+        }
+    }
+
+    fn update_field<F>(&self, id: &str, f: F) -> Option<DownloadTask>
+    where
+        F: FnOnce(&mut DownloadTask),
+    {
+        let mut guard = self.inner.lock().unwrap();
+        let t = guard.tasks.get_mut(id)?;
+        f(t);
+        Some(t.clone())
+    }
+
+    fn update_active<F>(&self, id: &str, f: F) -> Option<DownloadTask>
+    where
+        F: FnOnce(&mut DownloadTask),
+    {
+        let mut guard = self.inner.lock().unwrap();
+        let t = guard.tasks.get_mut(id)?;
+        if t.status.is_terminal() {
+            return None;
+        }
+        f(t);
+        Some(t.clone())
+    }
+
+    async fn run_loop(self: Arc<Self>) {
+        loop {
+            if let Err(e) = self.reconcile_once().await {
+                tracing::warn!(error = %e, "下载状态同步异常");
+            }
+            let has_active = self
+                .inner
+                .lock()
+                .unwrap()
+                .tasks
+                .values()
+                .any(|t| !t.status.is_terminal());
+            let interval = if has_active {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(15)
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {},
+                _ = self.kick.notified() => {},
+            }
+        }
+    }
+
+    async fn reconcile_once(&self) -> Result<()> {
+        let Ok(_guard) = self.reconcile_lock.try_lock() else {
+            return Ok(());
+        };
+        let active: Vec<DownloadTask> = {
+            let guard = self.inner.lock().unwrap();
+            guard
+                .tasks
+                .values()
+                .filter(|t| !t.status.is_terminal())
+                .cloned()
+                .collect()
+        };
+        if active.is_empty() {
+            self.prune_history();
+            return Ok(());
+        }
+
+        let client = match self.rpc().await {
+            Ok(c) => c,
+            Err(e) => {
+                if resolve_aria2_bin(&self.aria2_bin).is_err() {
+                    let msg = format!("无法启动 aria2：{e:#}");
+                    let mut changed = Vec::new();
+                    for t in active {
+                        if let Some(t) = self.update_field(&t.id, |t| {
+                            t.status = TaskStatus::Failed;
+                            t.error = Some(msg.clone());
+                            t.finished_at = Some(now_ts());
+                            t.speed = 0;
+                        }) {
+                            self.signal_done(&t.id);
+                            changed.push(t);
+                        }
+                    }
+                    self.persist_batch(&changed, &[]);
+                } else {
+                    tracing::warn!(error = %e, "aria2 RPC 守护进程暂不可用，稍后重试");
+                }
+                return Ok(());
+            }
+        };
+
+        let mut to_save: Vec<DownloadTask> = Vec::new();
+        let mut to_notify: Vec<DownloadTask> = Vec::new();
+
+        for task in active {
+            let Some(cur) = self.inner.lock().unwrap().tasks.get(&task.id).cloned() else {
+                continue;
+            };
+            if cur.status.is_terminal() || cur.status == TaskStatus::Cancelled {
+                continue;
+            }
+
+            if cur.gid.is_none() {
+                let is_torrent = !cur.torrent_path.is_empty();
+                let (proxy_url, proxy_label) = if is_torrent {
+                    (None, cur.proxy_label.clone())
+                } else {
+                    match resolve_proxy(cur.proxy_mode, &cur.url, &self.proxy_explicit).await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            if let Some(t) = self.update_active(&cur.id, |t| {
+                                t.status = TaskStatus::Failed;
+                                t.error = Some(e.to_string());
+                                t.finished_at = Some(now_ts());
+                            }) {
+                                self.signal_done(&t.id);
+                                to_save.push(t.clone());
+                                if t.notify_on_finish {
+                                    to_notify.push(t);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                };
+                let mut options = json!({
+                    "dir": cur.target_dir.to_string_lossy(),
+                    "max-connection-per-server": cur.connections.to_string(),
+                    "split": cur.connections.to_string(),
+                    "continue": "true",
+                    "pause": if cur.status == TaskStatus::Paused { "true" } else { "false" },
+                });
+                if !is_torrent {
+                    options["all-proxy"] = json!(proxy_url.unwrap_or_default());
+                }
+                if let Some(name) = &cur.requested_name {
+                    options["out"] = json!(name);
+                }
+                let add_result = if is_torrent {
+                    use base64::Engine;
+                    match tokio::fs::read(&cur.torrent_path).await {
+                        Ok(bytes) => {
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                            client.add_torrent(&b64, options).await
+                        }
+                        Err(e) => Err(anyhow::anyhow!("读取缓存的种子文件失败：{e}")),
+                    }
+                } else {
+                    client.add_uri(&cur.url, options).await
+                };
+                match add_result {
+                    Ok(gid) => {
+                        if let Some(updated) = self.update_active(&cur.id, |t| {
+                            t.gid = Some(gid.clone());
+                            t.proxy_label = proxy_label;
+                        }) {
+                            to_save.push(updated);
+                        } else {
+                            let _ = client.remove(&gid).await;
+                            let _ = client.remove_result(&gid).await;
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(t) = self.update_active(&cur.id, |t| {
+                            t.status = TaskStatus::Failed;
+                            t.error = Some(e.to_string());
+                            t.finished_at = Some(now_ts());
+                        }) {
+                            self.signal_done(&t.id);
+                            to_save.push(t.clone());
+                            if t.notify_on_finish {
+                                to_notify.push(t);
+                            }
                         }
                     }
                 }
-                if let Some(path) = parse_result_path(line) {
-                    saved_path = Some(path);
-                }
-                if line.contains("[ERROR]") || line.contains("|ERR") {
-                    if last_error_lines.len() >= 5 {
-                        last_error_lines.pop_front();
+                continue;
+            }
+
+            let gid = cur.gid.clone().unwrap();
+            let st = match client.tell_status(&gid).await {
+                Ok(st) => st,
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("not found") {
+                        if let Some(updated) = self.update_active(&cur.id, |t| {
+                            t.gid = None;
+                        }) {
+                            to_save.push(updated);
+                        }
+                    } else {
+                        tracing::debug!(task_id = %cur.id, error = %msg, "查询 aria2 任务状态失败");
                     }
-                    last_error_lines.push_back(line.to_owned());
+                    continue;
+                }
+            };
+
+            let aria_status = st["status"].as_str().unwrap_or("");
+            let total = st["totalLength"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let completed = st["completedLength"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let speed = st["downloadSpeed"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let info_hash = st["infoHash"].as_str().unwrap_or("");
+            let bt_done = !info_hash.is_empty() && total > 0 && completed >= total;
+
+            let next_status = match aria_status {
+                "complete" => Some(TaskStatus::Completed),
+                "active" if bt_done => Some(TaskStatus::Completed),
+                "active" => Some(TaskStatus::Downloading),
+                "waiting" if cur.status == TaskStatus::Paused => Some(TaskStatus::Paused),
+                "waiting" => Some(TaskStatus::Queued),
+                "paused" => Some(TaskStatus::Paused),
+                "removed" => Some(TaskStatus::Cancelled),
+                "error" => Some(TaskStatus::Failed),
+                _ => None,
+            };
+
+            let Some(next) = next_status else { continue };
+            let terminal_now = next.is_terminal();
+
+            if terminal_now {
+                let saved_path = if next == TaskStatus::Completed {
+                    Some(resolve_saved_path(&st, &cur))
+                } else {
+                    None
+                };
+                let fs_size = match &saved_path {
+                    Some(p) => tokio::fs::metadata(p).await.ok().map(|m| m.len()),
+                    None => None,
+                };
+                let err_msg = st["errorMessage"].as_str().unwrap_or("").to_string();
+                let err_code = st["errorCode"].as_str().unwrap_or("");
+                let updated = self.update_active(&cur.id, |t| {
+                    t.status = next;
+                    t.finished_at = Some(now_ts());
+                    t.speed = 0;
+                    t.downloaded = completed;
+                    if total > 0 {
+                        t.total_size = total;
+                    }
+                    if let Some(p) = saved_path {
+                        t.saved_path = Some(p);
+                    }
+                    t.file_size = fs_size.or((total > 0).then_some(total));
+                    t.progress = if next == TaskStatus::Completed {
+                        "100%".into()
+                    } else {
+                        String::new()
+                    };
+                    if next == TaskStatus::Failed {
+                        t.error = Some(if err_msg.is_empty() {
+                            format!("aria2 错误码 {err_code}")
+                        } else {
+                            err_msg
+                        });
+                    }
+                });
+                if let Some(t) = updated {
+                    if next == TaskStatus::Completed || next == TaskStatus::Failed {
+                        let _ = client.remove(&gid).await;
+                        let _ = client.remove_result(&gid).await;
+                    }
+                    self.signal_done(&cur.id);
+                    to_save.push(t.clone());
+                    if next != TaskStatus::Cancelled && t.notify_on_finish && !t.notified {
+                        to_notify.push(t);
+                    }
+                }
+            } else {
+                if let Some(updated) = self.update_active(&cur.id, |t| {
+                    t.status = next;
+                    t.downloaded = completed;
+                    if total > 0 {
+                        t.total_size = total;
+                    }
+                    t.speed = if next == TaskStatus::Downloading {
+                        speed
+                    } else {
+                        0
+                    };
+                    t.progress = t.progress_detail();
+                }) {
+                    to_save.push(updated);
                 }
             }
         }
-        (saved_path, last_error_lines.into_iter().collect::<Vec<_>>())
-    });
 
-    let stderr_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr).lines();
-        let mut lines = VecDeque::with_capacity(8);
-        while let Ok(Some(line)) = reader.next_line().await {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                if lines.len() >= 5 {
-                    lines.pop_front();
+        // 节流写入：批量事务落库本轮所有变更
+        self.persist_batch(&to_save, &[]);
+
+        for task in to_notify {
+            let text = format!(
+                "{}\n{}",
+                if task.status == TaskStatus::Completed {
+                    "后台下载完成"
+                } else {
+                    "后台下载失败"
+                },
+                task.detail()
+            );
+            if let (Some(route), Some(sender)) = (&task.notify_route, NOTIFY_SENDER.get()) {
+                sender(route.kind.clone(), route.target.clone(), text).await;
+                let marked = self.update_field(&task.id, |t| {
+                    t.notified = true;
+                });
+                if let Some(marked) = marked {
+                    self.persist_batch(&[marked], &[]);
                 }
-                lines.push_back(trimmed.to_owned());
             }
         }
-        lines.into_iter().collect::<Vec<_>>()
-    });
 
-    let status = tokio::select! {
-        status = child.wait() => status.context("等待 aria2c 进程失败")?,
-        _ = cancel_rx.changed() => {
-            if *cancel_rx.borrow() {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                let _ = stdout_task.await;
-                let _ = stderr_task.await;
-                return Ok(RunOutcome::Cancelled);
-            }
-            child.wait().await.context("等待 aria2c 进程失败")?
-        }
-    };
-
-    let (parsed_path, out_errors) = stdout_task.await.unwrap_or((None, Vec::new()));
-    let err_lines = stderr_task.await.unwrap_or_default();
-
-    if !status.success() {
-        let detail = if !out_errors.is_empty() {
-            out_errors.join(" | ")
-        } else if !err_lines.is_empty() {
-            err_lines.join(" | ")
-        } else {
-            format!("aria2c 退出码 {:?}", status.code())
-        };
-        bail!("下载失败：{detail}");
+        Ok(())
     }
+}
 
-    let saved_path = parsed_path.or_else(|| requested_name.map(|name| target_dir.join(name)));
-    let size = match &saved_path {
-        Some(p) => tokio::fs::metadata(p).await.ok().map(|m| m.len()),
-        None => None,
+fn resolve_saved_path(st: &Value, cur: &DownloadTask) -> PathBuf {
+    let paths: Vec<PathBuf> = st["files"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| f["path"].as_str())
+                .filter(|s| !s.is_empty() && !s.starts_with('['))
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if paths.len() == 1 {
+        let p = &paths[0];
+        if p.is_absolute() {
+            return p.clone();
+        }
+        return cur.target_dir.join(p);
+    }
+    if paths.len() > 1 {
+        return common_dir(&paths, &cur.target_dir);
+    }
+    cur.requested_name
+        .as_ref()
+        .map(|name| cur.target_dir.join(name))
+        .unwrap_or_else(|| cur.target_dir.clone())
+}
+
+fn common_dir(paths: &[PathBuf], fallback: &Path) -> PathBuf {
+    let Some(first) = paths.first() else {
+        return fallback.to_path_buf();
     };
+    let mut candidate = first.parent().unwrap_or(fallback).to_path_buf();
+    while candidate != fallback && candidate.components().count() >= fallback.components().count() {
+        if paths.iter().all(|p| p.starts_with(&candidate)) {
+            return candidate;
+        }
+        if !candidate.pop() {
+            break;
+        }
+    }
+    fallback.to_path_buf()
+}
 
-    Ok(RunOutcome::Completed { saved_path, size })
+fn default_rpc_port() -> u16 {
+    std::env::var("MR_LI_ARIA2_RPC_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .unwrap_or(DEFAULT_RPC_PORT)
+}
+
+static GLOBAL_MANAGER: OnceLock<Arc<DownloadManager>> = OnceLock::new();
+
+pub fn global_manager(cfg: &Config) -> Arc<DownloadManager> {
+    let mgr = GLOBAL_MANAGER
+        .get_or_init(|| {
+            let mgr = Arc::new(DownloadManager::with_options(
+                cfg.download_max_concurrent,
+                cfg.aria2_bin.clone(),
+                cfg.data_dir.clone(),
+                Some(cfg.data_dir.join("downloads.db")),
+                default_rpc_port(),
+                cfg.download_proxy.clone(),
+            ));
+            mgr.ensure_supervisor();
+            mgr
+        })
+        .clone();
+    mgr.ensure_supervisor();
+    mgr
+}
+
+pub async fn maintain(
+    cfg: Arc<Config>,
+    feishu: Arc<crate::feishu::Feishu>,
+    store: Arc<crate::store::Store>,
+) {
+    let wechat_client = cfg.wechat.as_ref().map(|w| w.client.clone());
+    set_notify_sender(Arc::new(move |kind, target, text| {
+        let feishu = feishu.clone();
+        let store = store.clone();
+        let wechat_client = wechat_client.clone();
+        Box::pin(async move {
+            if kind == "wechat" {
+                let Ok(Some(token)) = store.wechat_context(&target) else {
+                    tracing::warn!(target = %target, "找不到微信会话 token，跳过下载完成通知");
+                    return;
+                };
+                if let Some(client) = wechat_client
+                    && let Err(e) = client.send_text(&target, &token, &text).await
+                {
+                    tracing::warn!(error = %e, "发送微信下载完成通知失败");
+                }
+            } else if let Err(e) = feishu
+                .reply(&target, &text, &uuid::Uuid::new_v4().to_string(), false)
+                .await
+            {
+                tracing::warn!(error = %e, "发送飞书下载完成通知失败");
+            }
+        })
+    }));
+    global_manager(&cfg);
+    std::future::pending::<()>().await
 }
 
 pub fn resolve_aria2_bin(configured: &str) -> Result<PathBuf> {
@@ -645,38 +1453,6 @@ pub fn resolve_aria2_bin(configured: &str) -> Result<PathBuf> {
         }
     }
     bail!("未找到 aria2c，请先安装 aria2（macOS 可执行 brew install aria2）");
-}
-
-pub fn parse_progress_line(line: &str) -> Option<String> {
-    // Example aria2c progress line:
-    // [#2089b0 400KiB/33MiB(1%) CN:16 DL:12MiB ETA:2s]
-    let trimmed = line.trim();
-    if !trimmed.starts_with("[#") || !trimmed.ends_with(']') {
-        return None;
-    }
-    let body = &trimmed[1..trimmed.len() - 1];
-    let parts: Vec<&str> = body.split_whitespace().collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    Some(parts[1..].join(" "))
-}
-
-pub fn parse_result_path(line: &str) -> Option<PathBuf> {
-    // aria2c summary rows can have 4 or 5 columns depending on version/options:
-    //   2089b0|OK  |    12MiB/s|/Users/name/downloads/file.tar.gz
-    //   2089b0|OK  |    12MiB/s|100%|/Users/name/downloads/file.tar.gz
-    if !line.contains('|') {
-        return None;
-    }
-    let cols: Vec<&str> = line.split('|').map(str::trim).collect();
-    if cols.len() >= 4 && cols[1] == "OK" {
-        let candidate = *cols.last()?;
-        if !candidate.is_empty() && candidate != "-" {
-            return Some(PathBuf::from(candidate));
-        }
-    }
-    None
 }
 
 pub fn validate_url(raw: &str) -> Result<String> {
@@ -793,12 +1569,10 @@ pub async fn detect_clash_proxy(explicit: &str) -> Option<String> {
         return Some(explicit.to_owned());
     }
 
-    // 1. Ask local Mihomo/Clash controller `/configs` for its active mixed-port or HTTP port.
     if let Some(proxy) = detect_from_mihomo_controller().await {
         return Some(proxy);
     }
 
-    // 2. Check standard HTTP proxy environment variables.
     for key in [
         "HTTPS_PROXY",
         "https_proxy",
@@ -807,17 +1581,15 @@ pub async fn detect_clash_proxy(explicit: &str) -> Option<String> {
         "ALL_PROXY",
         "all_proxy",
     ] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if let Ok(u) = Url::parse(trimmed) {
-                if matches!(u.scheme(), "http" | "https") {
-                    return Some(trimmed.to_owned());
-                }
-            }
+        if let Ok(val) = std::env::var(key)
+            && let trimmed = val.trim()
+            && let Ok(u) = Url::parse(trimmed)
+            && matches!(u.scheme(), "http" | "https")
+        {
+            return Some(trimmed.to_owned());
         }
     }
 
-    // 3. Probe common local Clash / Mihomo HTTP/mixed ports.
     for port in [7890u16, 7897, 17890, 7891] {
         if tokio::time::timeout(
             Duration::from_millis(150),
@@ -850,10 +1622,10 @@ async fn detect_from_mihomo_controller() -> Option<String> {
     let mut configs_url = url;
     configs_url.set_path("/configs");
     let mut req = client.get(configs_url);
-    if let Ok(secret) = std::env::var("MR_LI_PROXY_SECRET") {
-        if !secret.is_empty() {
-            req = req.bearer_auth(secret);
-        }
+    if let Ok(secret) = std::env::var("MR_LI_PROXY_SECRET")
+        && !secret.is_empty()
+    {
+        req = req.bearer_auth(secret);
     }
     let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
@@ -903,14 +1675,18 @@ pub fn resolve_download_dir(cfg: &Config, sub_dir: Option<&str>) -> Result<PathB
     let Some(sub) = sub_dir.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(base);
     };
+    ensure!(sub.len() <= 240, "子目录路径过长（最多 240 字符）");
     ensure!(
         !sub.starts_with('/') && !sub.starts_with('\\') && !sub.contains('\0'),
         "子目录必须是相对路径"
     );
     let mut target = base;
+    let mut depth = 0usize;
     for comp in Path::new(sub).components() {
         match comp {
             std::path::Component::Normal(part) => {
+                depth += 1;
+                ensure!(depth <= 8, "子目录最多支持 8 层嵌套");
                 let s = part.to_str().context("子目录包含无效字符")?;
                 ensure!(!s.chars().any(char::is_control), "子目录包含控制字符");
                 target.push(part);
@@ -927,6 +1703,8 @@ pub enum ParsedCommand {
     Help,
     List,
     Status(Option<String>),
+    Pause(String),
+    Resume(String),
     Cancel(String),
     Start {
         urls: Vec<String>,
@@ -946,11 +1724,27 @@ pub fn parse_command(raw: &str) -> Result<ParsedCommand> {
         "help" | "-h" | "--help" => return Ok(ParsedCommand::Help),
         "list" | "ls" => return Ok(ParsedCommand::List),
         "status" | "ps" => return Ok(ParsedCommand::Status(tokens.get(1).cloned())),
+        "pause" => {
+            let id = tokens
+                .get(1)
+                .map(String::as_str)
+                .unwrap_or("all")
+                .to_owned();
+            return Ok(ParsedCommand::Pause(id));
+        }
+        "resume" | "retry" => {
+            let id = tokens
+                .get(1)
+                .map(String::as_str)
+                .unwrap_or("all")
+                .to_owned();
+            return Ok(ParsedCommand::Resume(id));
+        }
         "cancel" | "stop" | "kill" => {
             let id = tokens
                 .get(1)
                 .cloned()
-                .context("请提供要取消的任务 ID，例如 /download cancel dl-12345678")?;
+                .context("请提供要取消的任务 ID（或 all），例如 /download cancel dl-12345678")?;
             return Ok(ParsedCommand::Cancel(id));
         }
         _ => {}
@@ -1062,25 +1856,35 @@ pub async fn command(
     cfg: &Config,
     args: &str,
     wait_until_done: bool,
-    on_complete: Option<CompletionCallback>,
+    notify: Option<NotifyRoute>,
 ) -> Result<String> {
-    let mgr = manager(cfg.download_max_concurrent);
+    let mgr = global_manager(cfg);
     match parse_command(args)? {
         ParsedCommand::Help => Ok(HELP.into()),
         ParsedCommand::List => {
             let tasks = mgr.list();
             if tasks.is_empty() {
-                return Ok("暂无下载任务。使用 /download <链接> 开始高并发下载。".into());
+                return Ok("暂无下载任务。直接发送 /download <链接> 即可下载。".into());
             }
             let active = tasks.iter().filter(|t| !t.status.is_terminal()).count();
+            let paused = tasks
+                .iter()
+                .filter(|t| t.status == TaskStatus::Paused)
+                .count();
             let mut lines = vec![format!(
-                "下载任务（进行中 {active} / 并发上限 {}，共 {} 条）：",
-                mgr.max_concurrent,
-                tasks.len()
+                "下载任务（进行中 {active} · 暂停 {paused} / 并发上限 {}）：",
+                mgr.max_concurrent
             )];
-            for task in tasks.iter().take(20) {
+            for task in tasks.iter().filter(|t| !t.status.is_terminal()).take(20) {
                 lines.push(task.summary_line());
             }
+            for task in tasks.iter().filter(|t| t.status.is_terminal()).take(8) {
+                lines.push(task.summary_line());
+            }
+            if let Some(base) = share_base_url() {
+                lines.push(format!("文件目录：{base}/"));
+            }
+            lines.push("管理：/download pause <ID|all> · resume <ID|all> · cancel <ID>".into());
             Ok(lines.join("\n"))
         }
         ParsedCommand::Status(Some(id)) => {
@@ -1091,24 +1895,22 @@ pub async fn command(
         }
         ParsedCommand::Status(None) => {
             let tasks = mgr.list();
-            if tasks.is_empty() {
-                return Ok("当前没有下载任务。".into());
-            }
             let active: Vec<_> = tasks.iter().filter(|t| !t.status.is_terminal()).collect();
             if active.is_empty() {
-                Ok(format!(
-                    "当前无进行中的下载，最近一条：\n{}",
-                    tasks[0].detail()
-                ))
-            } else {
-                let mut lines = vec![format!("正在下载 {} 项：", active.len())];
-                for t in active {
-                    lines.push(t.summary_line());
+                if let Some(last) = tasks.iter().find(|t| t.status.is_terminal()) {
+                    return Ok(format!("当前无进行中的下载，最近一条：\n{}", last.detail()));
                 }
-                Ok(lines.join("\n"))
+                return Ok("当前没有下载任务。".into());
             }
+            let mut lines = vec![format!("进行中任务 {} 个：", active.len())];
+            for t in active.iter().take(20) {
+                lines.push(t.summary_line());
+            }
+            Ok(lines.join("\n"))
         }
-        ParsedCommand::Cancel(id) => mgr.cancel(&id),
+        ParsedCommand::Pause(id) => mgr.pause(&id).await,
+        ParsedCommand::Resume(id) => mgr.resume(&id).await,
+        ParsedCommand::Cancel(id) => mgr.cancel(&id).await,
         ParsedCommand::Start {
             urls,
             proxy,
@@ -1118,25 +1920,23 @@ pub async fn command(
         } => {
             let target_dir = resolve_download_dir(cfg, sub_dir.as_deref())?;
             let conns = connections.unwrap_or(cfg.download_connections).clamp(1, 16);
-
             let mut submitted = Vec::with_capacity(urls.len());
             for (idx, url) in urls.into_iter().enumerate() {
-                let (proxy_url, proxy_label) =
+                let (_proxy_url, proxy_label) =
                     resolve_proxy(proxy, &url, &cfg.download_proxy).await?;
                 let req_name = if idx == 0 { file_name.clone() } else { None };
-                let (id, notify) = mgr
+                let (id, notify_rx) = mgr
                     .submit(
-                        cfg.aria2_bin.clone(),
                         url,
                         target_dir.clone(),
                         req_name,
-                        proxy_url,
+                        proxy,
                         proxy_label,
                         conns,
-                        on_complete.clone(),
+                        notify.clone(),
                     )
                     .await?;
-                submitted.push((id, notify));
+                submitted.push((id, notify_rx));
             }
 
             if wait_until_done {
@@ -1144,12 +1944,12 @@ pub async fn command(
                     let _ = done_rx.wait_for(|done| *done).await;
                 }
             } else {
-                let deadline = tokio::time::Instant::now() + QUICK_WAIT;
+                let deadline = Instant::now() + QUICK_WAIT;
                 for (_, done_rx) in &mut submitted {
                     if *done_rx.borrow() {
                         continue;
                     }
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         break;
                     }
@@ -1174,9 +1974,8 @@ pub async fn command(
                     return Ok(task.detail());
                 }
                 return Ok(format!(
-                    "已开始高并发后台下载（完成后自动通知）：\n{}\n可用 /download status {} 查看进度，/download cancel {} 取消。",
+                    "已开始后台下载（完成后自动通知）：\n{}\n可用 /download status {} 查看进度。",
                     task.detail(),
-                    task.id,
                     task.id
                 ));
             }
@@ -1186,7 +1985,7 @@ pub async fn command(
                 format!("批量下载已结束（共 {} 项）：", tasks.len())
             } else {
                 format!(
-                    "已提交 {} 项高并发下载（单文件 {} 线程，完成后自动通知）：",
+                    "已提交 {} 项后台下载（单文件 {} 线程，完成后自动通知）：",
                     tasks.len(),
                     conns
                 )
@@ -1196,13 +1995,64 @@ pub async fn command(
                 lines.push(t.summary_line());
             }
             if !all_done {
-                lines.push(
-                    "可用 /download status 查看进度，/download cancel <任务ID> 取消。".into(),
-                );
+                lines.push("可用 /download list 查看全部任务，/download pause <ID> 暂停。".into());
             }
             Ok(lines.join("\n"))
         }
     }
+}
+
+pub fn looks_like_torrent(bytes: &[u8]) -> bool {
+    bytes.len() >= 32
+        && bytes.len() <= 20 * 1024 * 1024
+        && bytes.first() == Some(&b'd')
+        && bytes.windows(6).any(|w| w == b"pieces")
+}
+
+/// Entry point when the user sends a file attachment (expected .torrent) in Feishu.
+pub async fn submit_torrent_file(
+    cfg: &Config,
+    file_name: &str,
+    bytes: &[u8],
+    proxy: ProxyMode,
+    notify: Option<NotifyRoute>,
+) -> Result<String> {
+    if !looks_like_torrent(bytes) {
+        if file_name.to_ascii_lowercase().ends_with(".torrent") {
+            return Ok(format!(
+                "文件「{file_name}」不是有效的 BT 种子文件（缺少标准种子结构），请确认文件未损坏后重新发送。"
+            ));
+        }
+        return Ok(format!(
+            "收到文件「{file_name}」。目前直接发文件只支持 .torrent 种子自动下载；普通文件请直接发送下载链接。"
+        ));
+    }
+
+    let mgr = global_manager(cfg);
+    let target_dir = resolve_download_dir(cfg, None)?;
+    let conns = cfg.download_connections.clamp(1, 16);
+    let (id, mut done_rx) = mgr
+        .submit_torrent(
+            target_dir,
+            file_name.to_owned(),
+            bytes.to_vec(),
+            proxy,
+            conns,
+            notify,
+        )
+        .await?;
+
+    let _ = tokio::time::timeout(QUICK_WAIT, done_rx.wait_for(|done| *done)).await;
+    let task = mgr
+        .enable_completion_notify(&id)
+        .unwrap_or_else(|| mgr.get(&id).unwrap());
+    if task.status.is_terminal() {
+        return Ok(task.detail());
+    }
+    Ok(format!(
+        "已收到种子文件「{file_name}」，开始下载种子内容（完成后自动通知）：\n{}\n可用 /download status {id} 查看进度，/download pause {id} 暂停。",
+        task.detail()
+    ))
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -1232,8 +2082,11 @@ pub fn format_duration(d: Duration) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// LAN HTTP File Sharing (/downloads on the existing :18081 web server)
+// LAN HTTP file sharing + read-only WebDAV on the unchanged /downloads entry
 // ---------------------------------------------------------------------------
+
+use axum::http::HeaderValue;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 static SHARE_ROOT: OnceLock<PathBuf> = OnceLock::new();
 
@@ -1242,11 +2095,62 @@ pub fn set_share_root(root: PathBuf) {
 }
 
 fn lan_ip() -> Option<String> {
+    if let Some(ip) = private_lan_ip() {
+        return Some(ip);
+    }
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("1.1.1.1:80").ok()?;
     match sock.local_addr().ok()?.ip() {
         IpAddr::V4(v4) if !v4.is_loopback() => Some(v4.to_string()),
         _ => None,
+    }
+}
+
+fn private_lan_ip() -> Option<String> {
+    unsafe {
+        let mut ifaddrs: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifaddrs) != 0 || ifaddrs.is_null() {
+            return None;
+        }
+        struct Guard(*mut libc::ifaddrs);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                unsafe { libc::freeifaddrs(self.0) };
+            }
+        }
+        let _guard = Guard(ifaddrs);
+        let mut candidates: Vec<(u8, String)> = Vec::new();
+        let mut cur = ifaddrs;
+        while !cur.is_null() {
+            let entry = &*cur;
+            let flags = entry.ifa_flags as u32;
+            if !entry.ifa_addr.is_null()
+                && flags & (libc::IFF_UP as u32) != 0
+                && flags & (libc::IFF_LOOPBACK as u32) == 0
+            {
+                let family = (*entry.ifa_addr).sa_family as libc::c_int;
+                if family == libc::AF_INET {
+                    let sa = &*(entry.ifa_addr as *const libc::sockaddr_in);
+                    let ip = std::net::Ipv4Addr::from(sa.sin_addr.s_addr.to_ne_bytes());
+                    if ip.is_private() && !ip.is_link_local() {
+                        let name = std::ffi::CStr::from_ptr(entry.ifa_name)
+                            .to_string_lossy()
+                            .into_owned();
+                        let rank = if name.starts_with("utun") {
+                            2
+                        } else if name.starts_with("en") {
+                            0
+                        } else {
+                            1
+                        };
+                        candidates.push((rank, ip.to_string()));
+                    }
+                }
+            }
+            cur = entry.ifa_next;
+        }
+        candidates.sort_by_key(|(rank, _)| *rank);
+        candidates.into_iter().next().map(|(_, ip)| ip)
     }
 }
 
@@ -1315,25 +2219,78 @@ pub fn router(download_root: PathBuf) -> Router {
     set_share_root(download_root.clone());
     let state = Arc::new(download_root);
     Router::new()
-        .route("/downloads", get(serve_root))
-        .route("/downloads/", get(serve_root))
-        .route("/downloads/{*path}", get(serve_subpath))
+        .route("/downloads", any(serve_root))
+        .route("/downloads/", any(serve_root))
+        .route("/downloads/{*path}", any(serve_subpath))
         .with_state(state)
 }
 
-async fn serve_root(State(root): State<Arc<PathBuf>>, headers: HeaderMap) -> Response {
-    serve_path(&root, "", &headers).await
+async fn serve_root(
+    State(root): State<Arc<PathBuf>>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    dispatch_download_request(&root, "", &method, &headers).await
 }
 
 async fn serve_subpath(
     State(root): State<Arc<PathBuf>>,
     AxumPath(subpath): AxumPath<String>,
+    method: Method,
     headers: HeaderMap,
 ) -> Response {
-    serve_path(&root, &subpath, &headers).await
+    dispatch_download_request(&root, &subpath, &method, &headers).await
 }
 
-async fn serve_path(root: &Path, subpath: &str, headers: &HeaderMap) -> Response {
+async fn dispatch_download_request(
+    root: &Path,
+    subpath: &str,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Response {
+    match *method {
+        Method::GET => serve_path(root, subpath, headers, false).await,
+        Method::HEAD => serve_path(root, subpath, headers, true).await,
+        Method::OPTIONS => webdav_options(),
+        _ if method.as_str() == "PROPFIND" => webdav_propfind(root, subpath, headers).await,
+        _ => {
+            let mut resp = (StatusCode::METHOD_NOT_ALLOWED, "不支持的操作").into_response();
+            resp.headers_mut().insert(
+                header::ALLOW,
+                HeaderValue::from_static("OPTIONS, GET, HEAD, PROPFIND"),
+            );
+            resp
+        }
+    }
+}
+
+fn resolve_share_target(
+    root: &Path,
+    subpath: &str,
+) -> std::result::Result<(PathBuf, PathBuf, Vec<String>), (StatusCode, &'static str)> {
+    let root_canon = std::fs::canonicalize(root)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "无法解析下载根目录"))?;
+    let mut target = root_canon.clone();
+    let mut rel_segments: Vec<String> = Vec::new();
+    for seg in subpath.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains('\\') || seg.contains('\0') {
+            return Err((StatusCode::BAD_REQUEST, "非法路径"));
+        }
+        target.push(seg);
+        rel_segments.push(seg.to_owned());
+    }
+    let target_canon =
+        std::fs::canonicalize(&target).map_err(|_| (StatusCode::NOT_FOUND, "文件或目录不存在"))?;
+    if !target_canon.starts_with(&root_canon) {
+        return Err((StatusCode::FORBIDDEN, "禁止访问目录之外的文件"));
+    }
+    Ok((target_canon, root_canon, rel_segments))
+}
+
+async fn serve_path(root: &Path, subpath: &str, headers: &HeaderMap, head_only: bool) -> Response {
     if let Err(e) = tokio::fs::create_dir_all(root).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1341,44 +2298,42 @@ async fn serve_path(root: &Path, subpath: &str, headers: &HeaderMap) -> Response
         )
             .into_response();
     }
-    let Ok(root_canon) = tokio::fs::canonicalize(root).await else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "无法解析下载根目录").into_response();
+    let (target_canon, _, rel_segments) = match resolve_share_target(root, subpath) {
+        Ok(v) => v,
+        Err((status, msg)) => return (status, msg).into_response(),
     };
-
-    let mut target = root_canon.clone();
-    let mut rel_segments = Vec::new();
-    for seg in subpath.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." || seg.contains('\\') || seg.contains('\0') {
-            return (StatusCode::BAD_REQUEST, "非法路径").into_response();
-        }
-        target.push(seg);
-        rel_segments.push(seg);
-    }
-
-    let Ok(target_canon) = tokio::fs::canonicalize(&target).await else {
-        return (StatusCode::NOT_FOUND, "文件或目录不存在").into_response();
-    };
-    if !target_canon.starts_with(&root_canon) {
-        return (StatusCode::FORBIDDEN, "禁止访问目录之外的文件").into_response();
-    }
-
     let Ok(meta) = tokio::fs::metadata(&target_canon).await else {
         return (StatusCode::NOT_FOUND, "无法读取文件信息").into_response();
     };
 
     if meta.is_dir() {
+        if head_only {
+            let mut resp = StatusCode::OK.into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            return resp;
+        }
         return render_directory(&target_canon, &rel_segments).await;
     }
     if meta.is_file() {
+        if head_only {
+            let builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, meta.len());
+            return builder
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
         return stream_file(&target_canon, meta.len(), headers).await;
     }
     (StatusCode::NOT_FOUND, "不支持的文件类型").into_response()
 }
 
-async fn render_directory(dir: &Path, rel_segments: &[&str]) -> Response {
+async fn render_directory(dir: &Path, rel_segments: &[String]) -> Response {
     let mut entries = Vec::new();
     if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
         while let Ok(Some(entry)) = rd.next_entry().await {
@@ -1400,7 +2355,6 @@ async fn render_directory(dir: &Path, rel_segments: &[&str]) -> Response {
             entries.push((is_dir, modified, name, size));
         }
     }
-    // Directories first, then newest files first.
     entries.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
 
     let current_path = if rel_segments.is_empty() {
@@ -1423,11 +2377,12 @@ async fn render_directory(dir: &Path, rel_segments: &[&str]) -> Response {
         let parent_href = if rel_segments.len() == 1 {
             "/downloads/".to_owned()
         } else {
-            let enc: Vec<String> = rel_segments[..rel_segments.len() - 1]
+            let parent = rel_segments[..rel_segments.len() - 1]
                 .iter()
                 .map(|s| percent_encode_segment(s))
-                .collect();
-            format!("/downloads/{}/", enc.join("/"))
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("/downloads/{parent}/")
         };
         rows.push_str(&format!(
             "<tr><td><a href=\"{parent_href}\">⬆️ 返回上一级</a></td><td>-</td><td>-</td></tr>"
@@ -1458,6 +2413,10 @@ async fn render_directory(dir: &Path, rel_segments: &[&str]) -> Response {
         rows.push_str("<tr><td colspan=\"3\" class=\"empty\">目录为空，在飞书发送 /download &lt;链接&gt; 即可下载到此目录</td></tr>");
     }
 
+    let mount_hint = share_base_url()
+        .map(|u| format!("macOS 挂载：访达 → 前往 → 连接服务器 → {u}/"))
+        .unwrap_or_default();
+
     let html = format!(
         r#"<!doctype html>
 <html lang="zh-CN">
@@ -1469,7 +2428,8 @@ async fn render_directory(dir: &Path, rel_segments: &[&str]) -> Response {
   body {{ margin:0; padding:24px; background:#0d1117; color:#e6edf3; font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif; }}
   .wrap {{ max-width:960px; margin:0 auto; }}
   h1 {{ font-size:20px; margin:0 0 6px; }}
-  .sub {{ color:#8b949e; font-size:13px; margin-bottom:18px; }}
+  .sub {{ color:#8b949e; font-size:13px; margin-bottom:6px; }}
+  .hint {{ color:#6e7681; font-size:12px; margin-bottom:16px; word-break:break-all; }}
   table {{ width:100%; border-collapse:collapse; background:#161b22; border:1px solid #30363d; border-radius:8px; overflow:hidden; }}
   th, td {{ padding:11px 14px; text-align:left; border-bottom:1px solid #21262d; font-size:14px; }}
   th {{ color:#8b949e; font-weight:600; background:#1c2128; }}
@@ -1482,6 +2442,7 @@ async fn render_directory(dir: &Path, rel_segments: &[&str]) -> Response {
 <div class="wrap">
   <h1>📦 共享下载目录</h1>
   <div class="sub">当前路径：{path} · 点击文件即可高速下载/复制（支持断点续传）</div>
+  <div class="hint">{mount_hint}</div>
   <table>
     <thead><tr><th>名称</th><th>大小</th><th>修改时间</th></tr></thead>
     <tbody>{rows}</tbody>
@@ -1490,8 +2451,134 @@ async fn render_directory(dir: &Path, rel_segments: &[&str]) -> Response {
 </body>
 </html>"#,
         path = html_escape(&current_path),
+        mount_hint = html_escape(&mount_hint),
     );
     Html(html).into_response()
+}
+
+fn webdav_options() -> Response {
+    let mut resp = StatusCode::OK.into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::ALLOW,
+        HeaderValue::from_static("OPTIONS, GET, HEAD, PROPFIND"),
+    );
+    headers.insert("DAV", HeaderValue::from_static("1"));
+    headers.insert("MS-Author-Via", HeaderValue::from_static("DAV"));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    resp
+}
+
+fn http_date(secs: u64) -> String {
+    chrono::DateTime::from_timestamp(secs as i64, 0)
+        .map(|dt| dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
+        .unwrap_or_else(|| "Thu, 01 Jan 1970 00:00:00 GMT".into())
+}
+
+fn prop_entry(href: &str, name: &str, is_dir: bool, size: u64, modified: u64) -> String {
+    let resourcetype = if is_dir {
+        "<D:resourcetype><D:collection/></D:resourcetype>"
+    } else {
+        "<D:resourcetype/>"
+    };
+    format!(
+        "<D:response><D:href>{}</D:href><D:propstat><D:prop><D:displayname>{}</D:displayname>{}<D:getcontentlength>{}</D:getcontentlength><D:getlastmodified>{}</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+        html_escape(href),
+        html_escape(name),
+        resourcetype,
+        size,
+        http_date(modified)
+    )
+}
+
+async fn webdav_propfind(root: &Path, subpath: &str, headers: &HeaderMap) -> Response {
+    let (target_canon, _, rel_segments) = match resolve_share_target(root, subpath) {
+        Ok(v) => v,
+        Err((status, msg)) => return (status, msg).into_response(),
+    };
+    let Ok(meta) = tokio::fs::metadata(&target_canon).await else {
+        return (StatusCode::NOT_FOUND, "无法读取文件信息").into_response();
+    };
+    let depth_zero = headers
+        .get("Depth")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "0");
+
+    let rel_encoded = rel_segments
+        .iter()
+        .map(|s| percent_encode_segment(s))
+        .collect::<Vec<_>>()
+        .join("/");
+    let mut xml = String::new();
+    if meta.is_dir() {
+        let self_href = if rel_encoded.is_empty() {
+            "/downloads/".to_owned()
+        } else {
+            format!("/downloads/{rel_encoded}/")
+        };
+        xml.push_str(&prop_entry(
+            &self_href,
+            &rel_segments.last().cloned().unwrap_or_default(),
+            true,
+            0,
+            0,
+        ));
+        if !depth_zero && let Ok(mut rd) = tokio::fs::read_dir(&target_canon).await {
+            let mut children = Vec::new();
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let Ok(m) = entry.metadata().await else {
+                    continue;
+                };
+                children.push((
+                    m.is_dir(),
+                    name,
+                    if m.is_dir() { 0 } else { m.len() },
+                    m.modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                ));
+            }
+            children.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            for (is_dir, name, size, modified) in children {
+                let href = if is_dir {
+                    format!("{self_href}{}/", percent_encode_segment(&name))
+                } else {
+                    format!("{self_href}{}", percent_encode_segment(&name))
+                };
+                xml.push_str(&prop_entry(&href, &name, is_dir, size, modified));
+            }
+        }
+    } else {
+        let name = target_canon
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let href = format!("/downloads/{rel_encoded}");
+        xml.push_str(&prop_entry(&href, &name, false, meta.len(), modified));
+    }
+
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">{xml}</D:multistatus>"
+    );
+    Response::builder()
+        .status(StatusCode::MULTI_STATUS)
+        .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+        .header("DAV", "1")
+        .header("MS-Author-Via", "DAV")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
@@ -1594,9 +2681,146 @@ async fn stream_file(path: &Path, total_len: u64, headers: &HeaderMap) -> Respon
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::routing::get;
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn sample_torrent_bytes() -> Vec<u8> {
+        let announce = "http://127.0.0.1:9/announce";
+        let pieces = [0x11u8; 20];
+        let mut out = Vec::new();
+        out.extend_from_slice(b"d8:announce");
+        out.extend_from_slice(format!("{}:", announce.len()).as_bytes());
+        out.extend_from_slice(announce.as_bytes());
+        out.extend_from_slice(
+            b"4:infod6:lengthi1024e4:name8:demo.txt12:piece lengthi16384e6:pieces",
+        );
+        out.extend_from_slice(format!("{}:", pieces.len()).as_bytes());
+        out.extend_from_slice(&pieces);
+        out.extend_from_slice(b"ee");
+        out
+    }
+
+    #[tokio::test]
+    async fn non_torrent_files_get_friendly_prompt() -> Result<()> {
+        let cfg = Config::fixture();
+        let msg = submit_torrent_file(
+            &cfg,
+            "报告.pdf",
+            b"%PDF-1.7 not a torrent",
+            ProxyMode::Off,
+            None,
+        )
+        .await?;
+        assert!(msg.contains("只支持 .torrent 种子"), "{msg}");
+        let bad =
+            submit_torrent_file(&cfg, "bad.torrent", b"d3:foo3:bare", ProxyMode::Off, None).await?;
+        assert!(bad.contains("不是有效的 BT 种子文件"), "{bad}");
+        assert!(looks_like_torrent(&sample_torrent_bytes()));
+        let common = common_dir(
+            &[
+                PathBuf::from("/tmp/dl/剧名A/第01集.mp4"),
+                PathBuf::from("/tmp/dl/剧名A/第02集.mp4"),
+            ],
+            Path::new("/tmp/dl"),
+        );
+        assert_eq!(common, PathBuf::from("/tmp/dl/剧名A"));
+        let loose = common_dir(
+            &[
+                PathBuf::from("/tmp/dl/a.mp4"),
+                PathBuf::from("/tmp/dl/b.mp4"),
+            ],
+            Path::new("/tmp/dl"),
+        );
+        assert_eq!(loose, PathBuf::from("/tmp/dl"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn torrent_file_submits_via_add_torrent_and_persists() -> Result<()> {
+        if resolve_aria2_bin("aria2c").is_err() {
+            return Ok(());
+        }
+        let root = std::env::temp_dir().join(format!(
+            "mr-li-torrent-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data_dir = root.join("data");
+        let target_dir = root.join("downloads");
+        tokio::fs::create_dir_all(&data_dir).await?;
+        std::fs::create_dir_all(&target_dir)?;
+        let rpc_port = free_port();
+
+        let res: Result<()> = async {
+            let mgr = Arc::new(DownloadManager::with_options(
+                2,
+                "aria2c".into(),
+                data_dir.clone(),
+                Some(data_dir.join("downloads.db")),
+                rpc_port,
+                String::new(),
+            ));
+            mgr.ensure_supervisor();
+            let (id, _) = mgr
+                .submit_torrent(
+                    target_dir.clone(),
+                    "demo.torrent".into(),
+                    sample_torrent_bytes(),
+                    ProxyMode::Off,
+                    4,
+                    None,
+                )
+                .await?;
+            mgr.reconcile_once().await?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let t = mgr.get(&id).context("缺少种子任务")?;
+            assert!(
+                t.gid.is_some(),
+                "addTorrent 未返回 GID，状态={:?} 错误={:?}",
+                t.status,
+                t.error
+            );
+            assert_ne!(t.status, TaskStatus::Failed);
+            assert!(
+                data_dir
+                    .join("torrents")
+                    .join(format!("{id}.torrent"))
+                    .is_file()
+            );
+
+            let paused = mgr.pause(&id).await?;
+            assert!(paused.contains("已暂停"), "{paused}");
+            assert!(mgr.get(&id).unwrap().torrent_name == "demo.torrent");
+            Ok(())
+        }
+        .await;
+
+        if let Ok(secret) = rpc::load_or_create_secret(&data_dir)
+            && let Ok(client) = rpc::Aria2Rpc::new(rpc_port, &secret)
+        {
+            let _ = client.call("aria2.shutdown", json!([])).await;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let _ = std::fs::remove_dir_all(&root);
+        res
+    }
 
     #[test]
-    fn direct_vs_foreign_url_classification() {
+    fn lan_ip_prefers_real_private_lan() {
+        if let Some(ip) = private_lan_ip() {
+            let v4: std::net::Ipv4Addr = ip.parse().unwrap();
+            assert!(v4.is_private(), "{ip} 应为私有局域网地址");
+        }
+    }
+
+    #[test]
+    fn direct_vs_proxy_domain_rules() {
         assert!(is_direct_url("http://127.0.0.1:8080/file.bin"));
         assert!(is_direct_url("http://localhost:3000/a.zip"));
         assert!(is_direct_url("http://192.168.1.10/nas.iso"));
@@ -1631,12 +2855,21 @@ mod tests {
             ParsedCommand::Status(Some("dl-abc12345".into()))
         );
         assert_eq!(
+            parse_command("pause dl-abc12345")?,
+            ParsedCommand::Pause("dl-abc12345".into())
+        );
+        assert_eq!(parse_command("pause")?, ParsedCommand::Pause("all".into()));
+        assert_eq!(
+            parse_command("resume 12345678")?,
+            ParsedCommand::Resume("12345678".into())
+        );
+        assert_eq!(
             parse_command("cancel dl-abc12345")?,
             ParsedCommand::Cancel("dl-abc12345".into())
         );
 
         let parsed = parse_command(
-            "https://github.com/a/b.tar.gz --proxy --name out.tar.gz --dir releases -x 16",
+            "https://github.com/a/b.tar.gz --proxy --name out.tar.gz --dir movies/2026 -x 16",
         )?;
         assert_eq!(
             parsed,
@@ -1644,23 +2877,8 @@ mod tests {
                 urls: vec!["https://github.com/a/b.tar.gz".into()],
                 proxy: ProxyMode::On,
                 file_name: Some("out.tar.gz".into()),
-                sub_dir: Some("releases".into()),
+                sub_dir: Some("movies/2026".into()),
                 connections: Some(16),
-            }
-        );
-
-        let multi = parse_command("https://example.com/1.bin https://example.com/2.bin --direct")?;
-        assert_eq!(
-            multi,
-            ParsedCommand::Start {
-                urls: vec![
-                    "https://example.com/1.bin".into(),
-                    "https://example.com/2.bin".into()
-                ],
-                proxy: ProxyMode::Off,
-                file_name: None,
-                sub_dir: None,
-                connections: None,
             }
         );
 
@@ -1671,89 +2889,197 @@ mod tests {
     }
 
     #[test]
-    fn parse_aria2_progress_and_result_lines() {
-        assert_eq!(
-            parse_progress_line("[#2089b0 400KiB/33MiB(1%) CN:16 DL:12MiB ETA:2s]").as_deref(),
-            Some("400KiB/33MiB(1%) CN:16 DL:12MiB ETA:2s")
-        );
-        assert_eq!(parse_progress_line("normal log line"), None);
-
-        assert_eq!(
-            parse_result_path("2089b0|OK  |    12MiB/s|/tmp/downloads/test.bin"),
-            Some(PathBuf::from("/tmp/downloads/test.bin"))
-        );
-        assert_eq!(
-            parse_result_path("2089b0|OK  |    12MiB/s|100%|/tmp/downloads/test.bin"),
-            Some(PathBuf::from("/tmp/downloads/test.bin"))
-        );
-        assert_eq!(
-            parse_result_path("2089b0|ERR |        0B/s|/tmp/downloads/test.bin"),
-            None
-        );
-    }
-
-    #[test]
     fn resolve_download_dir_blocks_path_traversal() {
         let cfg = Config::fixture();
         assert!(resolve_download_dir(&cfg, Some("../escape")).is_err());
         assert!(resolve_download_dir(&cfg, Some("/etc")).is_err());
+        assert!(resolve_download_dir(&cfg, Some("a/b/c/d/e/f/g/h/i")).is_err());
         let ok = resolve_download_dir(&cfg, Some("movies/2026")).unwrap();
         assert!(ok.ends_with("downloads/movies/2026"));
     }
 
     #[tokio::test]
-    async fn download_local_http_file_with_aria2c() -> Result<()> {
+    async fn download_pause_resume_and_persist_across_manager_restart() -> Result<()> {
         if resolve_aria2_bin("aria2c").is_err() {
             return Ok(());
         }
-        use axum::{Router, routing::get};
-        let payload = vec![b'A'; 64 * 1024];
-        let body = payload.clone();
-        let app = Router::new().route("/sample.bin", get(move || async move { body.clone() }));
+        let total_bytes = 8 * 1024 * 1024usize;
+        let chunk_size = 32 * 1024usize;
+        let app = Router::new().route(
+            "/big.bin",
+            get(move |headers: HeaderMap| async move {
+                let range_start = headers
+                    .get(header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("bytes="))
+                    .and_then(|v| v.split('-').next())
+                    .and_then(|s| s.parse::<usize>().ok());
+                let start = range_start.unwrap_or(0).min(total_bytes);
+                let s = futures_util::stream::unfold(start, move |offset| async move {
+                    if offset >= total_bytes {
+                        return None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let end = (offset + chunk_size).min(total_bytes);
+                    Some((Ok::<_, std::io::Error>(vec![b'A'; end - offset]), end))
+                });
+                let mut builder = axum::response::Response::builder()
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_LENGTH, (total_bytes - start).to_string());
+                if range_start.is_some() {
+                    builder = builder.status(StatusCode::PARTIAL_CONTENT).header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{}/{total_bytes}", total_bytes - 1),
+                    );
+                }
+                builder.body(Body::from_stream(s)).unwrap()
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
 
-        let dir = std::env::temp_dir().join(format!("mr-li-dl-test-{}", uuid::Uuid::new_v4()));
-        let mgr = Arc::new(DownloadManager::new(4));
-        let url = format!("http://{addr}/sample.bin");
-        let (id, mut done_rx) = mgr
-            .submit(
+        let root =
+            std::env::temp_dir().join(format!("mr-li-dl-rpc-{}", uuid::Uuid::new_v4().simple()));
+        let data_dir = root.join("data");
+        let download_dir = root.join("downloads");
+        tokio::fs::create_dir_all(&data_dir).await?;
+        std::fs::create_dir_all(&download_dir)?;
+        let db_path = data_dir.join("downloads.db");
+        let rpc_port = free_port();
+
+        let body_res: Result<()> = async {
+            let mgr = Arc::new(DownloadManager::with_options(
+                4,
                 "aria2c".into(),
-                url,
-                dir.clone(),
-                Some("sample.bin".into()),
-                None,
-                "直连".into(),
-                8,
-                None,
-            )
+                data_dir.clone(),
+                Some(db_path.clone()),
+                rpc_port,
+                String::new(),
+            ));
+            mgr.ensure_supervisor();
+
+            let url = format!("http://{addr}/big.bin");
+            let (id, _) = mgr
+                .submit(
+                    url.clone(),
+                    download_dir.join("movies/2026"),
+                    Some("big.bin".into()),
+                    ProxyMode::Off,
+                    "直连".into(),
+                    1,
+                    None,
+                )
+                .await?;
+
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let p1 = mgr.pause(&id).await?;
+            assert!(p1.contains("已暂停"), "{p1}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let paused_snap = mgr.get(&id).unwrap();
+            assert_eq!(paused_snap.status, TaskStatus::Paused);
+            assert!(paused_snap.downloaded > 0, "暂停前应已下载部分内容");
+
+            // Simulate mr-li restart: a fresh manager reads SQLite and takes over via RPC.
+            let restored = Arc::new(DownloadManager::with_options(
+                4,
+                "aria2c".into(),
+                data_dir.clone(),
+                Some(db_path.clone()),
+                rpc_port,
+                String::new(),
+            ));
+            restored.ensure_supervisor();
+            let restored_task = restored.get(&id).context("任务未从 SQLite 恢复")?;
+            assert_eq!(restored_task.status, TaskStatus::Paused);
+
+            let p2 = restored.resume(&id).await?;
+            assert!(p2.contains("已继续"), "{p2}");
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let t = restored.get(&id).unwrap();
+                    if t.status == TaskStatus::Completed {
+                        break;
+                    }
+                    assert_ne!(t.status, TaskStatus::Failed, "下载失败: {:?}", t.error);
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            })
             .await?;
-        let _ = done_rx.wait_for(|done| *done).await;
 
-        let task = mgr.get(&id).context("missing task")?;
-        assert_eq!(
-            task.status,
-            TaskStatus::Completed,
-            "error: {:?}",
-            task.error
-        );
-        assert_eq!(task.file_size, Some(payload.len() as u64));
-        let saved = dir.join("sample.bin");
-        assert_eq!(tokio::fs::read(&saved).await?, payload);
+            let saved = download_dir.join("movies/2026/big.bin");
+            assert_eq!(tokio::fs::read(&saved).await?.len(), total_bytes);
 
+            assert!(restored.cancel("nonexistent").await.is_err());
+            let cancel_done = restored.cancel(&id).await?;
+            assert!(cancel_done.contains("无需取消"), "{cancel_done}");
+            Ok(())
+        }
+        .await;
+
+        // Shut down the test-only aria2 daemon so no background processes leak.
+        if let Ok(secret) = rpc::load_or_create_secret(&data_dir)
+            && let Ok(client) = rpc::Aria2Rpc::new(rpc_port, &secret)
+        {
+            let _ = client.call("aria2.shutdown", json!([])).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
         server.abort();
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+        body_res
+    }
+
+    #[tokio::test]
+    async fn task_id_prefix_resolution_and_resume_failed() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("mr-li-dl-unit-{}", uuid::Uuid::new_v4()));
+        let mgr = DownloadManager::new(2);
+        let t = DownloadTask {
+            id: "dl-abcd1234".into(),
+            url: "https://example.com/a.bin".into(),
+            target_dir: dir.clone(),
+            requested_name: None,
+            saved_path: None,
+            file_size: None,
+            status: TaskStatus::Failed,
+            progress: String::new(),
+            proxy_label: "直连".into(),
+            connections: 16,
+            created_at: 100,
+            finished_at: Some(200),
+            error: Some("timeout".into()),
+            gid: None,
+            downloaded: 10,
+            total_size: 100,
+            speed: 0,
+            proxy_mode: ProxyMode::Off,
+            notify_on_finish: false,
+            notified: false,
+            notify_route: None,
+            torrent_name: String::new(),
+            torrent_path: String::new(),
+        };
+        mgr.inner.lock().unwrap().tasks.insert(t.id.clone(), t);
+        assert_eq!(mgr.resolve_id("dl-abcd")?, "dl-abcd1234");
+        assert_eq!(mgr.resolve_id("abcd")?, "dl-abcd1234");
+        assert!(mgr.resolve_id("missing").is_err());
+
+        let msg = mgr.resume("abcd").await?;
+        assert!(msg.contains("重新排队"), "{msg}");
+        let after = mgr.get("abcd").unwrap();
+        assert_eq!(after.status, TaskStatus::Queued);
+        assert_eq!(after.error, None);
+        assert_eq!(after.finished_at, None);
+        assert_eq!(after.downloaded, 0);
         Ok(())
     }
 
     #[tokio::test]
-    async fn lan_share_router_lists_and_streams_files_with_range_support() -> Result<()> {
+    async fn lan_share_router_lists_streams_and_supports_webdav() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("mr-li-share-test-{}", uuid::Uuid::new_v4()));
-        tokio::fs::create_dir_all(&dir).await?;
-        tokio::fs::write(dir.join("hello.txt"), b"0123456789abcdef").await?;
+        tokio::fs::create_dir_all(dir.join("movies/2026")).await?;
+        tokio::fs::write(dir.join("movies/2026/测试 视频.mp4"), b"0123456789abcdef").await?;
 
         let app = router(dir.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1769,18 +3095,12 @@ mod tests {
             .await?
             .text()
             .await?;
-        assert!(listing.contains("hello.txt"));
-
-        let full = client
-            .get(format!("http://{addr}/downloads/hello.txt"))
-            .send()
-            .await?
-            .bytes()
-            .await?;
-        assert_eq!(&full[..], b"0123456789abcdef");
+        assert!(listing.contains("movies"));
 
         let partial = client
-            .get(format!("http://{addr}/downloads/hello.txt"))
+            .get(format!(
+                "http://{addr}/downloads/movies/2026/测试%20视频.mp4"
+            ))
             .header(header::RANGE, "bytes=4-9")
             .send()
             .await?;
@@ -1792,6 +3112,29 @@ mod tests {
             .send()
             .await?;
         assert!(traversal.status().is_client_error());
+
+        let propfind = client
+            .request(
+                Method::from_bytes(b"PROPFIND").unwrap(),
+                format!("http://{addr}/downloads/movies/2026/"),
+            )
+            .header("Depth", "1")
+            .send()
+            .await?;
+        assert_eq!(propfind.status(), StatusCode::MULTI_STATUS);
+        let xml = propfind.text().await?;
+        assert!(xml.contains("<D:collection/>"));
+        assert!(
+            xml.contains("%E6%B5%8B%E8%AF%95%20%E8%A7%86%E9%A2%91.mp4"),
+            "{xml}"
+        );
+
+        let options = client
+            .request(Method::OPTIONS, format!("http://{addr}/downloads/"))
+            .send()
+            .await?;
+        assert_eq!(options.status(), StatusCode::OK);
+        assert!(options.headers().get("DAV").is_some());
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);

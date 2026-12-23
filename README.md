@@ -72,7 +72,7 @@ OpenCode 自身提供 `opencode serve`，可以通过 HTTP 创建会话、提交
 - 应用 ID 默认 `cli_aa9b39cf2f789eef`，Secret 从部署机的 `.env` 读取。
 - 支持飞书和 Lark 国际版（`FEISHU_DOMAIN=feishu` / `lark`）；可通过 `FEISHU_ALLOWED_CHAT_IDS` 限定群 ID；私聊仅校验 `FEISHU_ALLOWED_OPEN_IDS` 用户白名单，无需另加会话 ID。
 - 支持可选微信 iLink Bot 通道：运行 `mr-li wechat-login` 扫码获取 `WECHAT_BOT_TOKEN` 和 `WECHAT_BASE_URL`，填入部署机 `.env` 并配置 `WECHAT_ALLOWED_USER_IDS` 白名单（未配置 `WECHAT_BOT_TOKEN` 时不启用）。支持文字、图片收发和文件发送、输入中状态提示，以及登录态失效（`ret=-14`）时通过飞书私聊提醒重新扫码。
-- 用户 open_id 白名单；私聊直接接收，群聊必须 @当前机器人；过滤机器人消息。支持文字、独立图片、富文本图文消息和模型选择卡片；引用图片回复文字时会读取原图（含升级前收到的图片）。图片随请求传给 OpenCode V2 / ACP Agent，识图需要模型本身支持视觉；TRAE 后端暂不支持图片，会明确报错。单次最多 8 张，每张最多 10MB，支持 PNG/JPEG/GIF/WebP。下载失败会报错，不会仅发送文字继续执行。文件和音频尚未接入。飞书应用需要消息读取及消息资源读取权限。
+- 用户 open_id 白名单；私聊直接接收，群聊必须 @当前机器人；过滤机器人消息。支持文字、独立图片、富文本图文消息和模型选择卡片；引用图片回复文字时会读取原图（含升级前收到的图片）。图片随请求传给 OpenCode V2 / ACP Agent，识图需要模型本身支持视觉；TRAE 后端暂不支持图片，会明确报错。单次最多 8 张，每张最多 10MB，支持 PNG/JPEG/GIF/WebP。下载失败会报错，不会仅发送文字继续执行。普通文件和音频尚未接入模型；例外：飞书私聊直接发送 `.torrent` 种子文件会自动下载种子内容（依赖已开通的 `im:message.p2p_msg:readonly` 事件权限与 `im:resource` 资源读取权限）；因飞书文件消息无法携带 @，群聊直接发非 @ 种子文件需额外开通敏感权限 `im:message.group_msg` 才会推送事件，非种子文件会回复提示。飞书应用需要消息读取及消息资源读取权限（含 `type=file` 资源读取）。
 - 私聊按用户和聊天保留会话；群聊再按话题根消息隔离。不同用户不共享 OpenCode 会话，但共用配置的工作目录和文件。
 - 默认全局只执行 **1 个模型任务**，其他消息进持久队列（上限 500）；指令和授权回复仍可处理。单线程 Tokio，避免为桥接创建大量工作线程。
 - 消息先落 SQLite 再 ACK；按 message_id 去重（完成记录保留 30 天）。回复分片并记录进度，失败指数退避重试；UUID 减少飞书重试产生的重复回复。跨平台/跨进程不承诺端到端 exactly-once。

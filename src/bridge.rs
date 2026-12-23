@@ -455,67 +455,42 @@ impl Bridge {
         .await
     }
     async fn download_command(&self, j: &Job, args: &str) -> Result<String> {
-        let on_complete: Option<crate::download::CompletionCallback> = if crate::voice::is_job(j) {
+        let notify: Option<crate::download::NotifyRoute> = if crate::voice::is_job(j) {
             None
         } else if crate::wechat::is_wechat(j) {
-            let dest = destination(j).ok();
-            let store = self.store.clone();
-            let wechat = self.cfg.wechat.as_ref().map(|w| w.client.clone());
-            match (dest, wechat) {
-                (Some(to), Some(client)) => {
-                    Some(Arc::new(
-                        move |task: crate::download::DownloadTask| -> std::pin::Pin<
-                            Box<dyn std::future::Future<Output = ()> + Send>,
-                        > {
-                            let to = to.clone();
-                            let store = store.clone();
-                            let client = client.clone();
-                            Box::pin(async move {
-                                let header =
-                                    if task.status == crate::download::TaskStatus::Completed {
-                                        "后台下载完成"
-                                    } else {
-                                        "后台下载失败"
-                                    };
-                                let text = format!("{header}\n{}", task.detail());
-                                if let Ok(Some(token)) = store.wechat_context(&to) {
-                                    if let Err(e) = client.send_text(&to, &token, &text).await {
-                                        tracing::warn!(error = %e, task_id = %task.id, "发送微信下载完成通知失败");
-                                    }
-                                }
-                            })
-                        },
-                    ))
+            destination(j).ok().and_then(|to| {
+                if self.cfg.wechat.is_some() {
+                    Some(crate::download::NotifyRoute {
+                        kind: "wechat".into(),
+                        target: to,
+                    })
+                } else {
+                    None
                 }
-                _ => None,
-            }
-        } else {
-            let dest = destination(j).ok();
-            let feishu = self.feishu.clone();
-            dest.map(|target| {
-                Arc::new(
-                    move |task: crate::download::DownloadTask| -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-                        let target = target.clone();
-                        let feishu = feishu.clone();
-                        Box::pin(async move {
-                            let header = if task.status == crate::download::TaskStatus::Completed {
-                                "后台下载完成"
-                            } else {
-                                "后台下载失败"
-                            };
-                            let text = format!("{header}\n{}", task.detail());
-                            if let Err(e) = feishu
-                                .reply(&target, &text, &uuid::Uuid::new_v4().to_string(), false)
-                                .await
-                            {
-                                tracing::warn!(error = %e, task_id = %task.id, "发送飞书下载完成通知失败");
-                            }
-                        })
-                    },
-                ) as crate::download::CompletionCallback
             })
+        } else {
+            destination(j)
+                .ok()
+                .map(|target| crate::download::NotifyRoute {
+                    kind: "feishu".into(),
+                    target,
+                })
         };
-        crate::download::command(&self.cfg, args, false, on_complete).await
+        if args.trim() == "--feishu-file" {
+            let (file_name, bytes) = self
+                .feishu
+                .download_message_file(&self.store, &j.message_id, 20 * 1024 * 1024)
+                .await?;
+            return crate::download::submit_torrent_file(
+                &self.cfg,
+                &file_name,
+                &bytes,
+                crate::download::ProxyMode::Auto,
+                notify,
+            )
+            .await;
+        }
+        crate::download::command(&self.cfg, args, false, notify).await
     }
     async fn execute(&self, j: &Job) -> Result<()> {
         let exec_start = std::time::Instant::now();

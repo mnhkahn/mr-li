@@ -27,6 +27,7 @@
 
 ## 其他常用目录
 
+- `src/download.rs` 与 `src/download/rpc.rs`：常驻 aria2 RPC 守护进程下载（仅绑 127.0.0.1 + 随机密钥，mr-li 重启后从 `<data_dir>/downloads.db` 恢复任务与完成通知）。命令保持精简：`start/list/status/pause/resume/cancel`（`pause`/`resume`/`cancel` 支持 `all`），`teacher_download` 与其同步；下载根目录与 `/downloads` 入口不变，`/downloads` 同时提供 HTML 列表、HTTP Range 与只读 WebDAV（支持访达挂载）。飞书直接发送 `.torrent` 文件会被 `parse_job` 转成 `/download --feishu-file`，经 `aria2.addTorrent` 下载种子内容，种子原件缓存在 `<data_dir>/torrents/` 供重启/重试使用；非种子文件回复提示而不入模型队列。aria2 RPC 端口不可绑到公网。
 - `src/home_assistant.rs`：Home Assistant API 封装与设备控制
 - `src/camera/`、`src/posture.rs`、`src/bin/pose.rs`：摄像头与坐姿检测
 - `src/voice.rs`、`src/speech.rs`、`scripts/local-voice.*`：本地语音识别与 TTS 播报

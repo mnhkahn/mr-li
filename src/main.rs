@@ -334,6 +334,7 @@ async fn main() -> Result<()> {
             bridge.cfg.data_dir.clone(),
             download::resolve_download_dir(&bridge.cfg, None)?,
         )=>r?,
+        _=download::maintain(bridge.cfg.clone(), bridge.feishu.clone(), bridge.store.clone())=>{},
         _=async {if let Some(ha)=&bridge.cfg.home_assistant {ha.maintain(&oc).await}else{std::future::pending::<()>().await}}=>{},
         _=welcome::maintain(bridge.cfg.clone())=>{},
         _=tokio::signal::ctrl_c()=>{},

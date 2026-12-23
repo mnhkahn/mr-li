@@ -238,6 +238,96 @@ impl Feishu {
         }
         Ok(files)
     }
+    /// Download a file attachment from a specific message (e.g. a user-sent .torrent seed file).
+    pub async fn download_message_file(
+        &self,
+        store: &Store,
+        message_id: &str,
+        max_bytes: usize,
+    ) -> Result<(String, Vec<u8>)> {
+        ensure!(
+            message_id.starts_with("om_")
+                && message_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "无效消息 ID"
+        );
+        let message = if let Some(m) = store.incoming(message_id)? {
+            m
+        } else {
+            let response: Value = self
+                .http
+                .get(format!(
+                    "{}/open-apis/im/v1/messages/{message_id}",
+                    self.cfg.feishu_base_url
+                ))
+                .bearer_auth(self.token().await?)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            ensure!(response["code"] == 0, "读取消息失败：{}", response["code"]);
+            response["data"]["items"][0].clone()
+        };
+        let raw = message["content"]
+            .as_str()
+            .or_else(|| message["body"]["content"].as_str())
+            .unwrap_or("{}");
+        let content: Value = serde_json::from_str(raw)?;
+        let file_key = content["file_key"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("文件消息缺少 file_key")?;
+        ensure!(
+            file_key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "file_key 格式无效"
+        );
+        let file_name = content["file_name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("download.torrent")
+            .to_owned();
+        let response = self
+            .http
+            .get(format!(
+                "{}/open-apis/im/v1/messages/{message_id}/resources/{file_key}",
+                self.cfg.feishu_base_url
+            ))
+            .query(&[("type", "file")])
+            .bearer_auth(self.token().await?)
+            .send()
+            .await?
+            .error_for_status()?;
+        let is_json = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("application/json"));
+        let mut bytes = Vec::new();
+        let mut response = response;
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                bytes.len() + chunk.len() <= max_bytes,
+                "种子文件超过大小限制（最大 {} MB）",
+                max_bytes / 1024 / 1024
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        if is_json
+            && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+            && v.get("code").is_some()
+            && v["code"].as_i64() != Some(0)
+        {
+            bail!(
+                "读取飞书文件失败：{}（请确认应用已开通消息资源读取权限）",
+                v["msg"].as_str().unwrap_or("未知错误")
+            );
+        }
+        Ok((file_name, bytes))
+    }
     pub async fn identify(&self) -> Result<()> {
         const BACKOFF_SECS: [u64; 2] = [2, 5];
         let mut attempt = 0;
@@ -1011,16 +1101,30 @@ pub fn parse_job(v: &Value, c: &Config, bot: &str) -> Result<Option<Job>> {
     if e["sender"]["sender_type"] != "user" || !c.allowed.iter().any(|s| s == sender) {
         return Ok(None);
     }
-    if !matches!(m["message_type"].as_str(), Some("text" | "image" | "post")) {
+    let msg_type = m["message_type"].as_str().unwrap_or("");
+    if !matches!(msg_type, "text" | "image" | "post" | "file") {
         return Ok(None);
     }
     let group = m["chat_type"] == "group";
     let mentions = m["mentions"].as_array();
-    if group && !mentions.is_some_and(|ms| ms.iter().any(|m| m["id"]["open_id"] == bot)) {
+    // Feishu file messages cannot carry @mentions. Without im:message.group_msg Feishu only pushes
+    // non-@ group events for group_at_msg scopes when @mentioned, so private chats are the primary entry.
+    // Still enforce sender and chat allowlists if a tenant with im:message.group_msg sends group files.
+    if group
+        && msg_type != "file"
+        && !mentions.is_some_and(|ms| ms.iter().any(|m| m["id"]["open_id"] == bot))
+    {
         return Ok(None);
     }
     let content: Value = serde_json::from_str(m["content"].as_str().unwrap_or("{}"))?;
-    let mut text = message_text(&content);
+    let mut text = if msg_type == "file" {
+        if content["file_key"].as_str().unwrap_or("").trim().is_empty() {
+            return Ok(None);
+        }
+        "/download --feishu-file".to_owned()
+    } else {
+        message_text(&content)
+    };
     if text.trim().is_empty() && !image_keys(&content).is_empty() {
         text = "请查看这张图片。".into();
     }
@@ -1401,6 +1505,82 @@ mod tests {
             )?),
             vec!["img_test"]
         );
+        Ok(())
+    }
+    #[test]
+    fn torrent_file_message_becomes_download_command() -> Result<()> {
+        let mut cfg = Config::fixture();
+        cfg.allowed = vec!["ou_owner".into()];
+        cfg.allowed_chats = vec!["oc_chat".into()];
+        let mut event = image_event(
+            "file",
+            json!({"file_key":"file_v2_xxx","file_name":"ubuntu.torrent"}),
+        );
+        let job = parse_job(&event, &cfg, "ou_bot")?.unwrap();
+        assert_eq!(job.text, "/download --feishu-file");
+        assert_eq!(job.message_id, "om_current");
+
+        // File messages cannot carry @mentions, but must still pass sender and chat allowlists.
+        event["event"]["message"]["chat_type"] = json!("group");
+        assert!(parse_job(&event, &cfg, "ou_bot").is_ok());
+        event["event"]["sender"]["sender_id"]["open_id"] = json!("ou_stranger");
+        assert!(parse_job(&event, &cfg, "ou_bot")?.is_none());
+        event["event"]["sender"]["sender_id"]["open_id"] = json!("ou_owner");
+        event["event"]["message"]["chat_id"] = json!("oc_not_allowed");
+        assert!(parse_job(&event, &cfg, "ou_bot")?.is_none());
+
+        let missing_key = image_event("file", json!({"file_name":"a.torrent"}));
+        assert!(parse_job(&missing_key, &cfg, "ou_bot")?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn downloads_torrent_attachment_from_message_resource() -> Result<()> {
+        use axum::{Router, extract::Request, response::IntoResponse, routing::any};
+        let torrent_bytes = b"d8:announce...".to_vec();
+        let expected = torrent_bytes.clone();
+        let app = Router::new().fallback(any(move |request: Request| {
+            let expected = expected.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                if path.contains("tenant_access_token") {
+                    axum::Json(json!({"code":0,"tenant_access_token":"test","expire":7200})).into_response()
+                } else if path.ends_with("/resources/file_torrent_1") {
+                    assert_eq!(request.uri().query(), Some("type=file"));
+                    ([("content-type", "application/octet-stream")], expected).into_response()
+                } else {
+                    axum::Json(json!({"code":0,"data":{"items":[{"message_id":"om_t1","chat_id":"oc_chat","body":{"content":json!({"file_key":"file_torrent_1","file_name":"demo.torrent"}).to_string()}}]}})).into_response()
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut cfg = Config::fixture();
+        cfg.feishu_base_url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let feishu = Feishu::new(Arc::new(cfg.clone()))?;
+        let store = Store::open(std::path::Path::new(":memory:"))?;
+
+        let event = image_event(
+            "file",
+            json!({"file_key":"file_torrent_1","file_name":"demo.torrent"}),
+        );
+        let job = parse_job(&event, &cfg, "ou_bot")?.unwrap();
+        store.save_incoming(&job.id, &event["event"]["message"])?;
+
+        let (name, bytes) = feishu
+            .download_message_file(&store, &job.message_id, 1024 * 1024)
+            .await?;
+        assert_eq!(name, "demo.torrent");
+        assert_eq!(bytes, torrent_bytes);
+
+        // Also works when local cache misses (fetches message metadata via API).
+        let (name2, bytes2) = feishu
+            .download_message_file(&store, "om_uncached", 1024 * 1024)
+            .await?;
+        assert_eq!(name2, "demo.torrent");
+        assert_eq!(bytes2, torrent_bytes);
+
+        server.abort();
         Ok(())
     }
     #[tokio::test]

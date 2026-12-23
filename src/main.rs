@@ -11,6 +11,7 @@ mod forms;
 mod home_assistant;
 mod hub;
 mod inbox;
+mod jellyfin;
 mod kindle;
 mod lamp;
 mod memory;
@@ -110,6 +111,12 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
+    if mode == "cinema" || mode == "jellyfin" {
+        let settings = jellyfin::Settings::load()?;
+        let args = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
+        println!("{}", jellyfin::command(settings.as_ref(), &args).await?);
+        return Ok(());
+    }
     if mode == "agent-worker" {
         return agent::worker().await;
     }
@@ -124,6 +131,7 @@ async fn main() -> Result<()> {
         return trace::serve(std::path::PathBuf::from(data_dir), download_dir).await;
     }
     let cfg = Arc::new(config::Config::load(mode == "enroll")?);
+    jellyfin::init(cfg.jellyfin.clone());
     if mode == "memory-import" {
         let path = std::env::args_os()
             .nth(2)

@@ -931,6 +931,9 @@ impl Bridge {
             "/memory" => crate::memory::command(&self.store, &j.key, args),
             "/proxy" => crate::proxy::command(args).await,
             "/download" => self.download_command(j, args).await,
+            "/cinema" | "/jellyfin" => {
+                crate::jellyfin::command(self.cfg.jellyfin.as_ref(), args).await
+            }
             "/music" => self.music_command(args).await,
             "/ha" => {
                 if args.is_empty() {

@@ -6,6 +6,7 @@ pub struct Config {
     pub music_media_dir: String,
     pub desk_lamp_entity: String,
     pub home_assistant: Option<crate::home_assistant::Settings>,
+    pub jellyfin: Option<crate::jellyfin::Settings>,
     /// 配置了 WECHAT_BOT_TOKEN 才启用；缺失时桥接只跑飞书和本地服务。
     pub wechat: Option<WechatSettings>,
     pub tablet_listen: String,
@@ -160,6 +161,7 @@ impl Config {
             ),
             voice: crate::voice::Settings::from_settings(get),
             home_assistant: crate::home_assistant::Settings::from_settings(get, &env_path)?,
+            jellyfin: crate::jellyfin::Settings::from_settings(get)?,
             wechat: WechatSettings::from_settings(get)?,
             tablet_listen: get("MR_LI_TABLET_LISTEN", "127.0.0.1:8787"),
             tablet_public_url: get("MR_LI_TABLET_PUBLIC_URL", ""),
@@ -288,6 +290,7 @@ impl Config {
         Self {
             voice: crate::voice::Settings::from_settings(|_, d| d.into()),
             home_assistant: None,
+            jellyfin: None,
             wechat: None,
             music_storefront: crate::music::DEFAULT_STOREFRONT.into(),
             music_media_dir: String::new(),
@@ -364,6 +367,7 @@ impl Config {
         Self {
             voice: crate::voice::Settings::from_settings(|_, d| d.into()),
             home_assistant: None,
+            jellyfin: None,
             wechat: None,
             music_storefront: crate::music::DEFAULT_STOREFRONT.into(),
             music_media_dir: String::new(),

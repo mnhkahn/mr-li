@@ -264,6 +264,11 @@ impl DownloadTask {
                 lines.push(format!("文件浏览：{base}/"));
             }
         }
+        if self.status == TaskStatus::Completed
+            && let Some(cinema_url) = crate::jellyfin::global_public_url()
+        {
+            lines.push(format!("家庭影院：{cinema_url}"));
+        }
         if let Some(size) = self
             .file_size
             .filter(|_| self.status == TaskStatus::Completed)
@@ -1288,8 +1293,15 @@ impl DownloadManager {
         // 节流写入：批量事务落库本轮所有变更
         self.persist_batch(&to_save, &[]);
 
+        let any_completed = to_save.iter().any(|t| t.status == TaskStatus::Completed);
+        let jellyfin_note = if any_completed {
+            crate::jellyfin::notify_library_refresh().await
+        } else {
+            None
+        };
+
         for task in to_notify {
-            let text = format!(
+            let mut text = format!(
                 "{}\n{}",
                 if task.status == TaskStatus::Completed {
                     "后台下载完成"
@@ -1298,6 +1310,12 @@ impl DownloadManager {
                 },
                 task.detail()
             );
+            if task.status == TaskStatus::Completed
+                && let Some(note) = &jellyfin_note
+            {
+                text.push('\n');
+                text.push_str(note);
+            }
             if let (Some(route), Some(sender)) = (&task.notify_route, NOTIFY_SENDER.get()) {
                 sender(route.kind.clone(), route.target.clone(), text).await;
                 let marked = self.update_field(&task.id, |t| {
@@ -2094,7 +2112,7 @@ pub fn set_share_root(root: PathBuf) {
     let _ = SHARE_ROOT.set(root);
 }
 
-fn lan_ip() -> Option<String> {
+pub(crate) fn lan_ip() -> Option<String> {
     if let Some(ip) = private_lan_ip() {
         return Some(ip);
     }
@@ -2416,6 +2434,12 @@ async fn render_directory(dir: &Path, rel_segments: &[String]) -> Response {
     let mount_hint = share_base_url()
         .map(|u| format!("macOS 挂载：访达 → 前往 → 连接服务器 → {u}/"))
         .unwrap_or_default();
+    let cinema_link = crate::jellyfin::global_public_url()
+        .map(|u| {
+            let esc = html_escape(&u);
+            format!(" · <a href=\"{esc}\" target=\"_blank\" rel=\"noopener\">🎬 打开家庭影院 (Jellyfin)</a>")
+        })
+        .unwrap_or_default();
 
     let html = format!(
         r#"<!doctype html>
@@ -2441,7 +2465,7 @@ async fn render_directory(dir: &Path, rel_segments: &[String]) -> Response {
 <body>
 <div class="wrap">
   <h1>📦 共享下载目录</h1>
-  <div class="sub">当前路径：{path} · 点击文件即可高速下载/复制（支持断点续传）</div>
+  <div class="sub">当前路径：{path} · 点击文件即可高速下载/复制（支持断点续传）{cinema_link}</div>
   <div class="hint">{mount_hint}</div>
   <table>
     <thead><tr><th>名称</th><th>大小</th><th>修改时间</th></tr></thead>

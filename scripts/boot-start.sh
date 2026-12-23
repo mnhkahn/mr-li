@@ -8,8 +8,20 @@ export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/us
 DOMAIN="user/$(id -u)"
 STATE="$ROOT/.data/boot-launchd"
 label() { printf 'com.cyeam.mr-li.%s' "$1"; }
+job_names() {
+  local env_file="${MR_LI_ENV:-$ROOT/.env}" val="${MR_LI_JELLYFIN_ENABLED:-}"
+  if [[ -z "$val" && -f "$env_file" ]]; then
+    val="$(/usr/bin/awk -F= '/^[[:space:]]*MR_LI_JELLYFIN_ENABLED=/{sub(/^[[:space:]]*MR_LI_JELLYFIN_ENABLED=/,""); gsub(/^[[:space:]]+|[[:space:]]+$/,""); gsub(/^["'\'']|["'\'']$/,""); v=$0} END{print v}' "$env_file")"
+  fi
+  if [[ "$val" == "true" ]]; then
+    echo "opencode bridge watchdog jellyfin"
+  else
+    echo "opencode bridge watchdog"
+  fi
+}
 ensure_jobs() {
-  for name in opencode bridge watchdog; do
+  for name in $(job_names); do
+    if [[ ! -f "$STATE/$(label "$name").plist" ]]; then continue; fi
     if ! /bin/launchctl print "$DOMAIN/$(label "$name")" >/dev/null 2>&1; then
       /bin/launchctl bootstrap "$DOMAIN" "$STATE/$(label "$name").plist"
       printf '%s Loaded %s in %s\n' "$(date '+%F %T %z')" "$name" "$DOMAIN"
@@ -31,7 +43,7 @@ case "${1:-ensure}" in
     }
     rendered="$(/bin/bash "$ROOT/scripts/service.sh" render user | /usr/bin/sed -n 's/^Rendered only (not installed): //p')"
     [[ -d "$rendered" ]] || { echo 'Cannot render launchd jobs.' >&2; exit 1; }
-    for name in opencode bridge watchdog; do
+    for name in $(job_names); do
       p="$STATE/$(label "$name").plist"
       cp "$rendered/$(label "$name").plist" "$p"
       /usr/bin/plutil -insert LimitLoadToSessionType -string Background "$p"
@@ -44,7 +56,7 @@ case "${1:-ensure}" in
       /usr/bin/plutil -lint "$p"
     done
     # Remove the login-only copies to avoid duplicate bridges after desktop login.
-    for name in watchdog bridge opencode; do
+    for name in jellyfin watchdog bridge opencode; do
       agent="$HOME/Library/LaunchAgents/$(label "$name").plist"
       if [[ -f "$agent" ]]; then mv "$agent" "$backup/"; fi
       /bin/launchctl bootout "gui/$(id -u)/$(label "$name")" 2>/dev/null || true

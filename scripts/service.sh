@@ -28,6 +28,20 @@ service_bin() {
   fi
   echo "$bin"
 }
+jellyfin_enabled() {
+  local env_file="${MR_LI_ENV:-$ROOT/.env}" val="${MR_LI_JELLYFIN_ENABLED:-}"
+  if [[ -z "$val" && -f "$env_file" ]]; then
+    val="$(/usr/bin/awk -F= '/^[[:space:]]*MR_LI_JELLYFIN_ENABLED=/{sub(/^[[:space:]]*MR_LI_JELLYFIN_ENABLED=/,""); gsub(/^[[:space:]]+|[[:space:]]+$/,""); gsub(/^["'\'']|["'\'']$/,""); v=$0} END{print v}' "$env_file")"
+  fi
+  [[ "$val" == "true" ]]
+}
+service_names() {
+  if jellyfin_enabled; then
+    echo "opencode bridge watchdog jellyfin"
+  else
+    echo "opencode bridge watchdog"
+  fi
+}
 make_plist() {
   local name="$1" p bin path_env
   bin="$(service_bin)"
@@ -41,6 +55,10 @@ make_plist() {
     /usr/bin/plutil -insert ProgramArguments.1 -string '/Library/Application Support/com.cyeam.mr-li/watchdog.sh' "$p"
     /usr/bin/plutil -insert ProgramArguments.2 -string "$ROOT" "$p"
     /usr/bin/plutil -insert ProgramArguments.3 -string "$OWNER" "$p"
+  elif [[ "$name" == jellyfin ]]; then
+    /usr/bin/plutil -insert ProgramArguments.0 -string /bin/bash "$p"
+    /usr/bin/plutil -insert ProgramArguments.1 -string "$ROOT/scripts/jellyfin.sh" "$p"
+    /usr/bin/plutil -insert ProgramArguments.2 -string run "$p"
   else
     /usr/bin/plutil -insert ProgramArguments.0 -string "$bin" "$p"
     /usr/bin/plutil -insert ProgramArguments.1 -string "$name" "$p"
@@ -64,7 +82,12 @@ make_plist() {
   /usr/bin/plutil -insert EnvironmentVariables.MR_LI_ENV -string "${MR_LI_ENV:-$ROOT/.env}" "$p"
   /usr/bin/plutil -insert StandardOutPath -string "$ROOT/logs/$name.log" "$p"
   /usr/bin/plutil -insert StandardErrorPath -string "$ROOT/logs/$name.error.log" "$p"
-  /usr/bin/plutil -insert ProcessType -string Background "$p"
+  if [[ "$name" == jellyfin ]]; then
+    # Jellyfin needs normal CPU and disk I/O priority for streaming and hardware transcoding.
+    /usr/bin/plutil -insert ProcessType -string Standard "$p"
+  else
+    /usr/bin/plutil -insert ProcessType -string Background "$p"
+  fi
   if [[ "$MODE" == system ]]; then
     # Only the root-owned watchdog wrapper runs as root; the agent runs as OWNER.
     if [[ "$name" != watchdog ]]; then /usr/bin/plutil -insert UserName -string "$OWNER" "$p"; fi
@@ -76,7 +99,7 @@ make_plist() {
 }
 case "$ACTION" in
   render)
-    for name in opencode bridge watchdog; do make_plist "$name"; done
+    for name in $(service_names); do make_plist "$name"; done
     echo "Rendered only (not installed): $PLIST_DIR"
     ;;
   install)
@@ -90,7 +113,7 @@ case "$ACTION" in
       /usr/bin/install -d -o root -g wheel -m 755 '/Library/Application Support/com.cyeam.mr-li'
       /usr/bin/install -o root -g wheel -m 755 "$ROOT/scripts/watchdog-system.sh" '/Library/Application Support/com.cyeam.mr-li/watchdog.sh'
     fi
-    for name in opencode bridge watchdog; do
+    for name in $(service_names); do
       /bin/launchctl bootout "$DOMAIN/$(label "$name")" 2>/dev/null || true
       make_plist "$name"
       /bin/launchctl bootstrap "$DOMAIN" "$(plist "$name")"
@@ -98,13 +121,14 @@ case "$ACTION" in
     echo "Installed in $DOMAIN. Inspect with: scripts/service.sh status $MODE"
     ;;
   status)
-    for name in opencode bridge watchdog; do /bin/launchctl print "$DOMAIN/$(label "$name")" || true; done
+    for name in $(service_names); do /bin/launchctl print "$DOMAIN/$(label "$name")" || true; done
     ;;
   restart)
     for name in opencode bridge; do /bin/launchctl kickstart -k "$DOMAIN/$(label "$name")"; done
+    if jellyfin_enabled; then /bin/launchctl kickstart -k "$DOMAIN/$(label jellyfin)" || true; fi
     ;;
   uninstall)
-    for name in watchdog bridge opencode; do
+    for name in jellyfin watchdog bridge opencode; do
       /bin/launchctl bootout "$DOMAIN/$(label "$name")" 2>/dev/null || true
       # Leave the plist and data for inspection; bootout disables this installation until bootstrap.
       if [[ -f "$(plist "$name")" ]]; then /bin/mv "$(plist "$name")" "$(plist "$name").disabled"; fi

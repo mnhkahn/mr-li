@@ -15,6 +15,18 @@ use tokio::{process::Command, sync::Mutex};
 static DAEMON_LOCK: Mutex<()> = Mutex::const_new(());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+const DEFAULT_BT_TRACKERS: &str = concat!(
+    "udp://tracker.opentrackr.org:1337/announce,",
+    "udp://open.stealth.si:80/announce,",
+    "udp://exodus.desync.com:6969/announce,",
+    "udp://tracker.therarbg.to:6969/announce,",
+    "udp://tracker.qu.ax:6969/announce,",
+    "udp://open.demonii.com:1337/announce,",
+    "udp://tracker.torrent.eu.org:451/announce,",
+    "http://tracker2.dler.org:80/announce,",
+    "http://tracker.dler.org:6969/announce"
+);
+
 pub struct Aria2Rpc {
     client: Client,
     endpoint: String,
@@ -191,6 +203,8 @@ fn write_daemon_config(
          connect-timeout=15\n\
          timeout=60\n\
          seed-time=30\n\
+         enable-dht=true\n\
+         bt-tracker={DEFAULT_BT_TRACKERS}\n\
          summary-interval=0\n\
          console-log-level=warn\n"
     );
@@ -215,6 +229,12 @@ pub async fn ensure_daemon(
     let secret = load_or_create_secret(data_dir)?;
     let rpc = Aria2Rpc::new(port, &secret)?;
     if rpc.get_version().await.is_ok() {
+        let _ = rpc
+            .call(
+                "aria2.changeGlobalOption",
+                json!([{"enable-dht": "true", "bt-tracker": DEFAULT_BT_TRACKERS}]),
+            )
+            .await;
         return Ok(rpc);
     }
 

@@ -65,11 +65,17 @@ if [ -f "$APP_DIR/bin/helper.sh" ]; then
     sh "$APP_DIR/bin/helper.sh" </dev/null >/dev/null 2>&1 &
 fi
 
-# Stop legacy night_sleep daemon if still running (native cover/button sleep is now enabled)
-if [ -f /tmp/mrli_sleep.pid ]; then
-    kill "$(cat /tmp/mrli_sleep.pid 2>/dev/null)" 2>/dev/null || true
-    rm -f /tmp/mrli_sleep.pid
-fi
+# Stop ALL legacy night_sleep daemons (pidfile alone misses orphaned instances)
+stop_night_sleep() {
+    if [ -f /tmp/mrli_sleep.pid ]; then
+        kill "$(cat /tmp/mrli_sleep.pid 2>/dev/null)" 2>/dev/null || true
+        rm -f /tmp/mrli_sleep.pid
+    fi
+    ps 2>/dev/null | grep '[n]ight_sleep' | while read -r _pid _rest; do
+        [ -n "$_pid" ] && kill "$_pid" 2>/dev/null || true
+    done
+}
+stop_night_sleep
 
 # Apply cached custom E-Ink wallpapers immediately, then sync latest over Wi-Fi in background
 if [ -f "$APP_DIR/bin/screensaver.sh" ]; then
@@ -103,6 +109,7 @@ turn_off_frontlight() {
     # Re-apply after app launch in case powerd/pillow restores saved brightness
     sleep 3
     turn_off_frontlight
+    lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null || true
 ) </dev/null >/dev/null 2>&1 &
 
 exit 0

@@ -21,6 +21,7 @@ cp "$ROOT/WebLaunch/menu.json" "$TARGET/menu.json"
 cp "$ROOT/WebLaunch/url.txt" "$TARGET/url.txt"
 cp "$ROOT/WebLaunch/settings.js" "$TARGET/settings.js"
 cp "$ROOT/WebLaunch/bin/"* "$TARGET/bin/"
+rm -f "$TARGET/bin/night_sleep.sh"
 
 if [[ -d "$ROOT/WebLaunch/screensavers" ]]; then
   mkdir -p "$TARGET/screensavers"

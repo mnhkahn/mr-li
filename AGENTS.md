@@ -22,9 +22,8 @@
   - `hardware/kindle/WebLaunch/bin/helper.sh` + `handle.sh`：本地 `127.0.0.1:18999` 零 CPU 助手，提供 Kindle 电量（`/batt.js`）与退出回到书架（`/exit`）
   - `hardware/kindle/WebLaunch/bin/screensaver.sh` + `WebLaunch/screensavers/`：自定义锁屏壁纸（PW3 1072×1448 8-bit 灰度 PNG），通过 `/var/tmp/mrli_screensavers` bind-mount 到 `/usr/share/blanket/screensaver`，不动根分区、不阻塞 USB，支持每次锁屏轮播
   - `hardware/kindle/WebLaunch/bin/restore.sh`：停止中控并恢复正常阅读/休眠模式
-  - `hardware/kindle/WebLaunch/bin/night_sleep.sh`：旧版常亮模式的夜间休眠脚本（现已默认停用）
 - **已知注意事项**：
-  - **禁止在 `start.sh` 中开启 `preventScreenSaver 1`**，否则会屏蔽 Kindle 的合盖磁吸休眠与短按电源键锁屏，导致白天持续唤醒、电量大幅下降。
+  - **禁止开启 `preventScreenSaver 1` 或恢复夜间休眠守护 `night_sleep.sh`**（已删除，`install.sh` 会清理设备上的旧文件，`start.sh`/`restore.sh`/退出时会按进程名清理所有残留实例），否则会屏蔽 Kindle 的合盖磁吸休眠与短按电源键锁屏，导致白天持续唤醒、电量大幅下降。
 
 ## 其他常用目录
 

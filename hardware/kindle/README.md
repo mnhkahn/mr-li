@@ -12,7 +12,7 @@
 - `WebLaunch/bin/helper.sh` + `handle.sh`：基于 POSIX `mkfifo` + `nc` 的 0% CPU 待机本地服务（`127.0.0.1:18999`），提供 Kindle 实时电量/充电状态（`/batt.js`）与干净退出（`/exit`）
 - `WebLaunch/bin/screensaver.sh`：自定义锁屏壁纸管理脚本，支持本地应用与 `sync` 模式（通过 Wi-Fi 从 `mr-li` 服务端 `/kindle/api/wallpapers.txt` 校验版本并下载最新壁纸，含每日自动更新的 Bing 灰度壁纸），复制到 `/var/tmp/mrli_screensavers` 后以只读无侵入方式 `mount -o bind` 到 `/usr/share/blanket/screensaver`（不改系统分区、不阻塞 USB 挂载，每次锁屏自动轮播）
 - `WebLaunch/screensavers/`：Kindle PW3 专用自定义锁屏壁纸目录
-- `WebLaunch/bin/night_sleep.sh`：旧版常亮模式的夜间休眠脚本（现已默认停用，改用系统原生合盖/空闲休眠）
+- 夜间休眠守护 `night_sleep.sh` 已移除（改用系统原生合盖/短按电源键锁屏休眠）；`install.sh` 会清理设备上的旧脚本，`start.sh`/`restore.sh` 启动时会清理所有残留的 `night_sleep` 进程并恢复 `preventScreenSaver 0`
 - `WebLaunch/bin/restore.sh`：停止中控与夜间休眠守护，恢复正常阅读/休眠模式
 
 ## 安装与更新

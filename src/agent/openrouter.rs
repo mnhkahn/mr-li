@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 pub const MODEL: &str = "openrouter/free";
 const MAX_HISTORY_MESSAGES: usize = 40;
+const MAX_HISTORY_TOOL_BYTES: usize = 8 * 1024;
 const MAX_TEXT: usize = 2 * 1024 * 1024;
 const MAX_TOOL_STEPS: usize = 6;
 const MCP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -407,6 +408,7 @@ impl OpenRouterBackend {
 
         let run = async {
             let mut messages = base_messages;
+            let mut turn_messages = vec![Message::new(Role::User, text)];
             for step in 0..MAX_TOOL_STEPS {
                 let result = stream_chat(
                     client,
@@ -425,9 +427,12 @@ impl OpenRouterBackend {
                             error = %e,
                             "OpenRouter 带 tools 请求失败，自动降级为纯对话模式"
                         );
-                        return stream_chat(client, model, messages, &[], &mut cancel_rx, progress)
-                            .await
-                            .map(|(content, _)| content.trim().to_string());
+                        let reply =
+                            stream_chat(client, model, messages, &[], &mut cancel_rx, progress)
+                                .await
+                                .map(|(content, _)| content.trim().to_string())?;
+                        turn_messages.push(Message::new(Role::Assistant, reply.as_str()));
+                        return Ok((reply, turn_messages));
                     }
                     Err(e) => return Err(e),
                 };
@@ -435,10 +440,13 @@ impl OpenRouterBackend {
                 if calls.is_empty() {
                     let content = content.trim().to_string();
                     ensure!(!content.is_empty(), "OpenRouter 未返回有效内容");
-                    return Ok(content);
+                    turn_messages.push(Message::new(Role::Assistant, content.as_str()));
+                    return Ok((content, turn_messages));
                 }
 
-                messages.push(Message::assistant_with_tool_calls(content, calls.clone()));
+                let assistant_msg = Message::assistant_with_tool_calls(content, calls.clone());
+                messages.push(assistant_msg.clone());
+                turn_messages.push(assistant_msg);
                 for call in calls {
                     if let Some(observer) = progress.as_deref_mut() {
                         observer(&format!("正在调用工具：{}…", call.function.name));
@@ -448,7 +456,9 @@ impl OpenRouterBackend {
                         _ = &mut cancel_rx => bail!("OpenRouter 任务已取消"),
                         out = self.call_tool(&call.function.name, &call.function.arguments, &skills) => out,
                     };
+                    let history_output = truncate_utf8(&tool_output, MAX_HISTORY_TOOL_BYTES);
                     messages.push(Message::tool_response(&call.id, tool_output));
+                    turn_messages.push(Message::tool_response(&call.id, history_output));
                 }
             }
             bail!("OpenRouter 工具调用步数超过上限");
@@ -459,14 +469,10 @@ impl OpenRouterBackend {
         *session.active.lock().unwrap() = false;
 
         match result {
-            Ok(Ok(reply)) => {
+            Ok(Ok((reply, turn_messages))) => {
                 let mut history = session.history.lock().await;
-                history.push(Message::new(Role::User, text));
-                history.push(Message::new(Role::Assistant, reply.as_str()));
-                if history.len() > MAX_HISTORY_MESSAGES {
-                    let drop_count = history.len() - MAX_HISTORY_MESSAGES;
-                    history.drain(0..drop_count);
-                }
+                history.extend(turn_messages);
+                trim_history(&mut history, MAX_HISTORY_MESSAGES);
                 Ok(reply)
             }
             Ok(Err(e)) => Err(e),
@@ -684,6 +690,32 @@ async fn run_shell_command(workspace: &Path, command: &str) -> String {
     }
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n[输出过长已截断]", &s[..end])
+}
+
+/// 裁剪历史消息并保证第一条为 `Role::User`，避免留下孤立的 `Role::Tool` 触发 API 400。
+fn trim_history(history: &mut Vec<Message>, max_messages: usize) {
+    if history.len() > max_messages {
+        let drop_count = history.len() - max_messages;
+        history.drain(0..drop_count);
+    }
+    if let Some(first_user) = history.iter().position(|m| m.role == Role::User) {
+        if first_user > 0 {
+            history.drain(0..first_user);
+        }
+    } else {
+        history.clear();
+    }
+}
+
 fn sanitize_tool_name(server: &str, tool: &str) -> String {
     let raw = format!("{server}_{tool}");
     let mut out: String = raw
@@ -833,6 +865,37 @@ mod tests {
         );
         assert!(OpenRouterBackend::validate_model(Some("openai/gpt-4o")).is_err());
         assert!(OpenRouterBackend::validate_model(Some("anthropic/claude-3.5-sonnet")).is_err());
+    }
+
+    #[test]
+    fn trim_history_preserves_tool_turns_and_drops_orphaned_tool_prefix() {
+        let call: ToolCall = serde_json::from_value(json!({
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "teacher_download",
+                "arguments": r#"{"action":"search","query":"Top Gun Maverick"}"#
+            }
+        }))
+        .unwrap();
+        let mut history = vec![
+            Message::new(Role::User, "搜一下 Top Gun Maverick"),
+            Message::assistant_with_tool_calls("", vec![call]),
+            Message::tool_response("call_1", "1. Top Gun\nmagnet:?xt=urn:btih:ABC"),
+            Message::new(Role::Assistant, "找到了几个版本"),
+            Message::new(Role::User, "就第一个吧"),
+            Message::new(Role::Assistant, "已开始下载"),
+        ];
+        // 保留全部 6 条时，工具调用与工具结果均保留
+        trim_history(&mut history, 10);
+        assert_eq!(history.len(), 6);
+        assert_eq!(history[2].role, Role::Tool);
+
+        // 裁剪到 4 条会落在 tool_response 上，必须顺延丢弃到下一条 User，避免孤立 Tool 消息
+        trim_history(&mut history, 4);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].role, Role::User);
+        assert_eq!(history[1].role, Role::Assistant);
     }
 
     #[test]

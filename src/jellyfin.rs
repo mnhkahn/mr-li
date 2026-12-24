@@ -232,7 +232,10 @@ async fn recent_view(settings: &Settings, limit: usize) -> Result<String> {
         .map(Vec::as_slice)
         .unwrap_or_default();
     if items.is_empty() {
-        return Ok("最近入库为空，确认已在 Jellyfin 中添加下载目录作为媒体库，或执行 /cinema refresh。".to_owned());
+        return Ok(
+            "最近入库为空，确认已在 Jellyfin 中添加下载目录作为媒体库，或执行 /cinema refresh。"
+                .to_owned(),
+        );
     }
 
     let mut lines = vec![format!("最近入库（共 {} 项）：", items.len())];
@@ -286,7 +289,10 @@ pub async fn command(settings: Option<&Settings>, args: &str) -> Result<String> 
         "status" | "info" => status_view(settings).await,
         "refresh" | "scan" => {
             refresh_library(settings).await?;
-            Ok("已触发 Jellyfin 扫描并刷新媒体库，稍等片刻即可在投影/Kodi 中看到最新影片。".to_owned())
+            Ok(
+                "已触发 Jellyfin 扫描并刷新媒体库，稍等片刻即可在投影/Kodi 中看到最新影片。"
+                    .to_owned(),
+            )
         }
         "recent" | "list" => {
             let limit = parts

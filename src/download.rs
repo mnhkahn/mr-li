@@ -1747,6 +1747,10 @@ pub enum ParsedCommand {
 }
 
 pub fn parse_command(raw: &str) -> Result<ParsedCommand> {
+    parse_command_for("", raw)
+}
+
+pub fn parse_command_for(session_key: &str, raw: &str) -> Result<ParsedCommand> {
     let trimmed = raw.trim();
     let tokens = split_args(trimmed)?;
     if tokens.is_empty() {
@@ -1834,7 +1838,12 @@ pub fn parse_command(raw: &str) -> Result<ParsedCommand> {
                 bail!("未知选项：{other}\n{HELP}");
             }
             url => {
-                urls.push(validate_url(url)?);
+                let resolved = if let Some(idx) = crate::torrent_search::parse_index(url) {
+                    crate::torrent_search::resolve_cached_index(session_key, idx)?.magnet
+                } else {
+                    url.to_owned()
+                };
+                urls.push(validate_url(&resolved)?);
                 i += 1;
             }
         }
@@ -1894,9 +1903,19 @@ pub async fn command(
     wait_until_done: bool,
     notify: Option<NotifyRoute>,
 ) -> Result<String> {
-    let parsed = parse_command(args)?;
+    command_for(cfg, "", args, wait_until_done, notify).await
+}
+
+pub async fn command_for(
+    cfg: &Config,
+    session_key: &str,
+    args: &str,
+    wait_until_done: bool,
+    notify: Option<NotifyRoute>,
+) -> Result<String> {
+    let parsed = parse_command_for(session_key, args)?;
     if let ParsedCommand::Search(q) = &parsed {
-        return crate::torrent_search::command(cfg, q).await;
+        return crate::torrent_search::command_for(cfg, session_key, q).await;
     }
     let mgr = global_manager(cfg);
     match parsed {
@@ -3240,6 +3259,48 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_command_for_resolves_cached_search_index() -> Result<()> {
+        let key = "test-download-index-session";
+        crate::torrent_search::cache_results(
+            key,
+            &[
+                crate::torrent_search::TorrentHit {
+                    title: "Movie A".into(),
+                    infohash: "74C36821BF9766649EA51D082ED330B99047F5B6".into(),
+                    size: 1_000_000,
+                    seeders: 10,
+                    leechers: 2,
+                    category: "Movies".into(),
+                    magnet: "magnet:?xt=urn:btih:74C36821BF9766649EA51D082ED330B99047F5B6".into(),
+                },
+                crate::torrent_search::TorrentHit {
+                    title: "Movie B".into(),
+                    infohash: "604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0".into(),
+                    size: 2_000_000,
+                    seeders: 20,
+                    leechers: 1,
+                    category: "Movies".into(),
+                    magnet: "magnet:?xt=urn:btih:604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0".into(),
+                },
+            ],
+        );
+
+        let parsed = parse_command_for(key, "#2 --dir movies")?;
+        assert_eq!(
+            parsed,
+            ParsedCommand::Start {
+                urls: vec!["magnet:?xt=urn:btih:604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0".into()],
+                proxy: ProxyMode::Auto,
+                file_name: None,
+                sub_dir: Some("movies".into()),
+                connections: None,
+            }
+        );
+        assert!(parse_command_for(key, "9").is_err());
         Ok(())
     }
 }

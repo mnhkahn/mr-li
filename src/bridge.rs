@@ -172,18 +172,42 @@ impl Bridge {
         }
         Ok(())
     }
+    /// 微信私聊与飞书主私聊共享同一套会话、Agent/模型配置、长期记忆和搜索缓存，
+    /// 仅保留原始 `j.key` 用于区分消息投递通道。
+    fn state_key(&self, key: &str) -> Result<String> {
+        if crate::wechat::key_is_wechat(key)
+            && let Some(feishu_key) = self
+                .store
+                .latest_feishu_p2p_key(&self.cfg.workspace, &self.cfg.allowed)?
+        {
+            return Ok(feishu_key);
+        }
+        Ok(key.to_owned())
+    }
+    fn same_state_key(&self, a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        matches!(
+            (self.state_key(a), self.state_key(b)),
+            (Ok(ka), Ok(kb)) if ka == kb
+        )
+    }
     fn selected_agent(&self, key: &str) -> Result<Kind> {
-        Kind::parse(&self.store.agent(&models::scope(key)?)?)
+        let key = self.state_key(key)?;
+        Kind::parse(&self.store.agent(&models::scope(&key)?)?)
     }
     fn session(&self, key: &str) -> Result<Option<String>> {
+        let key = self.state_key(key)?;
         self.store
-            .agent_session(key, self.selected_agent(key)?.id())
+            .agent_session(&key, self.selected_agent(&key)?.id())
     }
     fn selected_model(&self, key: &str) -> Result<String> {
-        let agent = self.selected_agent(key)?;
+        let key = self.state_key(key)?;
+        let agent = self.selected_agent(&key)?;
         let saved = self
             .store
-            .model(&models::model_scope(&models::scope(key)?, agent))?;
+            .model(&models::model_scope(&models::scope(&key)?, agent))?;
         Ok(if agent == Kind::OpenCode {
             saved
                 .filter(|s| s != "auto")
@@ -200,10 +224,11 @@ impl Bridge {
         })
     }
     fn selected_choice(&self, key: &str) -> Result<String> {
-        let agent = self.selected_agent(key)?;
+        let key = self.state_key(key)?;
+        let agent = self.selected_agent(&key)?;
         let saved = self
             .store
-            .model(&models::model_scope(&models::scope(key)?, agent))?;
+            .model(&models::model_scope(&models::scope(&key)?, agent))?;
         let model = saved.unwrap_or_else(|| {
             if agent == Kind::OpenCode {
                 self.cfg.model.clone().unwrap_or_else(|| "auto".into())
@@ -490,7 +515,8 @@ impl Bridge {
             )
             .await;
         }
-        crate::download::command(&self.cfg, args, false, notify).await
+        let skey = self.state_key(&j.key)?;
+        crate::download::command_for(&self.cfg, &skey, args, false, notify).await
     }
     async fn execute(&self, j: &Job) -> Result<()> {
         let exec_start = std::time::Instant::now();
@@ -789,7 +815,8 @@ impl Bridge {
             tracing::warn!(error=%e,"更新已操作卡片失败，继续处理请求");
         }
         self.start_processing(j).await;
-        let sid = if let Some(sid) = self.session(&j.key)? {
+        let skey = self.state_key(&j.key)?;
+        let sid = if let Some(sid) = self.session(&skey)? {
             // A missing session must not silently discard the conversation history.
             self.agents
                 .validate_session(&sid)
@@ -798,7 +825,7 @@ impl Bridge {
             sid
         } else {
             let sid = self.agents.create_for(kind, Some(&model)).await?;
-            self.store.set_agent_session(&j.key, kind.id(), &sid)?;
+            self.store.set_agent_session(&skey, kind.id(), &sid)?;
             sid
         };
         let files = if voice {
@@ -808,10 +835,10 @@ impl Bridge {
         } else {
             self.feishu.incoming_images(&self.store, j).await?
         };
-        let memory = crate::memory::prompt(&self.store, &j.key)?;
+        let memory = crate::memory::prompt(&self.store, &skey)?;
         let token = self.store.builtin_context(&j.id)?;
         let prompt = format!(
-            "{}\n\n[李老师内置工具上下文]\n本次请求的 request_token 为 {token}。调用 teacher_* 工具时传入它，不向用户展示。不要复用历史 token；它只在本次任务执行期间有效。用户要求说话、拍照录像、坐姿检测、平板通知、代理查询/测速/切换、下载链接、文件或询问下载进度/速度时优先用对应 teacher_* 工具；下载提交、下载进度/速度查询与种子链接搜索使用 teacher_download（start 提交下载，status/list 查真实下载进度与速度，不要用 teacher_query 的 status/tasks 代替；search 按关键词搜 torrentGalaxy 磁力链接供用户挑选）；用户要求追踪写作业的人或调整学习摄像头构图时使用 teacher_reframe；需要用户补充信息或做选择时，用 teacher_ask_user_question 播报问题并等待一次语音回答；以返回的 answer 为准。代理使用 teacher_proxy，切换必须来自用户要求。播放、暂停、切歌、查询播放状态、搜歌或列出资料库歌曲时使用 teacher_music。用户请你唱歌或随便放一首时用 random；按歌手播放一首时用 artist 并传歌手名。用户明确点了一首歌时用 play 并传歌曲名，本地资料库支持直接点播。用户要求播放某个歌单时用 playlist 并传歌单名；列出本地歌单用 playlists。用户点播专辑时用 album 并传专辑名。用户要求发送图片时先保存到工作目录，再调用teacher_image发送原生图片；用户要求发送文件时，先将成果保存到工作目录，再调用 teacher_file 发送真实文件；本地路径或Markdown链接不能代替附件。file_delivery=pending只表示已上传等待发送，不得宣称已送达，也不要在最终富回复中重复附上同一文件；用teacher_query查询原任务。同一副作用重试沿用相同 operation_id。工具超时后先查询任务，不要换 operation_id 重做。权限批准、会话重置和 Agent/模型切换仍由用户操作。",
+            "{}\n\n[李老师内置工具上下文]\n本次请求的 request_token 为 {token}。调用 teacher_* 工具时传入它，不向用户展示。不要复用历史 token；它只在本次任务执行期间有效。用户要求说话、拍照录像、坐姿检测、平板通知、代理查询/测速/切换、下载链接、文件或询问下载进度/速度时优先用对应 teacher_* 工具；下载提交、下载进度/速度查询与种子链接搜索使用 teacher_download（start 提交下载，status/list 查真实下载进度与速度，不要用 teacher_query 的 status/tasks 代替；search 按关键词搜 torrentGalaxy 磁力链接供用户挑选，用户选定后 start 的 url 可直接传编号如 1 或磁力链接）；用户要求追踪写作业的人或调整学习摄像头构图时使用 teacher_reframe；需要用户补充信息或做选择时，用 teacher_ask_user_question 播报问题并等待一次语音回答；以返回的 answer 为准。代理使用 teacher_proxy，切换必须来自用户要求。播放、暂停、切歌、查询播放状态、搜歌或列出资料库歌曲时使用 teacher_music。用户请你唱歌或随便放一首时用 random；按歌手播放一首时用 artist 并传歌手名。用户明确点了一首歌时用 play 并传歌曲名，本地资料库支持直接点播。用户要求播放某个歌单时用 playlist 并传歌单名；列出本地歌单用 playlists。用户点播专辑时用 album 并传专辑名。用户要求发送图片时先保存到工作目录，再调用teacher_image发送原生图片；用户要求发送文件时，先将成果保存到工作目录，再调用 teacher_file 发送真实文件；本地路径或Markdown链接不能代替附件。file_delivery=pending只表示已上传等待发送，不得宣称已送达，也不要在最终富回复中重复附上同一文件；用teacher_query查询原任务。同一副作用重试沿用相同 operation_id。工具超时后先查询任务，不要换 operation_id 重做。权限批准、会话重置和 Agent/模型切换仍由用户操作。",
             j.text
         );
         let prompt = format!("{prompt}\n\n{memory}");
@@ -924,15 +951,16 @@ impl Bridge {
             .split_once(char::is_whitespace)
             .unwrap_or((&j.text, ""));
         let args = args.trim();
-        let sid = self.session(&j.key)?;
+        let skey = self.state_key(&j.key)?;
+        let sid = self.session(&skey)?;
         match cmd {
             "/help" => Ok(HELP.into()),
             "/inbox" => crate::inbox::command(&self.cfg, &j.key, args),
-            "/memory" => crate::memory::command(&self.store, &j.key, args),
+            "/memory" => crate::memory::command(&self.store, &skey, args),
             "/proxy" => crate::proxy::command(args).await,
             "/download" => self.download_command(j, args).await,
             "/search" | "/torrents" | "/torrent" => {
-                crate::torrent_search::command(&self.cfg, args).await
+                crate::torrent_search::command_for(&self.cfg, &skey, args).await
             }
             "/cinema" | "/jellyfin" => {
                 crate::jellyfin::command(self.cfg.jellyfin.as_ref(), args).await
@@ -1115,10 +1143,10 @@ impl Bridge {
                     .unwrap_or_else(|e| format!("查询失败：{e}"));
                 Ok(format!(
                     "Agent：{}\n会话：{}\n模型：{}\n执行中：{}\n排队：{}\n语音播报中：{}\n待播报：{}\n下载状态：{}",
-                    self.selected_agent(&j.key)?.name(),
+                    self.selected_agent(&skey)?.name(),
                     sid.as_deref().unwrap_or("尚未创建"),
-                    self.selected_model(&j.key)?,
-                    active.is_some_and(|a| a.key == j.key),
+                    self.selected_model(&skey)?,
+                    active.is_some_and(|a| self.same_state_key(&a.key, &j.key)),
                     pending,
                     speaking,
                     speech_queue,
@@ -1127,7 +1155,7 @@ impl Bridge {
             }
             "/new" => {
                 ensure!(
-                    !active.is_some_and(|a| a.key == j.key),
+                    !active.is_some_and(|a| self.same_state_key(&a.key, &j.key)),
                     "有任务正在执行，请先 /stop"
                 );
                 ensure!(
@@ -1135,11 +1163,11 @@ impl Bridge {
                         .store
                         .jobs("queued")?
                         .iter()
-                        .any(|q| q.key == j.key && !is_command(q)),
+                        .any(|q| self.same_state_key(&q.key, &j.key) && !is_command(q)),
                     "有任务排队，请先 /stop"
                 );
                 self.store
-                    .reset_agent_session(&j.key, self.selected_agent(&j.key)?.id())?;
+                    .reset_agent_session(&skey, self.selected_agent(&skey)?.id())?;
                 Ok("下条消息将创建新会话，旧会话仍保存在对应 Agent。".into())
             }
             "/stop" => {
@@ -1151,7 +1179,7 @@ impl Bridge {
                     self.agents.abort(&sid).await?;
                 }
                 for q in self.store.jobs("queued")? {
-                    if q.key == j.key
+                    if self.same_state_key(&q.key, &j.key)
                         && (!is_command(&q)
                             || camera::is_capture(&q.text)
                             || crate::files::is_send(&q.text)
@@ -2312,7 +2340,10 @@ impl Bridge {
         key: &str,
         active: &mut Option<(Job, JoinHandle<Result<()>>)>,
     ) -> Result<()> {
-        if active.as_ref().is_some_and(|(job, _)| job.key == key) {
+        if active
+            .as_ref()
+            .is_some_and(|(job, _)| self.same_state_key(&job.key, key))
+        {
             let (job, handle) = active.take().unwrap();
             // Called only after /stop has confirmed backend termination. Before a
             // session ID exists no model prompt has been sent; dropping creation
@@ -4227,6 +4258,82 @@ mod tests {
         }
 
         server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wechat_shares_feishu_p2p_session_agent_model_and_memory() -> Result<()> {
+        let cfg = Arc::new(Config::fixture());
+        let store = Arc::new(Store::open(std::path::Path::new(":memory:"))?);
+        let b = Bridge {
+            cfg: cfg.clone(),
+            store: store.clone(),
+            feishu: Arc::new(Feishu::new(cfg.clone())?),
+            agents: Arc::new(AgentHub::new(cfg.clone())?),
+            tablet: None,
+        };
+        let feishu_key = json!([
+            cfg.workspace.to_string_lossy(),
+            cfg.allowed[0],
+            "oc_p2p_main",
+            ""
+        ])
+        .to_string();
+        let wechat_key = crate::wechat::job_key(&cfg, "wx_owner");
+
+        // 尚未有飞书私聊记录时，微信回退到独立 key
+        assert_eq!(b.state_key(&wechat_key)?, wechat_key);
+
+        // 存在飞书私聊记录后，微信共享飞书的 Agent、模型、Session 与长期记忆
+        let feishu_job = Job {
+            id: "om_feishu_1".into(),
+            key: feishu_key.clone(),
+            message_id: "om_feishu_1".into(),
+            text: "你好".into(),
+            result: String::new(),
+            sent: 0,
+        };
+        store.insert(&feishu_job)?;
+        store.finish(&feishu_job.id, "你好")?;
+        store.status(&feishu_job.id, "done")?;
+
+        let feishu_scope = models::scope(&feishu_key)?;
+        store.switch_agent_and_finish(
+            &feishu_job.id,
+            &feishu_scope,
+            Kind::OpenRouter.id(),
+            &json!({}),
+        )?;
+        store.status(&feishu_job.id, "done")?;
+        store.set_agent_session(
+            &feishu_key,
+            Kind::OpenRouter.id(),
+            "agent_openrouter_shared",
+        )?;
+        crate::memory::command(&store, &feishu_key, r#"save ["偏好","爱看科幻片"]"#)?;
+
+        assert_eq!(b.state_key(&wechat_key)?, feishu_key);
+        assert_eq!(b.selected_agent(&wechat_key)?, Kind::OpenRouter);
+        assert_eq!(b.selected_model(&wechat_key)?, "openrouter/free");
+        assert_eq!(
+            b.session(&wechat_key)?.as_deref(),
+            Some("agent_openrouter_shared")
+        );
+
+        let wechat_mem_job = Job {
+            id: "wechat:mem1".into(),
+            key: wechat_key.clone(),
+            message_id: "wx_owner".into(),
+            text: "/memory".into(),
+            result: String::new(),
+            sent: 0,
+        };
+        let mem_out = b.command(&wechat_mem_job, None).await?;
+        assert!(mem_out.contains("爱看科幻片"), "{mem_out}");
+
+        // 投递目标仍保持微信，不会误发到飞书
+        assert!(crate::wechat::is_wechat(&wechat_mem_job));
+        assert_eq!(destination(&wechat_mem_job)?, "wx_owner");
         Ok(())
     }
 }

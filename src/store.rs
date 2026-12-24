@@ -318,6 +318,43 @@ impl Store {
             })
             .map(|v| v[2].clone()))
     }
+    /// 查找当前工作区下白名单用户最近一次飞书私聊的完整会话 key，供微信私聊复用同一会话与配置。
+    pub fn latest_feishu_p2p_key(
+        &self,
+        workspace: &std::path::Path,
+        allowed: &[String],
+    ) -> Result<Option<String>> {
+        let ws = workspace.to_string_lossy();
+        let is_match = |k: &str| {
+            serde_json::from_str::<Vec<String>>(k)
+                .ok()
+                .is_some_and(|v| {
+                    v.len() == 4
+                        && v[0] == ws
+                        && allowed.contains(&v[1])
+                        && v[2].starts_with("oc_")
+                        && v[3].is_empty()
+                })
+        };
+        let c = self.0.lock().unwrap();
+        for sql in [
+            "SELECT key FROM jobs WHERE key LIKE '%\"oc\\_%' ESCAPE '\\' AND status='done'
+             ORDER BY created DESC LIMIT 200",
+            "SELECT key FROM agent_sessions WHERE key LIKE '%\"oc\\_%' ESCAPE '\\'",
+            "SELECT key FROM sessions WHERE key LIKE '%\"oc\\_%' ESCAPE '\\'",
+            "SELECT key FROM jobs WHERE key LIKE '%\"oc\\_%' ESCAPE '\\'
+             ORDER BY created DESC LIMIT 200",
+        ] {
+            let keys: Vec<String> = c
+                .prepare(sql)?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if let Some(found) = keys.into_iter().find(|k| is_match(k)) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
     pub fn insert(&self, j: &Job) -> Result<bool> {
         let c = self.0.lock().unwrap();
         let exists: bool = c.query_row(

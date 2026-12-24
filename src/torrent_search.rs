@@ -1,5 +1,7 @@
-use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::config::Config;
@@ -12,6 +14,54 @@ const DEFAULT_BASE_URL: &str = "https://torrentgalaxy.net";
 const DEFAULT_LIMIT: usize = 8;
 const MAX_LIMIT: usize = 10;
 const MAX_QUERY_CHARS: usize = 150;
+const GLOBAL_CACHE_KEY: &str = "";
+
+static SEARCH_CACHE: OnceLock<Mutex<HashMap<String, Vec<TorrentHit>>>> = OnceLock::new();
+
+fn search_cache() -> &'static Mutex<HashMap<String, Vec<TorrentHit>>> {
+    SEARCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn cache_results(session_key: &str, hits: &[TorrentHit]) {
+    if hits.is_empty() {
+        return;
+    }
+    let mut map = search_cache().lock().unwrap();
+    if !session_key.is_empty() {
+        map.insert(session_key.to_owned(), hits.to_vec());
+    }
+    map.insert(GLOBAL_CACHE_KEY.to_owned(), hits.to_vec());
+}
+
+/// 识别纯编号参数（如 `1`、`#1`），返回 1-based 序号。
+pub fn parse_index(token: &str) -> Option<usize> {
+    let trimmed = token.trim().strip_prefix('#').unwrap_or(token.trim());
+    if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n: usize = trimmed.parse().ok()?;
+    (1..=100).contains(&n).then_some(n)
+}
+
+pub fn resolve_cached_index(session_key: &str, index: usize) -> Result<TorrentHit> {
+    let map = search_cache().lock().unwrap();
+    let hits = if !session_key.is_empty() {
+        map.get(session_key).or_else(|| map.get(GLOBAL_CACHE_KEY))
+    } else {
+        map.get(GLOBAL_CACHE_KEY)
+    };
+    let Some(hits) = hits.filter(|h| !h.is_empty()) else {
+        bail!("当前没有最近的种子搜索记录，请先用 /search <关键词> 搜索后再按编号下载");
+    };
+    if index == 0 || index > hits.len() {
+        bail!(
+            "编号 {index} 超出最近搜索结果范围（共 {} 条，请输入 1–{}）",
+            hits.len(),
+            hits.len()
+        );
+    }
+    Ok(hits[index - 1].clone())
+}
 const MAGNET_TRACKERS: [&str; 4] = [
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
@@ -197,12 +247,12 @@ pub fn format_results(query: &str, hits: &[TorrentHit], total: usize) -> String 
         ));
     }
     lines.push(
-        "\n把上面的磁力链接直接发给我即可开始下载，也可发送 /download <磁力链接>。".to_owned(),
+        "\n回复 /download <编号>（如 /download 1）或直接说「下载第 1 个」即可开始下载，也可直接发送磁力链接。".to_owned(),
     );
     lines.join("\n")
 }
 
-pub async fn command(cfg: &Config, args: &str) -> Result<String> {
+pub async fn command_for(cfg: &Config, session_key: &str, args: &str) -> Result<String> {
     let query = args.trim();
     if query.is_empty() || matches!(query, "help" | "-h" | "--help") {
         return Ok(SEARCH_HELP.to_owned());
@@ -212,6 +262,7 @@ pub async fn command(cfg: &Config, args: &str) -> Result<String> {
         "搜索关键词过长（最多 {MAX_QUERY_CHARS} 个字符）"
     );
     let (hits, total) = search(cfg, query, DEFAULT_LIMIT).await?;
+    cache_results(session_key, &hits);
     Ok(format_results(query, &hits, total as usize))
 }
 
@@ -219,6 +270,43 @@ pub async fn command(cfg: &Config, args: &str) -> Result<String> {
 mod tests {
     use super::*;
     use axum::{Router, extract::Request, response::IntoResponse, routing::any};
+    use serde_json::json;
+
+    #[test]
+    fn caches_and_resolves_indexed_search_hits() {
+        assert_eq!(parse_index("1"), Some(1));
+        assert_eq!(parse_index("#2"), Some(2));
+        assert_eq!(parse_index("0"), None);
+        assert_eq!(parse_index("magnet:?xt=urn:btih:abc"), None);
+
+        let key = "test-session-torrent-index";
+        let hits = vec![
+            TorrentHit {
+                title: "Top Gun Maverick 1080p".into(),
+                infohash: "74C36821BF9766649EA51D082ED330B99047F5B6".into(),
+                size: 3_000_000_000,
+                seeders: 42,
+                leechers: 3,
+                category: "Movies".into(),
+                magnet: "magnet:?xt=urn:btih:74C36821BF9766649EA51D082ED330B99047F5B6".into(),
+            },
+            TorrentHit {
+                title: "Top Gun Maverick 720p".into(),
+                infohash: "604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0".into(),
+                size: 1_500_000_000,
+                seeders: 18,
+                leechers: 1,
+                category: "Movies".into(),
+                magnet: "magnet:?xt=urn:btih:604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0".into(),
+            },
+        ];
+        cache_results(key, &hits);
+        let first = resolve_cached_index(key, 1).unwrap();
+        assert_eq!(first.title, "Top Gun Maverick 1080p");
+        let second = resolve_cached_index(key, 2).unwrap();
+        assert_eq!(second.title, "Top Gun Maverick 720p");
+        assert!(resolve_cached_index(key, 3).is_err());
+    }
 
     #[test]
     fn parses_hits_and_builds_clean_magnets() {

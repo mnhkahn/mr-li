@@ -931,7 +931,9 @@ impl Bridge {
             "/memory" => crate::memory::command(&self.store, &j.key, args),
             "/proxy" => crate::proxy::command(args).await,
             "/download" => self.download_command(j, args).await,
-            "/torrents" | "/torrent" => crate::torrent_search::command(&self.cfg, args).await,
+            "/search" | "/torrents" | "/torrent" => {
+                crate::torrent_search::command(&self.cfg, args).await
+            }
             "/cinema" | "/jellyfin" => {
                 crate::jellyfin::command(self.cfg.jellyfin.as_ref(), args).await
             }

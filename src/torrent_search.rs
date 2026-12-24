@@ -5,8 +5,8 @@ use std::time::Duration;
 use crate::config::Config;
 use crate::download::{ProxyMode, format_bytes, resolve_proxy};
 
-pub const SEARCH_HELP: &str = "/torrents <关键词>  在 torrentGalaxy 搜索种子磁力链接（按做种数排序）\n\
-     也可在 /download 中使用：/download search <关键词>";
+pub const SEARCH_HELP: &str = "/search <关键词>  在 torrentGalaxy 搜索种子磁力链接（按做种数排序）\n\
+     别名：/torrents <关键词>；也可在 /download 中使用：/download search <关键词>";
 
 const DEFAULT_BASE_URL: &str = "https://torrentgalaxy.net";
 const DEFAULT_LIMIT: usize = 8;

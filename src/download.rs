@@ -198,7 +198,9 @@ impl DownloadTask {
     pub fn summary_line(&self) -> String {
         let target = self.target_label();
         let extra = match self.status {
-            TaskStatus::Downloading if !self.progress.is_empty() => format!(" · {}", self.progress),
+            TaskStatus::Downloading if !self.progress.is_empty() => {
+                format!(" · {} · {}", self.progress, self.speed_detail())
+            }
             TaskStatus::Paused if self.downloaded > 0 || self.total_size > 0 => {
                 format!(" · 已下 {}", self.progress_detail())
             }
@@ -224,6 +226,14 @@ impl DownloadTask {
             self.proxy_label,
             extra
         )
+    }
+
+    fn speed_detail(&self) -> String {
+        if self.speed > 0 {
+            format!("速度 {}/s", format_bytes(self.speed))
+        } else {
+            "速度 0 B/s（当前无速度）".to_owned()
+        }
     }
 
     fn progress_detail(&self) -> String {
@@ -280,8 +290,8 @@ impl DownloadTask {
             TaskStatus::Downloading | TaskStatus::Paused | TaskStatus::Queued
         ) && (self.downloaded > 0 || self.total_size > 0)
         {
-            let speed = if self.status == TaskStatus::Downloading && self.speed > 0 {
-                format!(" · 速度 {}/s", format_bytes(self.speed))
+            let speed = if self.status == TaskStatus::Downloading {
+                format!(" · {}", self.speed_detail())
             } else {
                 String::new()
             };
@@ -3097,6 +3107,41 @@ mod tests {
         assert_eq!(after.finished_at, None);
         assert_eq!(after.downloaded, 0);
         Ok(())
+    }
+
+    #[test]
+    fn zero_speed_is_shown_in_detail_and_summary() {
+        let mut t = DownloadTask {
+            id: "dl-speed01".into(),
+            url: "torrent:demo.torrent".into(),
+            target_dir: PathBuf::from("/tmp/dl"),
+            requested_name: None,
+            saved_path: None,
+            file_size: None,
+            status: TaskStatus::Downloading,
+            progress: "95.7%（4.25 GB / 4.44 GB）".into(),
+            proxy_label: "BT 种子下载".into(),
+            connections: 16,
+            created_at: 100,
+            finished_at: None,
+            error: None,
+            gid: Some("abc".into()),
+            downloaded: 95,
+            total_size: 100,
+            speed: 0,
+            proxy_mode: ProxyMode::Auto,
+            notify_on_finish: false,
+            notified: false,
+            notify_route: None,
+            torrent_name: "demo.torrent".into(),
+            torrent_path: String::new(),
+        };
+        assert!(t.detail().contains("速度 0 B/s（当前无速度）"));
+        assert!(t.summary_line().contains("速度 0 B/s（当前无速度）"));
+
+        t.speed = 2 * 1024 * 1024;
+        assert!(t.detail().contains("速度 2.00 MB/s"));
+        assert!(t.summary_line().contains("速度 2.00 MB/s"));
     }
 
     #[tokio::test]

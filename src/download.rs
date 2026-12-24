@@ -198,8 +198,8 @@ impl DownloadTask {
     pub fn summary_line(&self) -> String {
         let target = self.target_label();
         let extra = match self.status {
-            TaskStatus::Downloading if !self.progress.is_empty() => {
-                format!(" · {} · {}", self.progress, self.speed_detail())
+            TaskStatus::Downloading if self.downloaded > 0 || self.total_size > 0 => {
+                format!(" · {} · {}", self.progress_detail(), self.speed_detail())
             }
             TaskStatus::Paused if self.downloaded > 0 || self.total_size > 0 => {
                 format!(" · 已下 {}", self.progress_detail())
@@ -3137,6 +3137,9 @@ mod tests {
             torrent_path: String::new(),
         };
         assert!(t.detail().contains("速度 0 B/s（当前无速度）"));
+        assert!(t.summary_line().contains("速度 0 B/s（当前无速度）"));
+        t.progress.clear();
+        assert!(t.summary_line().contains("95.0%"));
         assert!(t.summary_line().contains("速度 0 B/s（当前无速度）"));
 
         t.speed = 2 * 1024 * 1024;

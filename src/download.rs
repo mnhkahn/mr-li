@@ -488,6 +488,7 @@ pub struct DownloadManager {
     kick: Arc<tokio::sync::Notify>,
     reconcile_lock: tokio::sync::Mutex<()>,
     supervisor_once: Once,
+    stopped: std::sync::atomic::AtomicBool,
 }
 
 impl DownloadManager {
@@ -543,7 +544,15 @@ impl DownloadManager {
             kick: Arc::new(tokio::sync::Notify::new()),
             reconcile_lock: tokio::sync::Mutex::new(()),
             supervisor_once: Once::new(),
+            stopped: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub fn stop_supervisor(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.kick.notify_one();
     }
 
     pub fn ensure_supervisor(self: &Arc<Self>) {
@@ -1033,8 +1042,14 @@ impl DownloadManager {
 
     async fn run_loop(self: Arc<Self>) {
         loop {
+            if self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             if let Err(e) = self.reconcile_once().await {
                 tracing::warn!(error = %e, "下载状态同步异常");
+            }
+            if self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
             }
             let has_active = self
                 .inner
@@ -3040,13 +3055,23 @@ mod tests {
                 )
                 .await?;
 
-            tokio::time::sleep(Duration::from_millis(700)).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if mgr.get(&id).is_some_and(|t| t.downloaded > 0) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .context("暂停前等待已下载进度超时")?;
             let p1 = mgr.pause(&id).await?;
             assert!(p1.contains("已暂停"), "{p1}");
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
             let paused_snap = mgr.get(&id).unwrap();
             assert_eq!(paused_snap.status, TaskStatus::Paused);
             assert!(paused_snap.downloaded > 0, "暂停前应已下载部分内容");
+            mgr.stop_supervisor();
 
             // Simulate mr-li restart: a fresh manager reads SQLite and takes over via RPC.
             let restored = Arc::new(DownloadManager::with_options(
@@ -3073,7 +3098,8 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
             })
-            .await?;
+            .await
+            .with_context(|| format!("等待续传完成超时，当前状态：{:?}", restored.get(&id)))?;
 
             let saved = download_dir.join("movies/2026/big.bin");
             assert_eq!(tokio::fs::read(&saved).await?.len(), total_bytes);
@@ -3081,6 +3107,7 @@ mod tests {
             assert!(restored.cancel("nonexistent").await.is_err());
             let cancel_done = restored.cancel(&id).await?;
             assert!(cancel_done.contains("无需取消"), "{cancel_done}");
+            restored.stop_supervisor();
             Ok(())
         }
         .await;

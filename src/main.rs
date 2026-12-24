@@ -29,6 +29,7 @@ mod service;
 mod speech;
 mod store;
 mod tablet;
+mod torrent_search;
 mod trace;
 mod voice;
 mod wechat;

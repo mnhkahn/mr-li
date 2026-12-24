@@ -38,8 +38,10 @@ pub const HELP: &str = "/download <链接...> [选项] 高并发下载文件（�
   /download status [任务ID]       查看进度与详情\n\
   /download pause <任务ID|all>    暂停下载\n\
   /download resume <任务ID|all>   继续下载（失败/已取消任务重试也用它）\n\
-  /download cancel <任务ID|all>   取消并移除任务
-也可以直接在飞书发送 .torrent 种子文件，自动开始下载种子内容。";
+  /download cancel <任务ID|all>   取消并移除任务\n\
+搜索：\n\
+  /download search <关键词>       在 torrentGalaxy 搜索种子磁力链接（按做种数排序）\n\
+也可以直接在飞书发送 .torrent 种子文件（含图文消息中的种子），自动开始下载种子内容。";
 
 pub const DEFAULT_MAX_CONCURRENT: usize = 8;
 pub const DEFAULT_CONNECTIONS: u8 = 16;
@@ -1729,6 +1731,7 @@ pub fn resolve_download_dir(cfg: &Config, sub_dir: Option<&str>) -> Result<PathB
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParsedCommand {
     Help,
+    Search(String),
     List,
     Status(Option<String>),
     Pause(String),
@@ -1744,9 +1747,14 @@ pub enum ParsedCommand {
 }
 
 pub fn parse_command(raw: &str) -> Result<ParsedCommand> {
-    let tokens = split_args(raw.trim())?;
+    let trimmed = raw.trim();
+    let tokens = split_args(trimmed)?;
     if tokens.is_empty() {
         return Ok(ParsedCommand::Help);
+    }
+    if tokens[0] == "search" || tokens[0] == "so" {
+        let rest = trimmed[tokens[0].len()..].trim();
+        return Ok(ParsedCommand::Search(rest.to_owned()));
     }
     match tokens[0].as_str() {
         "help" | "-h" | "--help" => return Ok(ParsedCommand::Help),
@@ -1886,9 +1894,14 @@ pub async fn command(
     wait_until_done: bool,
     notify: Option<NotifyRoute>,
 ) -> Result<String> {
+    let parsed = parse_command(args)?;
+    if let ParsedCommand::Search(q) = &parsed {
+        return crate::torrent_search::command(cfg, q).await;
+    }
     let mgr = global_manager(cfg);
-    match parse_command(args)? {
+    match parsed {
         ParsedCommand::Help => Ok(HELP.into()),
+        ParsedCommand::Search(_) => unreachable!(),
         ParsedCommand::List => {
             let tasks = mgr.list();
             if tasks.is_empty() {
@@ -3106,6 +3119,23 @@ mod tests {
         assert_eq!(after.error, None);
         assert_eq!(after.finished_at, None);
         assert_eq!(after.downloaded, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn search_subcommand_preserves_full_query() -> Result<()> {
+        assert_eq!(
+            parse_command("search Pirates Caribbean 2017")?,
+            ParsedCommand::Search("Pirates Caribbean 2017".into())
+        );
+        assert_eq!(
+            parse_command("so tt0133093")?,
+            ParsedCommand::Search("tt0133093".into())
+        );
+        assert_eq!(
+            parse_command("search")?,
+            ParsedCommand::Search(String::new())
+        );
         Ok(())
     }
 

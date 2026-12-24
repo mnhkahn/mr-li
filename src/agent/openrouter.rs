@@ -27,6 +27,10 @@ const MAX_HISTORY_MESSAGES: usize = 40;
 const MAX_HISTORY_TOOL_BYTES: usize = 8 * 1024;
 const MAX_TEXT: usize = 2 * 1024 * 1024;
 const MAX_TOOL_STEPS: usize = 6;
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_STREAM_ATTEMPTS: usize = 2;
+const STREAM_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+const CANCELLED_MSG: &str = "OpenRouter 任务已取消";
 const MCP_TIMEOUT: Duration = Duration::from_secs(20);
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CMD_OUTPUT_BYTES: usize = 8 * 1024;
@@ -410,10 +414,10 @@ impl OpenRouterBackend {
             let mut messages = base_messages;
             let mut turn_messages = vec![Message::new(Role::User, text)];
             for step in 0..MAX_TOOL_STEPS {
-                let result = stream_chat(
+                let result = stream_chat_with_retry(
                     client,
                     model,
-                    messages.clone(),
+                    &messages,
                     &tools,
                     &mut cancel_rx,
                     progress.as_deref_mut(),
@@ -422,15 +426,22 @@ impl OpenRouterBackend {
 
                 let (content, calls) = match result {
                     Ok(result) => result,
-                    Err(e) if step == 0 && !tools.is_empty() => {
+                    Err(e) if step == 0 && !tools.is_empty() && !is_cancelled(&e) => {
                         tracing::warn!(
                             error = %e,
                             "OpenRouter 带 tools 请求失败，自动降级为纯对话模式"
                         );
-                        let reply =
-                            stream_chat(client, model, messages, &[], &mut cancel_rx, progress)
-                                .await
-                                .map(|(content, _)| content.trim().to_string())?;
+                        let (reply, _) = stream_chat_with_retry(
+                            client,
+                            model,
+                            &messages,
+                            &[],
+                            &mut cancel_rx,
+                            progress,
+                        )
+                        .await?;
+                        let reply = reply.trim().to_string();
+                        ensure!(!reply.is_empty(), "OpenRouter 未返回有效内容");
                         turn_messages.push(Message::new(Role::Assistant, reply.as_str()));
                         return Ok((reply, turn_messages));
                     }
@@ -453,7 +464,7 @@ impl OpenRouterBackend {
                     }
                     let tool_output = tokio::select! {
                         biased;
-                        _ = &mut cancel_rx => bail!("OpenRouter 任务已取消"),
+                        _ = &mut cancel_rx => bail!("{CANCELLED_MSG}"),
                         out = self.call_tool(&call.function.name, &call.function.arguments, &skills) => out,
                     };
                     let history_output = truncate_utf8(&tool_output, MAX_HISTORY_TOOL_BYTES);
@@ -490,6 +501,63 @@ impl OpenRouterBackend {
     }
 }
 
+fn is_cancelled(err: &anyhow::Error) -> bool {
+    err.to_string().contains(CANCELLED_MSG)
+}
+
+async fn stream_chat_with_retry(
+    client: &OpenRouterClient,
+    model: &str,
+    messages: &[Message],
+    tools: &[Tool],
+    cancel_rx: &mut oneshot::Receiver<()>,
+    mut progress: Option<&mut ProgressObserver<'_>>,
+) -> Result<(String, Vec<ToolCall>)> {
+    let mut last_err = None;
+    for attempt in 1..=MAX_STREAM_ATTEMPTS {
+        let res = stream_chat(
+            client,
+            model,
+            messages.to_vec(),
+            tools,
+            cancel_rx,
+            progress.as_deref_mut(),
+            STREAM_IDLE_TIMEOUT,
+        )
+        .await
+        .and_then(|(content, calls)| {
+            if calls.is_empty() && content.trim().is_empty() {
+                bail!("OpenRouter 未返回有效内容");
+            }
+            Ok((content, calls))
+        });
+
+        match res {
+            Ok(ok) => return Ok(ok),
+            Err(e) if is_cancelled(&e) => return Err(e),
+            Err(e) => {
+                if attempt < MAX_STREAM_ATTEMPTS {
+                    tracing::warn!(
+                        attempt,
+                        error = %e,
+                        "OpenRouter 单步响应超时或为空，就地重试"
+                    );
+                    if let Some(observer) = progress.as_deref_mut() {
+                        observer("响应超时或为空，正在自动重试…");
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = &mut *cancel_rx => bail!("{CANCELLED_MSG}"),
+                        _ = tokio::time::sleep(STREAM_RETRY_BACKOFF) => {}
+                    }
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("OpenRouter 未返回有效内容")))
+}
+
 async fn stream_chat(
     client: &OpenRouterClient,
     model: &str,
@@ -497,6 +565,7 @@ async fn stream_chat(
     tools: &[Tool],
     cancel_rx: &mut oneshot::Receiver<()>,
     mut progress: Option<&mut ProgressObserver<'_>>,
+    idle_timeout: Duration,
 ) -> Result<(String, Vec<ToolCall>)> {
     let mut builder = ChatCompletionRequest::builder();
     builder.model(model).messages(messages);
@@ -508,18 +577,27 @@ async fn stream_chat(
     let chat = client.chat();
     let mut stream = tokio::select! {
         biased;
-        _ = &mut *cancel_rx => bail!("OpenRouter 任务已取消"),
-        result = chat.stream_unified(&request) => {
-            result.map_err(|e| anyhow::anyhow!("OpenRouter 请求失败: {e}"))?
+        _ = &mut *cancel_rx => bail!("{CANCELLED_MSG}"),
+        result = tokio::time::timeout(idle_timeout, chat.stream_unified(&request)) => {
+            match result {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => bail!("OpenRouter 请求失败: {e}"),
+                Err(_) => bail!("OpenRouter 响应超时（{}秒无响应）", idle_timeout.as_secs()),
+            }
         }
     };
     let mut output = String::new();
     let mut calls = Vec::new();
+    // 仅在收到有效正文或 Done 事件时顺延超时；上游空挂或无限思考不续期。
+    let mut deadline = tokio::time::Instant::now() + idle_timeout;
     loop {
         tokio::select! {
             biased;
             _ = &mut *cancel_rx => {
-                bail!("OpenRouter 任务已取消");
+                bail!("{CANCELLED_MSG}");
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                bail!("OpenRouter 流式响应超时（{}秒无有效输出）", idle_timeout.as_secs());
             }
             item = stream.next() => {
                 let Some(event) = item else {
@@ -528,6 +606,7 @@ async fn stream_chat(
                 match event {
                     UnifiedStreamEvent::ContentDelta(delta) => {
                         if !delta.is_empty() && output.len() + delta.len() <= MAX_TEXT {
+                            deadline = tokio::time::Instant::now() + idle_timeout;
                             output.push_str(&delta);
                             if let Some(observer) = progress.as_deref_mut() {
                                 observer(&output);
@@ -535,6 +614,7 @@ async fn stream_chat(
                         }
                     }
                     UnifiedStreamEvent::Done { tool_calls, .. } => {
+                        deadline = tokio::time::Instant::now() + idle_timeout;
                         calls = tool_calls;
                     }
                     UnifiedStreamEvent::Error(e) => {
@@ -896,6 +976,15 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].role, Role::User);
         assert_eq!(history[1].role, Role::Assistant);
+    }
+
+    #[test]
+    fn recognizes_cancellation_errors_without_retrying() {
+        assert!(is_cancelled(&anyhow::anyhow!("{CANCELLED_MSG}")));
+        assert!(!is_cancelled(&anyhow::anyhow!("OpenRouter 未返回有效内容")));
+        assert!(!is_cancelled(&anyhow::anyhow!(
+            "OpenRouter 流式响应超时（90秒无有效输出）"
+        )));
     }
 
     #[test]

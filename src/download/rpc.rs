@@ -122,6 +122,7 @@ impl Aria2Rpc {
                     "errorMessage",
                     "dir",
                     "files",
+                    "bittorrent",
                     "infoHash",
                     "followedBy",
                     "following"

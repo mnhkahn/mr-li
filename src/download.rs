@@ -4,12 +4,12 @@ mod rpc;
 use crate::config::Config;
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
-    Router,
+    Json, Router,
     body::Body,
-    extract::{Path as AxumPath, State},
+    extract::{Path as AxumPath, Query, State},
     http::{HeaderMap, Method, StatusCode, header},
     response::{Html, IntoResponse, Response},
-    routing::any,
+    routing::{any, get, post},
 };
 use futures_util::stream;
 use reqwest::{Client, Url};
@@ -170,6 +170,167 @@ pub struct DownloadTask {
     notify_route: Option<NotifyRoute>,
     pub torrent_name: String,
     pub torrent_path: String,
+    pub display_name: String,
+}
+
+fn percent_decode(raw: &str, plus_as_space: bool) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+        } else if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn clean_display_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("[METADATA]")
+        || trimmed.contains("[METADATA]")
+        || trimmed.starts_with("magnet:?")
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn magnet_display_name(url: &str) -> Option<String> {
+    let query = url.strip_prefix("magnet:?")?;
+    for part in query.split('&') {
+        if let Some(val) = part.strip_prefix("dn=") {
+            let decoded = percent_decode(val, true);
+            if let Some(clean) = clean_display_name(&decoded) {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn url_file_name(url: &str) -> Option<String> {
+    if url.starts_with("magnet:?") || url.starts_with("torrent:") {
+        return None;
+    }
+    let no_frag = url.split('#').next().unwrap_or(url);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    let seg = no_query.rsplit('/').next()?;
+    let decoded = percent_decode(seg, false);
+    let clean = clean_display_name(&decoded)?;
+    (clean.len() <= 160).then_some(clean)
+}
+
+fn bencode_read_bytes<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let start = *pos;
+    while *pos < data.len() && data[*pos].is_ascii_digit() {
+        *pos += 1;
+    }
+    if *pos == start || *pos >= data.len() || data[*pos] != b':' {
+        return None;
+    }
+    let len: usize = std::str::from_utf8(&data[start..*pos]).ok()?.parse().ok()?;
+    *pos += 1;
+    let end = pos.checked_add(len)?;
+    if end > data.len() {
+        return None;
+    }
+    let slice = &data[*pos..end];
+    *pos = end;
+    Some(slice)
+}
+
+fn bencode_skip(data: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    if depth > 16 || *pos >= data.len() {
+        return None;
+    }
+    match data[*pos] {
+        b'i' => {
+            *pos += 1;
+            while *pos < data.len() && data[*pos] != b'e' {
+                *pos += 1;
+            }
+            if *pos >= data.len() {
+                return None;
+            }
+            *pos += 1;
+            Some(())
+        }
+        b'l' => {
+            *pos += 1;
+            while *pos < data.len() && data[*pos] != b'e' {
+                bencode_skip(data, pos, depth + 1)?;
+            }
+            if *pos >= data.len() {
+                return None;
+            }
+            *pos += 1;
+            Some(())
+        }
+        b'd' => {
+            *pos += 1;
+            while *pos < data.len() && data[*pos] != b'e' {
+                bencode_read_bytes(data, pos)?;
+                bencode_skip(data, pos, depth + 1)?;
+            }
+            if *pos >= data.len() {
+                return None;
+            }
+            *pos += 1;
+            Some(())
+        }
+        b'0'..=b'9' => {
+            bencode_read_bytes(data, pos)?;
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// Extract the actual downloaded file or folder name (`info.name.utf-8` / `info.name`) from a .torrent file.
+pub fn extract_torrent_display_name(bytes: &[u8]) -> Option<String> {
+    if bytes.first() != Some(&b'd') {
+        return None;
+    }
+    let mut pos = 1;
+    while pos < bytes.len() && bytes[pos] != b'e' {
+        let key = bencode_read_bytes(bytes, &mut pos)?;
+        if key == b"info" && bytes.get(pos) == Some(&b'd') {
+            pos += 1;
+            let mut utf8_name: Option<String> = None;
+            let mut fallback_name: Option<String> = None;
+            while pos < bytes.len() && bytes[pos] != b'e' {
+                let ikey = bencode_read_bytes(bytes, &mut pos)?;
+                if ikey == b"name.utf-8" {
+                    let val = bencode_read_bytes(bytes, &mut pos)?;
+                    utf8_name = clean_display_name(&String::from_utf8_lossy(val));
+                } else if ikey == b"name" {
+                    let val = bencode_read_bytes(bytes, &mut pos)?;
+                    fallback_name = clean_display_name(&String::from_utf8_lossy(val));
+                } else {
+                    bencode_skip(bytes, &mut pos, 1)?;
+                }
+            }
+            return utf8_name.or(fallback_name);
+        } else {
+            bencode_skip(bytes, &mut pos, 0)?;
+        }
+    }
+    None
 }
 
 impl DownloadTask {
@@ -178,23 +339,58 @@ impl DownloadTask {
         Duration::from_secs(end.saturating_sub(self.created_at).max(0) as u64)
     }
 
-    fn target_label(&self) -> String {
-        if !self.torrent_name.is_empty() {
-            return self.torrent_name.clone();
+    pub fn display_title(&self) -> String {
+        self.target_label()
+    }
+
+    fn status_icon(&self) -> &'static str {
+        match self.status {
+            TaskStatus::Downloading => "⬇️",
+            TaskStatus::Queued => "⏳",
+            TaskStatus::Paused => "⏸️",
+            TaskStatus::Completed => "✅",
+            TaskStatus::Failed => "❌",
+            TaskStatus::Cancelled => "🚫",
         }
-        self.saved_path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .or(self.requested_name.as_deref())
-            .or_else(|| {
-                self.url
-                    .rsplit('/')
-                    .next()
-                    .filter(|s| !s.is_empty() && s.len() <= 80 && !s.starts_with('?'))
-            })
-            .unwrap_or(&self.url)
-            .to_owned()
+    }
+
+    fn target_label(&self) -> String {
+        if let Some(p) = &self.saved_path
+            && p != &self.target_dir
+            && let Some(name) = p.file_name().and_then(|n| n.to_str())
+            && let Some(clean) = clean_display_name(name)
+            && !clean.to_ascii_lowercase().ends_with(".torrent")
+        {
+            return clean;
+        }
+        if let Some(clean) = clean_display_name(&self.display_name)
+            && !clean.to_ascii_lowercase().ends_with(".torrent")
+        {
+            return clean;
+        }
+        if let Some(req) = self.requested_name.as_deref().and_then(clean_display_name) {
+            return req;
+        }
+        if let Some(dn) = magnet_display_name(&self.url) {
+            return dn;
+        }
+        if let Some(name) = url_file_name(&self.url) {
+            return name;
+        }
+        if self.url.starts_with("magnet:?") {
+            return "磁力任务（等待解析文件名…）".to_owned();
+        }
+        if !self.torrent_name.is_empty() {
+            let stripped = self
+                .torrent_name
+                .strip_suffix(".torrent")
+                .or_else(|| self.torrent_name.strip_suffix(".TORRENT"))
+                .unwrap_or(&self.torrent_name);
+            if !stripped.is_empty() {
+                return stripped.to_owned();
+            }
+        }
+        self.url.clone()
     }
 
     pub fn summary_line(&self) -> String {
@@ -221,11 +417,11 @@ impl DownloadTask {
             _ => String::new(),
         };
         format!(
-            "[{}] {} · {} · {}{}",
+            "{} {}\n   [{}] {}{}",
+            self.status_icon(),
+            target,
             self.id,
             self.status.label(),
-            target,
-            self.proxy_label,
             extra
         )
     }
@@ -253,12 +449,14 @@ impl DownloadTask {
 
     pub fn detail(&self) -> String {
         let mut lines = vec![
+            format!("文件：{}", self.target_label()),
             format!("任务 ID：{}", self.id),
-            format!("状态：{}", self.status.label()),
+            format!("状态：{} {}", self.status_icon(), self.status.label()),
         ];
-        if !self.torrent_name.is_empty() {
-            lines.push(format!("种子文件：{}", self.torrent_name));
-        } else {
+        if self.torrent_name.is_empty()
+            && !self.url.starts_with("magnet:?")
+            && !self.url.starts_with("torrent:")
+        {
             lines.push(format!("链接：{}", self.url));
         }
         lines.push(format!(
@@ -273,7 +471,7 @@ impl DownloadTask {
         } else {
             lines.push(format!("保存目录：{}", self.target_dir.display()));
             if let Some(base) = share_base_url() {
-                lines.push(format!("文件浏览：{base}/"));
+                lines.push(format!("下载中心：{base}/"));
             }
         }
         if self.status == TaskStatus::Completed
@@ -339,7 +537,8 @@ CREATE TABLE IF NOT EXISTS download_tasks (
     notify_kind TEXT,
     notify_target TEXT,
     torrent_name TEXT NOT NULL DEFAULT '',
-    torrent_path TEXT NOT NULL DEFAULT ''
+    torrent_path TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS download_tasks_status ON download_tasks(status, created_at);
 ";
@@ -364,6 +563,11 @@ fn open_db(path: Option<&Path>) -> Result<Connection> {
              ALTER TABLE download_tasks ADD COLUMN torrent_path TEXT NOT NULL DEFAULT '';",
         )?;
     }
+    if !columns.iter().any(|c| c == "display_name") {
+        conn.execute_batch(
+            "ALTER TABLE download_tasks ADD COLUMN display_name TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
     conn.execute(
         "DELETE FROM download_tasks WHERE status IN ('completed','failed','cancelled') AND id NOT IN (
             SELECT id FROM download_tasks WHERE status IN ('completed','failed','cancelled') ORDER BY COALESCE(finished_at, created_at) DESC LIMIT 200
@@ -378,8 +582,8 @@ fn db_upsert(conn: &Connection, t: &DownloadTask) -> rusqlite::Result<()> {
         "INSERT OR REPLACE INTO download_tasks (
             id, url, target_dir, requested_name, proxy_mode, proxy_label, connections, gid, status,
             downloaded, total_size, speed, file_size, saved_path, error, created_at, finished_at,
-            notify, notified, notify_kind, notify_target, torrent_name, torrent_path
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+            notify, notified, notify_kind, notify_target, torrent_name, torrent_path, display_name
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
         params![
             t.id,
             t.url,
@@ -404,6 +608,7 @@ fn db_upsert(conn: &Connection, t: &DownloadTask) -> rusqlite::Result<()> {
             t.notify_route.as_ref().map(|r| r.target.as_str()),
             t.torrent_name,
             t.torrent_path,
+            t.display_name,
         ],
     )?;
     Ok(())
@@ -440,10 +645,11 @@ fn db_row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadTask> {
         notify_route: kind.and_then(|kind| target.map(|target| NotifyRoute { kind, target })),
         torrent_name: r.get(21)?,
         torrent_path: r.get(22)?,
+        display_name: r.get(23)?,
     })
 }
 
-const TASK_COLS: &str = "id,url,target_dir,requested_name,proxy_mode,proxy_label,connections,gid,status,downloaded,total_size,speed,file_size,saved_path,error,created_at,finished_at,notify,notified,notify_kind,notify_target,torrent_name,torrent_path";
+const TASK_COLS: &str = "id,url,target_dir,requested_name,proxy_mode,proxy_label,connections,gid,status,downloaded,total_size,speed,file_size,saved_path,error,created_at,finished_at,notify,notified,notify_kind,notify_target,torrent_name,torrent_path,display_name";
 
 fn query_task_rows(conn: &Connection, sql: &str) -> Vec<DownloadTask> {
     let Ok(mut stmt) = conn.prepare(sql) else {
@@ -661,6 +867,11 @@ impl DownloadManager {
 
         let id = format!("dl-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let (done_tx, done_rx) = watch::channel(false);
+        let initial_name = requested_name
+            .clone()
+            .or_else(|| magnet_display_name(&url))
+            .or_else(|| url_file_name(&url))
+            .unwrap_or_default();
         let task = DownloadTask {
             id: id.clone(),
             url,
@@ -685,6 +896,7 @@ impl DownloadManager {
             notify_route,
             torrent_name: String::new(),
             torrent_path: String::new(),
+            display_name: initial_name,
         };
 
         {
@@ -723,6 +935,7 @@ impl DownloadManager {
             .await
             .with_context(|| "保存种子文件失败")?;
 
+        let parsed_display_name = extract_torrent_display_name(&bytes).unwrap_or_default();
         let (done_tx, done_rx) = watch::channel(false);
         let task = DownloadTask {
             id: id.clone(),
@@ -748,6 +961,7 @@ impl DownloadManager {
             notify_route,
             torrent_name: file_name,
             torrent_path: torrent_path.to_string_lossy().into_owned(),
+            display_name: parsed_display_name,
         };
         {
             let mut guard = self.inner.lock().unwrap();
@@ -1274,12 +1488,13 @@ impl DownloadManager {
 
             let Some(next) = next_status else { continue };
             let terminal_now = next.is_terminal();
+            let (live_name, live_path) = extract_aria2_name_and_path(&st, &cur);
 
             if terminal_now {
                 let saved_path = if next == TaskStatus::Completed {
-                    Some(resolve_saved_path(&st, &cur))
+                    Some(live_path.unwrap_or_else(|| resolve_saved_path(&st, &cur)))
                 } else {
-                    None
+                    live_path
                 };
                 let fs_size = match &saved_path {
                     Some(p) => tokio::fs::metadata(p).await.ok().map(|m| m.len()),
@@ -1294,6 +1509,9 @@ impl DownloadManager {
                     t.downloaded = completed;
                     if total > 0 {
                         t.total_size = total;
+                    }
+                    if let Some(name) = live_name {
+                        t.display_name = name;
                     }
                     if let Some(p) = saved_path {
                         t.saved_path = Some(p);
@@ -1329,6 +1547,12 @@ impl DownloadManager {
                     t.downloaded = completed;
                     if total > 0 {
                         t.total_size = total;
+                    }
+                    if let Some(name) = live_name {
+                        t.display_name = name;
+                    }
+                    if let Some(p) = live_path {
+                        t.saved_path = Some(p);
                     }
                     t.speed = if next == TaskStatus::Downloading {
                         speed
@@ -1396,6 +1620,67 @@ fn followed_gids(st: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn extract_aria2_name_and_path(
+    st: &Value,
+    cur: &DownloadTask,
+) -> (Option<String>, Option<PathBuf>) {
+    let bt_name = st["bittorrent"]["info"]["name"]
+        .as_str()
+        .and_then(clean_display_name);
+    let files: Vec<(PathBuf, u64)> = st["files"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| {
+                    let s = f["path"].as_str()?;
+                    if s.is_empty() || s.starts_with('[') || s.contains("[METADATA]") {
+                        return None;
+                    }
+                    let len = f["length"]
+                        .as_str()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let p = PathBuf::from(s);
+                    let abs = if p.is_absolute() {
+                        p
+                    } else {
+                        cur.target_dir.join(p)
+                    };
+                    Some((abs, len))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if files.len() == 1 {
+        let p = files[0].0.clone();
+        let fname = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(clean_display_name);
+        return (bt_name.or(fname), Some(p));
+    }
+    if files.len() > 1 {
+        let paths: Vec<PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
+        let common = common_dir(&paths, &cur.target_dir);
+        if common != cur.target_dir {
+            let dir_name = common
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(clean_display_name);
+            return (bt_name.or(dir_name), Some(common));
+        }
+        let largest_name = files
+            .iter()
+            .max_by_key(|(_, len)| *len)
+            .and_then(|(p, _)| p.file_name())
+            .and_then(|n| n.to_str())
+            .and_then(clean_display_name);
+        return (bt_name.or(largest_name), None);
+    }
+    (bt_name, None)
+}
+
 fn resolve_saved_path(st: &Value, cur: &DownloadTask) -> PathBuf {
     let paths: Vec<PathBuf> = st["files"]
         .as_array()
@@ -1448,6 +1733,10 @@ fn default_rpc_port() -> u16 {
 }
 
 static GLOBAL_MANAGER: OnceLock<Arc<DownloadManager>> = OnceLock::new();
+
+pub fn try_global_manager() -> Option<Arc<DownloadManager>> {
+    GLOBAL_MANAGER.get().cloned()
+}
 
 pub fn global_manager(cfg: &Config) -> Arc<DownloadManager> {
     let mgr = GLOBAL_MANAGER
@@ -2163,7 +2452,8 @@ pub async fn submit_torrent_file(
         return Ok(task.detail());
     }
     Ok(format!(
-        "已收到种子文件「{file_name}」，开始下载种子内容（完成后自动通知）：\n{}\n可用 /download status {id} 查看进度，/download pause {id} 暂停。",
+        "已开始后台下载「{}」（完成后自动通知）：\n{}\n可用 /download list 查看与控制进度。",
+        task.display_title(),
         task.detail()
     ))
 }
@@ -2335,7 +2625,700 @@ pub fn router(download_root: PathBuf) -> Router {
         .route("/downloads", any(serve_root))
         .route("/downloads/", any(serve_root))
         .route("/downloads/{*path}", any(serve_subpath))
+        .route("/api/downloads/tasks", get(api_list_tasks))
+        .route("/api/downloads/tasks/{id}/{action}", post(api_task_action))
+        .route("/api/downloads/files", get(api_list_files))
         .with_state(state)
+}
+
+#[derive(serde::Deserialize)]
+struct FilesQuery {
+    #[serde(default)]
+    path: String,
+}
+
+fn rel_download_href(saved: &Path) -> Option<String> {
+    let root = SHARE_ROOT.get()?;
+    let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+    let saved_canon = std::fs::canonicalize(saved).unwrap_or_else(|_| saved.to_path_buf());
+    let rel = saved_canon.strip_prefix(&root_canon).ok()?;
+    let mut encoded = String::new();
+    for comp in rel.components() {
+        if let std::path::Component::Normal(part) = comp {
+            if !encoded.is_empty() {
+                encoded.push('/');
+            }
+            encoded.push_str(&percent_encode_segment(&part.to_string_lossy()));
+        }
+    }
+    if encoded.is_empty() {
+        return None;
+    }
+    let suffix = if saved_canon.is_dir() { "/" } else { "" };
+    Some(format!("/downloads/{encoded}{suffix}"))
+}
+
+fn task_to_json(t: &DownloadTask) -> Value {
+    let pct = if t.status == TaskStatus::Completed {
+        100.0
+    } else if t.total_size > 0 {
+        (t.downloaded as f64 * 100.0 / t.total_size as f64).min(100.0)
+    } else {
+        0.0
+    };
+    let speed_text = if t.status == TaskStatus::Downloading {
+        if t.speed > 0 {
+            format!("{}/s", format_bytes(t.speed))
+        } else {
+            "0 B/s".to_owned()
+        }
+    } else {
+        String::new()
+    };
+    let download_url = t
+        .saved_path
+        .as_ref()
+        .filter(|p| *p != &t.target_dir && t.status == TaskStatus::Completed)
+        .and_then(|p| rel_download_href(p));
+    json!({
+        "id": t.id,
+        "name": t.display_title(),
+        "status": t.status.as_str(),
+        "status_label": t.status.label(),
+        "downloaded": t.downloaded,
+        "total_size": t.total_size,
+        "percent": (pct * 10.0).round() / 10.0,
+        "progress_text": t.progress_detail(),
+        "speed": t.speed,
+        "speed_text": speed_text,
+        "file_size": t.file_size,
+        "file_size_text": t.file_size.map(format_bytes).unwrap_or_default(),
+        "elapsed_text": format_duration(t.elapsed()),
+        "error": t.error,
+        "download_url": download_url,
+        "can_pause": matches!(t.status, TaskStatus::Downloading | TaskStatus::Queued),
+        "can_resume": matches!(t.status, TaskStatus::Paused | TaskStatus::Failed | TaskStatus::Cancelled),
+        "can_cancel": !t.status.is_terminal(),
+    })
+}
+
+async fn api_list_tasks() -> Json<Value> {
+    let (tasks, max_concurrent) = match try_global_manager() {
+        Some(mgr) => (mgr.list(), mgr.max_concurrent),
+        None => (Vec::new(), DEFAULT_MAX_CONCURRENT),
+    };
+    let active_count = tasks.iter().filter(|t| !t.status.is_terminal()).count();
+    let paused_count = tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Paused)
+        .count();
+    let completed_count = tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Completed)
+        .count();
+    let total_speed: u64 = tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Downloading)
+        .map(|t| t.speed)
+        .sum();
+    let items: Vec<Value> = tasks.iter().map(task_to_json).collect();
+    Json(json!({
+        "max_concurrent": max_concurrent,
+        "active_count": active_count,
+        "paused_count": paused_count,
+        "completed_count": completed_count,
+        "total_speed": total_speed,
+        "total_speed_text": if total_speed > 0 { format!("{}/s", format_bytes(total_speed)) } else { "0 B/s".into() },
+        "cinema_url": crate::jellyfin::global_public_url(),
+        "mount_url": share_base_url().map(|u| format!("{u}/")),
+        "tasks": items,
+    }))
+}
+
+async fn api_task_action(
+    AxumPath((id, action)): AxumPath<(String, String)>,
+) -> (StatusCode, Json<Value>) {
+    let Some(mgr) = try_global_manager() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok": false, "message": "下载管理器尚未初始化"})),
+        );
+    };
+    let res = match action.as_str() {
+        "pause" => mgr.pause(&id).await,
+        "resume" => mgr.resume(&id).await,
+        "cancel" => mgr.cancel(&id).await,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "message": "不支持的操作"})),
+            );
+        }
+    };
+    match res {
+        Ok(msg) => (StatusCode::OK, Json(json!({"ok": true, "message": msg}))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "message": e.to_string()})),
+        ),
+    }
+}
+
+struct DirEntryInfo {
+    is_dir: bool,
+    modified: u64,
+    name: String,
+    size: u64,
+}
+
+async fn read_dir_entries(dir: &Path) -> Vec<DirEntryInfo> {
+    let mut entries = Vec::new();
+    if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = entry.metadata().await else {
+                continue;
+            };
+            let is_dir = meta.is_dir();
+            let size = if is_dir { 0 } else { meta.len() };
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            entries.push(DirEntryInfo {
+                is_dir,
+                modified,
+                name,
+                size,
+            });
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then(b.modified.cmp(&a.modified))
+            .then(a.name.cmp(&b.name))
+    });
+    entries
+}
+
+async fn api_list_files(
+    State(root): State<Arc<PathBuf>>,
+    Query(query): Query<FilesQuery>,
+) -> Response {
+    if let Err(e) = tokio::fs::create_dir_all(root.as_ref()).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "message": format!("下载目录不可用：{e}")})),
+        )
+            .into_response();
+    }
+    let decoded_path = percent_decode(&query.path, false);
+    let (target_canon, _, rel_segments) = match resolve_share_target(&root, &decoded_path) {
+        Ok(v) => v,
+        Err((status, msg)) => {
+            return (status, Json(json!({"ok": false, "message": msg}))).into_response();
+        }
+    };
+    let Ok(meta) = tokio::fs::metadata(&target_canon).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok": false, "message": "目录不存在"})),
+        )
+            .into_response();
+    };
+    if !meta.is_dir() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "message": "目标不是目录"})),
+        )
+            .into_response();
+    }
+
+    let entries = read_dir_entries(&target_canon).await;
+    let current_rel = rel_segments.join("/");
+    let href_prefix = if rel_segments.is_empty() {
+        "/downloads".to_owned()
+    } else {
+        let enc: Vec<String> = rel_segments
+            .iter()
+            .map(|s| percent_encode_segment(s))
+            .collect();
+        format!("/downloads/{}", enc.join("/"))
+    };
+    let parent_path = if rel_segments.is_empty() {
+        None
+    } else if rel_segments.len() == 1 {
+        Some(String::new())
+    } else {
+        Some(rel_segments[..rel_segments.len() - 1].join("/"))
+    };
+    let items: Vec<Value> = entries
+        .into_iter()
+        .map(|e| {
+            let sub_rel = if current_rel.is_empty() {
+                e.name.clone()
+            } else {
+                format!("{current_rel}/{}", e.name)
+            };
+            let href = if e.is_dir {
+                format!("{href_prefix}/{}/", percent_encode_segment(&e.name))
+            } else {
+                format!("{href_prefix}/{}", percent_encode_segment(&e.name))
+            };
+            let time_str = chrono::DateTime::from_timestamp((e.modified as i64) + 8 * 3600, 0)
+                .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| "-".into());
+            json!({
+                "name": e.name,
+                "is_dir": e.is_dir,
+                "size": e.size,
+                "size_text": if e.is_dir { "目录".to_owned() } else { format_bytes(e.size) },
+                "modified": e.modified,
+                "modified_text": time_str,
+                "path": sub_rel,
+                "href": href,
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "ok": true,
+        "path": current_rel,
+        "segments": rel_segments,
+        "parent_path": parent_path,
+        "entries": items,
+    }))
+    .into_response()
+}
+
+fn md_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(
+            c,
+            '\\' | '`' | '*' | '_' | '[' | ']' | '~' | '>' | '#' | '$' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn feishu_panel_btn(label: &str, kind: &str, value: Value) -> Value {
+    json!({
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": label},
+        "type": kind,
+        "width": "fill",
+        "behaviors": [{"type": "callback", "value": value}]
+    })
+}
+
+/// Build an interactive Feishu Card 2.0 download panel that fetches live server data on every click.
+pub async fn feishu_panel_card(
+    cfg: &Config,
+    token: &str,
+    view: &str,
+    dir: &str,
+    notice: Option<&str>,
+) -> Result<Value> {
+    let now_str = chrono::DateTime::from_timestamp(now_ts() + 8 * 3600, 0)
+        .map(|dt| dt.format("%H:%M:%S").to_string())
+        .unwrap_or_default();
+    let mut elements: Vec<Value> = Vec::new();
+    let header_title;
+    let template_color;
+
+    if view == "files" {
+        header_title = "📁 下载中心 · 共享文件";
+        template_color = "blue";
+        let root = resolve_download_dir(cfg, None)?;
+        let _ = tokio::fs::create_dir_all(&root).await;
+        let (target_canon, _, rel_segments) = resolve_share_target(&root, dir)
+            .or_else(|_| resolve_share_target(&root, ""))
+            .map_err(|(_, m)| anyhow::anyhow!(m))?;
+        let current_rel = rel_segments.join("/");
+        let current_display = if rel_segments.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}/", rel_segments.join("/"))
+        };
+        let entries = read_dir_entries(&target_canon).await;
+        let mut summary = format!(
+            "当前目录：`{}` · 共 {} 项 · 更新于 {}",
+            md_escape(&current_display),
+            entries.len(),
+            now_str
+        );
+        if let Some(n) = notice.filter(|s| !s.is_empty()) {
+            summary.push_str(&format!("\n> {}", md_escape(n)));
+        }
+        elements.push(json!({
+            "tag": "column_set",
+            "flex_mode": "none",
+            "background_style": "blue-50",
+            "columns": [{
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [{"tag": "markdown", "content": summary}]
+            }]
+        }));
+
+        if entries.is_empty() {
+            elements.push(json!({
+                "tag": "markdown",
+                "content": "目录为空。发送 `/download <链接>` 或直接发 `.torrent` 种子文件即可开始下载。"
+            }));
+        } else {
+            let mut lines = Vec::new();
+            let mut subdirs: Vec<(String, String)> = Vec::new();
+            for e in entries.iter().take(20) {
+                let icon = if e.is_dir { "📁" } else { "📄" };
+                let size_s = if e.is_dir {
+                    "目录".to_owned()
+                } else {
+                    format_bytes(e.size)
+                };
+                let time_s = chrono::DateTime::from_timestamp((e.modified as i64) + 8 * 3600, 0)
+                    .map(|dt| dt.format("%m-%d %H:%M").to_string())
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "{icon} **{}** · {} · {}",
+                    md_escape(&e.name),
+                    size_s,
+                    time_s
+                ));
+                if e.is_dir && subdirs.len() < 4 {
+                    let next_rel = if current_rel.is_empty() {
+                        e.name.clone()
+                    } else {
+                        format!("{current_rel}/{}", e.name)
+                    };
+                    subdirs.push((e.name.clone(), next_rel));
+                }
+            }
+            if entries.len() > 20 {
+                lines.push(format!("… 其余 {} 项未展开", entries.len() - 20));
+            }
+            elements.push(json!({"tag": "markdown", "content": lines.join("\n")}));
+
+            if !subdirs.is_empty() {
+                let cols: Vec<Value> = subdirs
+                    .into_iter()
+                    .map(|(name, next_rel)| {
+                        let short: String = name.chars().take(12).collect();
+                        json!({
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "elements": [feishu_panel_btn(
+                                &format!("📁 {short}"),
+                                "default",
+                                json!({"action": "download_panel", "token": token, "op": "files", "dir": next_rel})
+                            )]
+                        })
+                    })
+                    .collect();
+                elements.push(json!({"tag": "column_set", "flex_mode": "none", "columns": cols}));
+            }
+        }
+
+        let mut nav_cols = vec![
+            json!({
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [feishu_panel_btn(
+                    "🔄 刷新目录",
+                    "primary",
+                    json!({"action": "download_panel", "token": token, "op": "files", "dir": current_rel})
+                )]
+            }),
+            json!({
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [feishu_panel_btn(
+                    "📋 下载任务",
+                    "default",
+                    json!({"action": "download_panel", "token": token, "op": "tasks"})
+                )]
+            }),
+        ];
+        if !rel_segments.is_empty() {
+            let parent = if rel_segments.len() == 1 {
+                String::new()
+            } else {
+                rel_segments[..rel_segments.len() - 1].join("/")
+            };
+            nav_cols.push(json!({
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [feishu_panel_btn(
+                    "⬆️ 上一级",
+                    "default",
+                    json!({"action": "download_panel", "token": token, "op": "files", "dir": parent})
+                )]
+            }));
+        }
+        elements.push(json!({"tag": "column_set", "flex_mode": "none", "columns": nav_cols}));
+    } else {
+        header_title = "📦 下载中心";
+        let mgr = global_manager(cfg);
+        let tasks = mgr.list();
+        let active: Vec<&DownloadTask> = tasks.iter().filter(|t| !t.status.is_terminal()).collect();
+        let finished: Vec<&DownloadTask> =
+            tasks.iter().filter(|t| t.status.is_terminal()).collect();
+        let downloading_cnt = active
+            .iter()
+            .filter(|t| matches!(t.status, TaskStatus::Downloading | TaskStatus::Queued))
+            .count();
+        let paused_cnt = active
+            .iter()
+            .filter(|t| t.status == TaskStatus::Paused)
+            .count();
+        let total_speed: u64 = active
+            .iter()
+            .filter(|t| t.status == TaskStatus::Downloading)
+            .map(|t| t.speed)
+            .sum();
+
+        template_color = if downloading_cnt > 0 {
+            "blue"
+        } else if paused_cnt > 0 {
+            "yellow"
+        } else {
+            "green"
+        };
+
+        let speed_text = if total_speed > 0 {
+            format!(" · 总速度 {}/s", format_bytes(total_speed))
+        } else {
+            String::new()
+        };
+        let mut summary = format!(
+            "进行中 **{}** · 暂停 **{}**{speed_text} · 更新于 {}",
+            active.len(),
+            paused_cnt,
+            now_str
+        );
+        if let Some(n) = notice.filter(|s| !s.is_empty()) {
+            summary.push_str(&format!("\n> {}", md_escape(n)));
+        }
+        elements.push(json!({
+            "tag": "column_set",
+            "flex_mode": "none",
+            "background_style": format!("{template_color}-50"),
+            "columns": [{
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [{"tag": "markdown", "content": summary}]
+            }]
+        }));
+
+        if active.is_empty() && finished.is_empty() {
+            elements.push(json!({
+                "tag": "markdown",
+                "content": "暂无下载任务。直接发送 `/download <链接>` 或 `.torrent` 种子文件即可开始下载。"
+            }));
+        }
+
+        for t in active.iter().take(8) {
+            let name = md_escape(&t.display_title());
+            let mut meta = format!("{} {} · `{}`", t.status_icon(), t.status.label(), t.id);
+            if t.downloaded > 0 || t.total_size > 0 {
+                meta.push_str(&format!(" · {}", t.progress_detail()));
+            }
+            if t.status == TaskStatus::Downloading {
+                meta.push_str(&format!(" · {}", t.speed_detail()));
+            }
+            let (btn_label, btn_op) = if t.status == TaskStatus::Paused {
+                ("▶️ 继续", "resume")
+            } else {
+                ("⏸ 暂停", "pause")
+            };
+            elements.push(json!({
+                "tag": "column_set",
+                "flex_mode": "none",
+                "background_style": "grey-50",
+                "columns": [
+                    {
+                        "tag": "column",
+                        "width": "weighted",
+                        "weight": 4,
+                        "elements": [{"tag": "markdown", "content": format!("**{name}**\n{meta}")}]
+                    },
+                    {
+                        "tag": "column",
+                        "width": "weighted",
+                        "weight": 1,
+                        "vertical_align": "center",
+                        "elements": [feishu_panel_btn(
+                            btn_label,
+                            "default",
+                            json!({"action": "download_panel", "token": token, "op": btn_op, "task_id": t.id})
+                        )]
+                    }
+                ]
+            }));
+        }
+
+        if !finished.is_empty() {
+            let mut recent_lines = vec!["**最近记录**".to_owned()];
+            for t in finished.iter().take(6) {
+                let name = md_escape(&t.display_title());
+                let extra = match t.status {
+                    TaskStatus::Completed => {
+                        let size = t
+                            .file_size
+                            .map(|s| format!(" · {}", format_bytes(s)))
+                            .unwrap_or_default();
+                        format!("{size} · 耗时 {}", format_duration(t.elapsed()))
+                    }
+                    TaskStatus::Failed => t
+                        .error
+                        .as_deref()
+                        .map(|e| format!(" · {}", md_escape(e)))
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                recent_lines.push(format!("{} **{}**{}", t.status_icon(), name, extra));
+            }
+            elements.push(json!({"tag": "markdown", "content": recent_lines.join("\n")}));
+        }
+
+        if let Some(base) = share_base_url() {
+            let mut footer = format!("局域网页面：`{base}/`");
+            if let Some(cinema) = crate::jellyfin::global_public_url() {
+                footer.push_str(&format!(" · 家庭影院：`{cinema}`"));
+            }
+            elements.push(json!({"tag": "markdown", "content": footer}));
+        }
+
+        let mut bar_cols = vec![
+            json!({
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [feishu_panel_btn(
+                    "🔄 刷新进度",
+                    "primary",
+                    json!({"action": "download_panel", "token": token, "op": "refresh"})
+                )]
+            }),
+            json!({
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [feishu_panel_btn(
+                    "📁 已下载文件",
+                    "default",
+                    json!({"action": "download_panel", "token": token, "op": "files", "dir": ""})
+                )]
+            }),
+        ];
+        if downloading_cnt > 0 {
+            bar_cols.push(json!({
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [feishu_panel_btn(
+                    "⏸ 全部暂停",
+                    "default",
+                    json!({"action": "download_panel", "token": token, "op": "pause_all"})
+                )]
+            }));
+        } else if paused_cnt > 0 {
+            bar_cols.push(json!({
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [feishu_panel_btn(
+                    "▶️ 全部继续",
+                    "default",
+                    json!({"action": "download_panel", "token": token, "op": "resume_all"})
+                )]
+            }));
+        }
+        elements.push(json!({"tag": "column_set", "flex_mode": "none", "columns": bar_cols}));
+    }
+
+    Ok(json!({
+        "schema": "2.0",
+        "config": {
+            "update_multi": true,
+            "enable_forward": false,
+            "width_mode": "default"
+        },
+        "header": {
+            "title": {"tag": "plain_text", "content": header_title},
+            "template": template_color,
+            "icon": {"tag": "standard_icon", "token": "notice_colorful"}
+        },
+        "body": {
+            "vertical_spacing": "medium",
+            "elements": elements
+        }
+    }))
+}
+
+pub async fn feishu_panel_output(cfg: &Config, token: &str) -> Result<crate::reply::Output> {
+    let card = feishu_panel_card(cfg, token, "tasks", "", None).await?;
+    Ok(crate::reply::Output {
+        packets: vec![crate::reply::Packet {
+            kind: "interactive".into(),
+            content: card,
+            token: token.to_owned(),
+        }],
+        fallback: "下载中心卡片".into(),
+    })
+}
+
+pub async fn feishu_panel_action(cfg: &Config, token: &str, op: &str, arg: &str) -> Result<Value> {
+    let mgr = global_manager(cfg);
+    match op {
+        "files" => feishu_panel_card(cfg, token, "files", arg, None).await,
+        "tasks" | "refresh" => feishu_panel_card(cfg, token, "tasks", "", None).await,
+        "pause" => {
+            let note = match mgr.pause(arg).await {
+                Ok(m) => m,
+                Err(e) => e.to_string(),
+            };
+            feishu_panel_card(cfg, token, "tasks", "", Some(&note)).await
+        }
+        "resume" => {
+            let note = match mgr.resume(arg).await {
+                Ok(m) => m,
+                Err(e) => e.to_string(),
+            };
+            feishu_panel_card(cfg, token, "tasks", "", Some(&note)).await
+        }
+        "pause_all" => {
+            let note = match mgr.pause("all").await {
+                Ok(m) => m,
+                Err(e) => e.to_string(),
+            };
+            feishu_panel_card(cfg, token, "tasks", "", Some(&note)).await
+        }
+        "resume_all" => {
+            let note = match mgr.resume("all").await {
+                Ok(m) => m,
+                Err(e) => e.to_string(),
+            };
+            feishu_panel_card(cfg, token, "tasks", "", Some(&note)).await
+        }
+        _ => feishu_panel_card(cfg, token, "tasks", "", None).await,
+    }
 }
 
 async fn serve_root(
@@ -2446,134 +3429,301 @@ async fn serve_path(root: &Path, subpath: &str, headers: &HeaderMap, head_only: 
     (StatusCode::NOT_FOUND, "不支持的文件类型").into_response()
 }
 
-async fn render_directory(dir: &Path, rel_segments: &[String]) -> Response {
-    let mut entries = Vec::new();
-    if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
-        while let Ok(Some(entry)) = rd.next_entry().await {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            let Ok(meta) = entry.metadata().await else {
-                continue;
-            };
-            let is_dir = meta.is_dir();
-            let size = if is_dir { 0 } else { meta.len() };
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            entries.push((is_dir, modified, name, size));
-        }
-    }
-    entries.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+async fn render_directory(_dir: &Path, _rel_segments: &[String]) -> Response {
+    Html(DOWNLOADS_HTML).into_response()
+}
 
-    let current_path = if rel_segments.is_empty() {
-        "/".to_owned()
-    } else {
-        format!("/{}/", rel_segments.join("/"))
-    };
-    let href_prefix = if rel_segments.is_empty() {
-        "/downloads".to_owned()
-    } else {
-        let enc: Vec<String> = rel_segments
-            .iter()
-            .map(|s| percent_encode_segment(s))
-            .collect();
-        format!("/downloads/{}", enc.join("/"))
-    };
-
-    let mut rows = String::new();
-    if !rel_segments.is_empty() {
-        let parent_href = if rel_segments.len() == 1 {
-            "/downloads/".to_owned()
-        } else {
-            let parent = rel_segments[..rel_segments.len() - 1]
-                .iter()
-                .map(|s| percent_encode_segment(s))
-                .collect::<Vec<_>>()
-                .join("/");
-            format!("/downloads/{parent}/")
-        };
-        rows.push_str(&format!(
-            "<tr><td><a href=\"{parent_href}\">⬆️ 返回上一级</a></td><td>-</td><td>-</td></tr>"
-        ));
-    }
-
-    for (is_dir, modified, name, size) in &entries {
-        let href = if *is_dir {
-            format!("{href_prefix}/{}/", percent_encode_segment(name))
-        } else {
-            format!("{href_prefix}/{}", percent_encode_segment(name))
-        };
-        let icon = if *is_dir { "📁" } else { "📄" };
-        let size_str = if *is_dir {
-            "目录".to_owned()
-        } else {
-            format_bytes(*size)
-        };
-        let time_str = chrono::DateTime::from_timestamp((*modified as i64) + 8 * 3600, 0)
-            .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
-            .unwrap_or_else(|| "-".into());
-        rows.push_str(&format!(
-            "<tr><td><a href=\"{href}\">{icon} {}</a></td><td>{size_str}</td><td>{time_str}</td></tr>",
-            html_escape(name)
-        ));
-    }
-    if rows.is_empty() {
-        rows.push_str("<tr><td colspan=\"3\" class=\"empty\">目录为空，在飞书发送 /download &lt;链接&gt; 即可下载到此目录</td></tr>");
-    }
-
-    let mount_hint = share_base_url()
-        .map(|u| format!("macOS 挂载：访达 → 前往 → 连接服务器 → {u}/"))
-        .unwrap_or_default();
-    let cinema_link = crate::jellyfin::global_public_url()
-        .map(|u| {
-            let esc = html_escape(&u);
-            format!(" · <a href=\"{esc}\" target=\"_blank\" rel=\"noopener\">🎬 打开家庭影院 (Jellyfin)</a>")
-        })
-        .unwrap_or_default();
-
-    let html = format!(
-        r#"<!doctype html>
+const DOWNLOADS_HTML: &str = r##"<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>李老师共享下载目录 - {path}</title>
+<title>李老师下载中心</title>
 <style>
-  body {{ margin:0; padding:24px; background:#0d1117; color:#e6edf3; font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif; }}
-  .wrap {{ max-width:960px; margin:0 auto; }}
-  h1 {{ font-size:20px; margin:0 0 6px; }}
-  .sub {{ color:#8b949e; font-size:13px; margin-bottom:6px; }}
-  .hint {{ color:#6e7681; font-size:12px; margin-bottom:16px; word-break:break-all; }}
-  table {{ width:100%; border-collapse:collapse; background:#161b22; border:1px solid #30363d; border-radius:8px; overflow:hidden; }}
-  th, td {{ padding:11px 14px; text-align:left; border-bottom:1px solid #21262d; font-size:14px; }}
-  th {{ color:#8b949e; font-weight:600; background:#1c2128; }}
-  a {{ color:#58a6ff; text-decoration:none; word-break:break-all; }}
-  a:hover {{ text-decoration:underline; }}
-  .empty {{ color:#8b949e; text-align:center; padding:32px; }}
+  :root {
+    --bg:#0d1117; --card:#161b22; --card2:#1c2128; --border:#30363d;
+    --text:#e6edf3; --muted:#8b949e; --dim:#6e7681;
+    --blue:#58a6ff; --green:#3fb950; --yellow:#d29922; --red:#f85149;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:20px; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif; }
+  .wrap { max-width:980px; margin:0 auto; }
+  header { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:16px; }
+  h1 { font-size:20px; margin:0 0 4px; display:flex; align-items:center; gap:8px; }
+  .sub { color:var(--muted); font-size:13px; }
+  .sub a { color:var(--blue); text-decoration:none; }
+  .sub a:hover { text-decoration:underline; }
+  .toolbar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .btn { background:var(--card2); color:var(--text); border:1px solid var(--border); padding:6px 12px; border-radius:8px; font-size:13px; cursor:pointer; }
+  .btn:hover { border-color:var(--blue); }
+  .btn-primary { background:#1f6feb; border-color:#1f6feb; color:#fff; }
+  .btn-sm { padding:4px 10px; font-size:12px; border-radius:6px; }
+  .btn-danger:hover { border-color:var(--red); color:var(--red); }
+  .stats { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:16px; }
+  .stat { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:8px 12px; font-size:13px; color:var(--muted); }
+  .stat b { color:var(--text); margin-left:4px; }
+  .section-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:18px 0 10px; flex-wrap:wrap; }
+  .section-head h2 { font-size:15px; margin:0; color:var(--text); }
+  .chips { display:flex; gap:6px; }
+  .chip { background:var(--card); border:1px solid var(--border); color:var(--muted); padding:4px 10px; border-radius:999px; font-size:12px; cursor:pointer; }
+  .chip.active { color:var(--text); border-color:var(--blue); background:rgba(88,166,255,.12); }
+  .task-list { display:flex; flex-direction:column; gap:10px; }
+  .task { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:12px 14px; }
+  .task-top { display:flex; align-items:flex-start; justify-content:space-between; gap:10px; margin-bottom:6px; }
+  .task-name { font-size:14px; font-weight:600; word-break:break-all; line-height:1.4; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; white-space:nowrap; }
+  .st-downloading { background:rgba(88,166,255,.18); color:var(--blue); }
+  .st-queued { background:rgba(210,153,34,.18); color:var(--yellow); }
+  .st-paused { background:rgba(210,153,34,.18); color:var(--yellow); }
+  .st-completed { background:rgba(63,185,80,.18); color:var(--green); }
+  .st-failed { background:rgba(248,81,73,.18); color:var(--red); }
+  .st-cancelled { background:rgba(139,148,158,.18); color:var(--muted); }
+  .bar-bg { height:6px; background:#21262d; border-radius:999px; overflow:hidden; margin:8px 0; }
+  .bar-fill { height:100%; background:var(--blue); border-radius:999px; transition:width .3s ease; }
+  .bar-fill.done { background:var(--green); }
+  .bar-fill.paused { background:var(--yellow); }
+  .bar-fill.failed { background:var(--red); }
+  .task-foot { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; font-size:12px; color:var(--muted); }
+  .task-actions { display:flex; gap:6px; flex-wrap:wrap; }
+  .err { color:var(--red); margin-top:4px; font-size:12px; }
+  .crumb { display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:13px; color:var(--muted); margin-bottom:10px; }
+  .crumb a { color:var(--blue); text-decoration:none; cursor:pointer; }
+  .crumb a:hover { text-decoration:underline; }
+  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--border); border-radius:10px; overflow:hidden; }
+  th, td { padding:10px 14px; text-align:left; border-bottom:1px solid #21262d; font-size:14px; }
+  th { color:var(--muted); font-weight:600; background:var(--card2); font-size:12px; }
+  tr:last-child td { border-bottom:none; }
+  td a { color:var(--blue); text-decoration:none; word-break:break-all; }
+  td a:hover { text-decoration:underline; }
+  .empty { color:var(--muted); text-align:center; padding:28px 16px; font-size:13px; }
+  .hint { color:var(--dim); font-size:12px; margin-top:12px; word-break:break-all; }
+  .toast { position:fixed; bottom:20px; right:20px; background:var(--card2); border:1px solid var(--border); color:var(--text); padding:10px 14px; border-radius:8px; font-size:13px; display:none; z-index:99; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>📦 共享下载目录</h1>
-  <div class="sub">当前路径：{path} · 点击文件即可高速下载/复制（支持断点续传）{cinema_link}</div>
-  <div class="hint">{mount_hint}</div>
+  <header>
+    <div>
+      <h1>📦 李老师下载中心</h1>
+      <div class="sub" id="subLine">实时从服务端同步下载进度与共享文件</div>
+    </div>
+    <div class="toolbar">
+      <span class="sub" id="syncTime">加载中…</span>
+      <button class="btn btn-primary" onclick="refreshAll()">🔄 刷新</button>
+    </div>
+  </header>
+
+  <div class="stats" id="statsBar"></div>
+
+  <div class="section-head">
+    <h2>下载任务</h2>
+    <div class="chips">
+      <button class="chip active" data-f="all" onclick="setFilter('all')">全部</button>
+      <button class="chip" data-f="active" onclick="setFilter('active')">进行中</button>
+      <button class="chip" data-f="done" onclick="setFilter('done')">已结束</button>
+    </div>
+  </div>
+  <div class="task-list" id="taskList"><div class="task empty">正在从服务端获取下载任务…</div></div>
+
+  <div class="section-head">
+    <h2>共享文件</h2>
+  </div>
+  <div class="crumb" id="crumb"></div>
   <table>
-    <thead><tr><th>名称</th><th>大小</th><th>修改时间</th></tr></thead>
-    <tbody>{rows}</tbody>
+    <thead><tr><th>名称</th><th style="width:110px">大小</th><th style="width:150px">修改时间</th></tr></thead>
+    <tbody id="fileRows"><tr><td colspan="3" class="empty">正在加载文件列表…</td></tr></tbody>
   </table>
+  <div class="hint" id="mountHint"></div>
 </div>
-</body>
-</html>"#,
-        path = html_escape(&current_path),
-        mount_hint = html_escape(&mount_hint),
-    );
-    Html(html).into_response()
+<div class="toast" id="toast"></div>
+<script>
+let taskData = null;
+let taskFilter = 'all';
+let currentDir = pathFromLocation();
+let pollTimer = null;
+
+function pathFromLocation() {
+  const p = decodeURIComponent(window.location.pathname || '');
+  const stripped = p.replace(/^\/downloads\/?/, '').replace(/\/+$/, '');
+  return stripped;
 }
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.style.display = 'none'; }, 3000);
+}
+
+function setFilter(f) {
+  taskFilter = f;
+  document.querySelectorAll('.chip').forEach(c => c.classList.toggle('active', c.dataset.f === f));
+  renderTasks();
+}
+
+function renderTasks() {
+  const statsEl = document.getElementById('statsBar');
+  const listEl = document.getElementById('taskList');
+  if (!taskData) return;
+
+  statsEl.innerHTML =
+    `<div class="stat">进行中<b>${taskData.active_count}</b></div>` +
+    `<div class="stat">已暂停<b>${taskData.paused_count}</b></div>` +
+    `<div class="stat">总速度<b>${esc(taskData.total_speed_text)}</b></div>` +
+    `<div class="stat">已完成<b>${taskData.completed_count}</b></div>`;
+
+  let sub = '实时从服务端同步下载进度与共享文件';
+  if (taskData.cinema_url) {
+    sub += ` · <a href="${esc(taskData.cinema_url)}" target="_blank" rel="noopener">🎬 打开家庭影院 (Jellyfin)</a>`;
+  }
+  document.getElementById('subLine').innerHTML = sub;
+  document.getElementById('mountHint').textContent = taskData.mount_url
+    ? `macOS 挂载：访达 → 前往 → 连接服务器 → ${taskData.mount_url}`
+    : '';
+
+  const all = taskData.tasks || [];
+  const shown = all.filter(t => {
+    const terminal = ['completed', 'failed', 'cancelled'].includes(t.status);
+    if (taskFilter === 'active') return !terminal;
+    if (taskFilter === 'done') return terminal;
+    return true;
+  });
+
+  if (!shown.length) {
+    listEl.innerHTML = '<div class="task empty">暂无下载任务</div>';
+    return;
+  }
+
+  listEl.innerHTML = shown.map(t => {
+    const barCls = t.status === 'completed' ? 'done' : (t.status === 'paused' ? 'paused' : (t.status === 'failed' ? 'failed' : ''));
+    const showBar = ['downloading', 'paused', 'queued', 'completed'].includes(t.status);
+    let meta = `<span>${esc(t.id)}</span>`;
+    if (t.status === 'downloading') {
+      meta += ` · <span>${esc(t.progress_text)}</span> · <span>速度 ${esc(t.speed_text)}</span>`;
+    } else if (t.status === 'paused') {
+      meta += ` · <span>已下 ${esc(t.progress_text)}</span>`;
+    } else if (t.status === 'completed') {
+      if (t.file_size_text) meta += ` · <span>${esc(t.file_size_text)}</span>`;
+      meta += ` · <span>耗时 ${esc(t.elapsed_text)}</span>`;
+    }
+    let actions = '';
+    if (t.can_pause) actions += `<button class="btn btn-sm" onclick="doAction('${esc(t.id)}','pause')">⏸ 暂停</button>`;
+    if (t.can_resume) actions += `<button class="btn btn-sm" onclick="doAction('${esc(t.id)}','resume')">▶️ 继续</button>`;
+    if (t.can_cancel) actions += `<button class="btn btn-sm btn-danger" onclick="doAction('${esc(t.id)}','cancel')">取消</button>`;
+    if (t.download_url) actions += `<a class="btn btn-sm" href="${esc(t.download_url)}">⬇️ 下载</a>`;
+    const errHtml = t.error ? `<div class="err">错误：${esc(t.error)}</div>` : '';
+    return `<div class="task">
+      <div class="task-top">
+        <div class="task-name">${esc(t.name)}</div>
+        <span class="badge st-${esc(t.status)}">${esc(t.status_label)}</span>
+      </div>
+      ${showBar ? `<div class="bar-bg"><div class="bar-fill ${barCls}" style="width:${t.percent}%"></div></div>` : ''}
+      <div class="task-foot">
+        <div>${meta}</div>
+        <div class="task-actions">${actions}</div>
+      </div>
+      ${errHtml}
+    </div>`;
+  }).join('');
+}
+
+async function doAction(id, action) {
+  try {
+    const r = await fetch(`/api/downloads/tasks/${encodeURIComponent(id)}/${action}`, { method: 'POST' });
+    const data = await r.json();
+    showToast(data.message || (data.ok ? '操作成功' : '操作失败'));
+    await loadTasks();
+  } catch (e) {
+    showToast('请求失败：' + e.message);
+  }
+}
+
+async function loadTasks() {
+  try {
+    const r = await fetch('/api/downloads/tasks', { cache: 'no-store' });
+    taskData = await r.json();
+    renderTasks();
+    document.getElementById('syncTime').textContent = '已同步 ' + new Date().toLocaleTimeString();
+  } catch (e) {
+    document.getElementById('syncTime').textContent = '同步失败';
+  }
+  schedulePoll();
+}
+
+async function loadFiles(dir, pushUrl) {
+  currentDir = dir || '';
+  if (pushUrl) {
+    const nextUrl = currentDir
+      ? '/downloads/' + currentDir.split('/').map(encodeURIComponent).join('/') + '/'
+      : '/downloads/';
+    history.pushState({ dir: currentDir }, '', nextUrl);
+  }
+  const tbody = document.getElementById('fileRows');
+  try {
+    const r = await fetch('/api/downloads/files?path=' + encodeURIComponent(currentDir), { cache: 'no-store' });
+    const data = await r.json();
+    if (!data.ok) {
+      tbody.innerHTML = `<tr><td colspan="3" class="empty">${esc(data.message || '加载失败')}</td></tr>`;
+      return;
+    }
+    const segs = data.segments || [];
+    let crumbHtml = `<a onclick="loadFiles('', true)">根目录</a>`;
+    let acc = '';
+    segs.forEach(s => {
+      acc = acc ? (acc + '/' + s) : s;
+      const target = acc;
+      crumbHtml += ` / <a onclick="loadFiles('${esc(target)}', true)">${esc(s)}</a>`;
+    });
+    document.getElementById('crumb').innerHTML = crumbHtml;
+
+    let rows = '';
+    if (data.parent_path !== null && data.parent_path !== undefined) {
+      rows += `<tr><td><a href="#" onclick="event.preventDefault();loadFiles('${esc(data.parent_path)}', true)">⬆️ 返回上一级</a></td><td>-</td><td>-</td></tr>`;
+    }
+    for (const e of (data.entries || [])) {
+      if (e.is_dir) {
+        rows += `<tr><td><a href="${esc(e.href)}" onclick="event.preventDefault();loadFiles('${esc(e.path)}', true)">📁 ${esc(e.name)}</a></td><td>目录</td><td>${esc(e.modified_text)}</td></tr>`;
+      } else {
+        rows += `<tr><td><a href="${esc(e.href)}">📄 ${esc(e.name)}</a></td><td>${esc(e.size_text)}</td><td>${esc(e.modified_text)}</td></tr>`;
+      }
+    }
+    if (!rows) {
+      rows = '<tr><td colspan="3" class="empty">目录为空，在飞书发送 /download &lt;链接&gt; 或 .torrent 种子即可下载到此目录</td></tr>';
+    }
+    tbody.innerHTML = rows;
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="3" class="empty">加载文件列表失败：${esc(e.message)}</td></tr>`;
+  }
+}
+
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  if (document.hidden) return;
+  const interval = (taskData && taskData.active_count > 0) ? 2500 : 10000;
+  pollTimer = setTimeout(loadTasks, interval);
+}
+
+function refreshAll() {
+  loadTasks();
+  loadFiles(currentDir, false);
+}
+
+window.addEventListener('popstate', () => {
+  loadFiles(pathFromLocation(), false);
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refreshAll();
+});
+
+refreshAll();
+</script>
+</body>
+</html>"##;
 
 fn webdav_options() -> Response {
     let mut resp = StatusCode::OK.into_response();
@@ -3056,6 +4206,7 @@ mod tests {
             notify_route: None,
             torrent_name: String::new(),
             torrent_path: String::new(),
+            display_name: String::new(),
         };
         mgr.inner.lock().unwrap().tasks.insert(id.clone(), task);
         mgr.inner.lock().unwrap().done_txs.insert(id.clone(), tx);
@@ -3355,6 +4506,7 @@ mod tests {
             notify_route: None,
             torrent_name: String::new(),
             torrent_path: String::new(),
+            display_name: String::new(),
         };
         mgr.inner.lock().unwrap().tasks.insert(t.id.clone(), t);
         assert_eq!(mgr.resolve_id("dl-abcd")?, "dl-abcd1234");
@@ -3414,8 +4566,13 @@ mod tests {
             notify_route: None,
             torrent_name: "demo.torrent".into(),
             torrent_path: String::new(),
+            display_name: "demo.mkv".into(),
         };
         assert!(t.detail().contains("速度 0 B/s（当前无速度）"));
+        assert!(t.detail().contains("文件：demo.mkv"));
+        assert!(!t.detail().contains("demo.torrent"));
+        assert!(t.summary_line().contains("demo.mkv"));
+        assert!(!t.summary_line().contains("demo.torrent"));
         assert!(t.summary_line().contains("速度 0 B/s（当前无速度）"));
         t.progress.clear();
         assert!(t.summary_line().contains("95.0%"));
@@ -3446,7 +4603,31 @@ mod tests {
             .await?
             .text()
             .await?;
-        assert!(listing.contains("movies"));
+        assert!(listing.contains("/api/downloads/tasks"));
+        assert!(listing.contains("/api/downloads/files"));
+
+        let files_api: Value = client
+            .get(format!("http://{addr}/api/downloads/files"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(files_api["ok"], true);
+        assert!(
+            files_api["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == "movies")
+        );
+
+        let tasks_api: Value = client
+            .get(format!("http://{addr}/api/downloads/tasks"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert!(tasks_api["tasks"].is_array());
 
         let partial = client
             .get(format!(
@@ -3531,6 +4712,81 @@ mod tests {
             }
         );
         assert!(parse_command_for(key, "9").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn filename_resolution_prefers_real_file_over_torrent_and_magnet() {
+        assert_eq!(
+            extract_torrent_display_name(&sample_torrent_bytes()).as_deref(),
+            Some("demo.txt")
+        );
+        let magnet_task = DownloadTask {
+            id: "dl-mag1".into(),
+            url: "magnet:?xt=urn:btih:74c36821bf9766649ea51d082ed330b99047f5b6&dn=Inception.2010.1080p.mkv".into(),
+            target_dir: PathBuf::from("/tmp/dl"),
+            requested_name: None,
+            saved_path: None,
+            file_size: None,
+            status: TaskStatus::Downloading,
+            progress: String::new(),
+            proxy_label: "Clash".into(),
+            connections: 16,
+            created_at: 100,
+            finished_at: None,
+            error: None,
+            gid: None,
+            downloaded: 0,
+            total_size: 0,
+            speed: 0,
+            proxy_mode: ProxyMode::Auto,
+            notify_on_finish: false,
+            notified: false,
+            notify_route: None,
+            torrent_name: String::new(),
+            torrent_path: String::new(),
+            display_name: String::new(),
+        };
+        assert_eq!(magnet_task.display_title(), "Inception.2010.1080p.mkv");
+        assert!(!magnet_task.detail().contains("magnet:?"));
+
+        let mut torrent_task = magnet_task.clone();
+        torrent_task.url = "torrent:random_hash_123.torrent".into();
+        torrent_task.torrent_name = "random_hash_123.torrent".into();
+        torrent_task.display_name = "Real.Movie.2026.mp4".into();
+        assert_eq!(torrent_task.display_title(), "Real.Movie.2026.mp4");
+        assert!(
+            !torrent_task
+                .summary_line()
+                .contains("random_hash_123.torrent")
+        );
+
+        torrent_task.saved_path = Some(PathBuf::from("/tmp/dl/Real.Movie.2026.1080p.mkv"));
+        assert_eq!(torrent_task.display_title(), "Real.Movie.2026.1080p.mkv");
+    }
+
+    #[tokio::test]
+    async fn feishu_panel_card_renders_tasks_and_files_views() -> Result<()> {
+        let mut cfg = Config::fixture();
+        let dir = std::env::temp_dir().join(format!("mr-li-card-test-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(dir.join("movies")).await?;
+        tokio::fs::write(dir.join("movies/demo.mp4"), b"hello").await?;
+        cfg.download_dir = dir.clone();
+
+        let tasks_card = feishu_panel_card(&cfg, "tok123", "tasks", "", None).await?;
+        assert_eq!(tasks_card["schema"], "2.0");
+        assert!(tasks_card.to_string().contains("刷新进度"));
+        assert!(tasks_card.to_string().contains("download_panel"));
+
+        let files_card = feishu_panel_card(&cfg, "tok123", "files", "", None).await?;
+        assert!(files_card.to_string().contains("movies"));
+        assert!(files_card.to_string().contains("下载任务"));
+
+        let sub_card = feishu_panel_card(&cfg, "tok123", "files", "movies", None).await?;
+        assert!(sub_card.to_string().contains("demo.mp4"));
+        assert!(sub_card.to_string().contains("上一级"));
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

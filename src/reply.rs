@@ -44,6 +44,7 @@ pub struct Reply {
 pub enum Layout {
     #[default]
     Text,
+    Markdown,
     Card,
     Post,
 }
@@ -222,8 +223,8 @@ impl Reply {
             "交互组件必须使用card布局"
         );
         ensure!(
-            self.layout != Layout::Text || self.blocks.is_empty(),
-            "text布局不能包含展示块"
+            !matches!(self.layout, Layout::Text | Layout::Markdown) || self.blocks.is_empty(),
+            "text/markdown布局不能包含展示块"
         );
         let action_groups =
             if self.actions.len() > 3 && self.actions.iter().any(|a| !a.url.is_empty()) {
@@ -489,8 +490,18 @@ pub fn render(r: &Reply, store: &Store, key: &str, token: &str) -> Result<Output
                 });
             }
         }
+        Layout::Markdown => {
+            for (i, part) in crate::bridge::chunks(&r.text).into_iter().enumerate() {
+                let title = if i == 0 { r.title.as_str() } else { "" };
+                packets.push(Packet {
+                    kind: "post".into(),
+                    content: json!({"zh_cn":{"title":title,"content":[[{"tag":"md","text":part}]]}}),
+                    token: String::new(),
+                });
+            }
+        }
         Layout::Post => {
-            let mut rows = vec![json!([{"tag":"text","text":r.text}])];
+            let mut rows = vec![json!([{"tag":"md","text":r.text}])];
             for block in &r.blocks {
                 match block {
                     Block::Image { task_id, caption } => {
@@ -499,7 +510,7 @@ pub fn render(r: &Reply, store: &Store, key: &str, token: &str) -> Result<Output
                         }
                         rows.push(json!([{"tag":"img","image_key":image_key(store,key,task_id)?}]));
                     }
-                    Block::Markdown { text: s } => rows.push(json!([{"tag":"text","text":s}])),
+                    Block::Markdown { text: s } => rows.push(json!([{"tag":"md","text":s}])),
                     Block::Fields { items } => {
                         for item in items {
                             rows.push(json!([{"tag":"text","text":format!("{}：{}",item.label,item.value)}]));
@@ -623,9 +634,99 @@ pub fn render(r: &Reply, store: &Store, key: &str, token: &str) -> Result<Output
     })
 }
 
+fn has_paired_marker(s: &str, marker: &str) -> bool {
+    let mut rest = s;
+    while let Some(start) = rest.find(marker) {
+        let after = &rest[start + marker.len()..];
+        if let Some(end) = after.find(marker) {
+            let inner = &after[..end];
+            if !inner.trim().is_empty() && !inner.contains('\n') {
+                return true;
+            }
+            rest = &after[end + marker.len()..];
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn has_markdown_link(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        if let Some(mid) = after.find("](") {
+            let label = &after[..mid];
+            let url_part = &after[mid + 2..];
+            if let Some(close) = url_part.find(')') {
+                let target = &url_part[..close];
+                if !label.trim().is_empty()
+                    && !label.contains('\n')
+                    && (target.starts_with("http://") || target.starts_with("https://"))
+                {
+                    return true;
+                }
+            }
+            rest = &after[mid + 2..];
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+pub fn contains_markdown(s: &str) -> bool {
+    if s.contains("```")
+        || has_paired_marker(s, "`")
+        || has_paired_marker(s, "**")
+        || has_markdown_link(s)
+    {
+        return true;
+    }
+    for line in s.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("# ")
+            || trimmed.starts_with("## ")
+            || trimmed.starts_with("### ")
+            || trimmed.starts_with("#### ")
+            || trimmed.starts_with("- ")
+            || trimmed.starts_with("* ")
+            || trimmed.starts_with("> ")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn finish(store: &Store, j: &Job, raw: &str) -> Result<()> {
     match parse(raw) {
-        None => store.finish(&j.id, raw),
+        None => {
+            if !crate::wechat::is_wechat(j)
+                && !crate::voice::is_job(j)
+                && contains_markdown(raw)
+                && let Ok(out) = render(
+                    &Reply {
+                        feishu_reply: 1,
+                        text: raw.to_owned(),
+                        layout: Layout::Markdown,
+                        title: String::new(),
+                        tone: Tone::Neutral,
+                        blocks: Vec::new(),
+                        actions: Vec::new(),
+                        select: None,
+                        form: None,
+                        media: Vec::new(),
+                    },
+                    store,
+                    &j.key,
+                    "",
+                )
+            {
+                return store.finish_output(&j.id, "rich_reply", &serde_json::to_value(out)?);
+            }
+            store.finish(&j.id, raw)
+        }
         Some(result) => {
             let rendered: Result<Output> = (|| {
                 let r = result?;
@@ -747,7 +848,8 @@ pub fn parse_action(v: &Value, cfg: &Config, store: &Store) -> Result<Option<Job
     let event = &v["event"];
     let a = &event["action"];
     let pagination = a["value"]["action"] == "ha_inventory_page";
-    let explicit = pagination || a["value"]["action"] == "reply_action";
+    let download_panel = a["value"]["action"] == "download_panel";
+    let explicit = pagination || download_panel || a["value"]["action"] == "reply_action";
     let form_submit = !explicit && a["tag"] == "button" && a["form_value"].is_object();
     if !explicit && !form_submit {
         return Ok(None);
@@ -802,6 +904,45 @@ pub fn parse_action(v: &Value, cfg: &Config, store: &Store) -> Result<Option<Job
             key: card.origin_key,
             message_id: message.into(),
             text: format!("/_ha_page {} {page}", card.token),
+            result: String::new(),
+            sent: 0,
+        }));
+    }
+    if download_panel {
+        ensure!(a["tag"] == "button", "下载面板操作无效");
+        ensure!(card.spec["download_panel"] == true, "下载卡片已失效");
+        let op = a["value"]["op"].as_str().context("缺少操作类型")?;
+        ensure!(
+            matches!(
+                op,
+                "refresh" | "tasks" | "files" | "pause" | "resume" | "pause_all" | "resume_all"
+            ),
+            "不支持的下载面板操作"
+        );
+        let arg = if op == "files" {
+            a["value"]["dir"].as_str().unwrap_or("")
+        } else {
+            a["value"]["task_id"].as_str().unwrap_or("")
+        };
+        ensure!(
+            arg.len() <= 240 && !arg.chars().any(char::is_control),
+            "下载面板参数无效"
+        );
+        let event_id = v["header"]["event_id"]
+            .as_str()
+            .context("回调事件缺少标识")?;
+        text(event_id, 1, 200)?;
+        let uuid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, event_id.as_bytes());
+        let cmd_text = if arg.is_empty() {
+            format!("/_dl_panel {} {op}", card.token)
+        } else {
+            format!("/_dl_panel {} {op} {arg}", card.token)
+        };
+        return Ok(Some(Job {
+            id: format!("card:download-panel:{uuid}"),
+            key: card.origin_key,
+            message_id: message.into(),
+            text: cmd_text,
             result: String::new(),
             sent: 0,
         }));
@@ -1333,6 +1474,91 @@ mod tests {
             assert!(parse_action(&event("token"), &cfg, &store).is_err());
         }
         std::fs::remove_file(&path)?;
+        Ok(())
+    }
+    #[test]
+    fn download_panel_callback_parses_and_validates_op() -> Result<()> {
+        let cfg = Config::fixture();
+        let store = Store::open(std::path::Path::new(":memory:"))?;
+        let key = serde_json::to_string(&[
+            cfg.workspace.to_string_lossy().as_ref(),
+            "ou_owner",
+            "oc_chat",
+            "",
+        ])?;
+        store.save_reply_card("dl-tok", &key, &json!({"download_panel": true}))?;
+        store.attach_reply_card("dl-tok", "om_dl_card")?;
+        let ev = json!({
+            "header": {"event_type": "card.action.trigger", "event_id": "evt_dl_1"},
+            "event": {
+                "operator": {"open_id": "ou_owner"},
+                "context": {"open_chat_id": "oc_chat", "open_message_id": "om_dl_card"},
+                "action": {
+                    "tag": "button",
+                    "value": {"action": "download_panel", "token": "dl-tok", "op": "files", "dir": "movies"}
+                }
+            }
+        });
+        let job = parse_action(&ev, &cfg, &store)?.unwrap();
+        assert!(job.id.starts_with("card:download-panel:"));
+        assert_eq!(job.text, "/_dl_panel dl-tok files movies");
+
+        let bad_ev = json!({
+            "header": {"event_type": "card.action.trigger", "event_id": "evt_dl_2"},
+            "event": {
+                "operator": {"open_id": "ou_owner"},
+                "context": {"open_chat_id": "oc_chat", "open_message_id": "om_dl_card"},
+                "action": {
+                    "tag": "button",
+                    "value": {"action": "download_panel", "token": "dl-tok", "op": "delete_all"}
+                }
+            }
+        });
+        assert!(parse_action(&bad_ev, &cfg, &store).is_err());
+        Ok(())
+    }
+    #[test]
+    fn markdown_layout_and_auto_alignment_render_feishu_post_md() -> Result<()> {
+        let cfg = Config::fixture();
+        let store = Store::open(std::path::Path::new(":memory:"))?;
+        let j = job(&cfg);
+        store.insert(&j)?;
+
+        let explicit = json!({
+            "feishu_reply": 1,
+            "layout": "markdown",
+            "title": "磁力链接",
+            "text": "- 完整格式\n  `magnet:?xt=urn:btih:abc`"
+        });
+        finish(&store, &j, &explicit.to_string())?;
+        assert_eq!(store.output_kind(&j.id)?, "rich_reply");
+        let saved: Output = serde_json::from_str(&store.jobs("replying")?.remove(0).result)?;
+        assert_eq!(saved.packets[0].kind, "post");
+        assert_eq!(saved.packets[0].content["zh_cn"]["title"], "磁力链接");
+        assert_eq!(
+            saved.packets[0].content["zh_cn"]["content"][0][0]["tag"],
+            "md"
+        );
+
+        let mut j2 = job(&cfg);
+        j2.id = "j2".into();
+        store.insert(&j2)?;
+        finish(
+            &store,
+            &j2,
+            "好的：\n\n- 完整格式\n  `magnet:?xt=urn:btih:abc`",
+        )?;
+        assert_eq!(store.output_kind(&j2.id)?, "rich_reply");
+
+        let mut j3 = job(&cfg);
+        j3.id = "j3".into();
+        store.insert(&j3)?;
+        finish(&store, &j3, "好的，马上帮你安排。")?;
+        assert_eq!(store.output_kind(&j3.id)?, "text");
+
+        assert!(contains_markdown("看这个 [链接](https://example.com)"));
+        assert!(contains_markdown("重点是 **这个**"));
+        assert!(!contains_markdown("普通句子，没有特殊语法。"));
         Ok(())
     }
 }

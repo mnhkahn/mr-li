@@ -52,7 +52,7 @@ fn post_text(content: &Value) -> String {
     for row in content["zh_cn"]["content"].as_array().into_iter().flatten() {
         let mut line = String::new();
         for tag in row.as_array().into_iter().flatten() {
-            if tag["tag"] == "text"
+            if matches!(tag["tag"].as_str(), Some("text" | "md"))
                 && let Some(t) = tag["text"].as_str()
             {
                 line.push_str(t);
@@ -272,7 +272,7 @@ impl Bridge {
     }
     pub async fn recover(&self) -> Result<()> {
         for j in self.store.jobs("running")? {
-            if j.id.starts_with("card:ha-inventory:") {
+            if j.id.starts_with("card:ha-inventory:") || j.id.starts_with("card:download-panel:") {
                 self.store.status(&j.id, "queued")?;
                 continue;
             }
@@ -1280,6 +1280,35 @@ impl Bridge {
             let output = inventory.render(&self.store, &j.key, token, page)?;
             self.store
                 .finish_output(&j.id, "ha_page_update", &output.packets[0].content)?;
+        } else if cmd == "/download"
+            && !crate::wechat::is_wechat(j)
+            && !crate::voice::is_job(j)
+            && matches!(args.trim(), "list" | "ls" | "status" | "ps")
+        {
+            let token = uuid::Uuid::new_v4().simple().to_string();
+            let output = crate::download::feishu_panel_output(&self.cfg, &token).await?;
+            self.store
+                .save_reply_card(&token, &j.key, &json!({"download_panel": true}))?;
+            self.store
+                .finish_output(&j.id, "rich_reply", &serde_json::to_value(output)?)?;
+        } else if cmd == "/_dl_panel" {
+            ensure!(
+                j.id.starts_with("card:download-panel:"),
+                "请使用下载中心卡片中的按钮"
+            );
+            let token = words.next().context("下载卡片缺少标识")?;
+            let op = words.next().context("缺少操作类型")?;
+            let rest = j.text.splitn(4, ' ').nth(3).unwrap_or("").trim();
+            let Some(card) = self.store.reply_card(token, "")? else {
+                return self.store.status(&j.id, "done");
+            };
+            ensure!(
+                card.origin_key == j.key && card.message_id == j.message_id,
+                "下载卡片不属于当前聊天"
+            );
+            let updated = crate::download::feishu_panel_action(&self.cfg, token, op, rest).await?;
+            self.store
+                .finish_output(&j.id, "download_panel_update", &updated)?;
         } else if cmd == "/_reply_cancel" {
             ensure!(j.id.starts_with("reply-action:"), "请使用卡片取消按钮");
             if let Err(e) = crate::reply::acknowledge(self, j).await {
@@ -2118,6 +2147,14 @@ impl Bridge {
                         self.store.retry_delivery(&j.id)?;
                         return Err(error);
                     }
+                }
+                return self.store.status(&j.id, "done");
+            }
+            if kind == "download_panel_update" {
+                let card: Value = serde_json::from_str(&j.result)?;
+                if let Err(error) = self.feishu.update_card(&j.message_id, &card).await {
+                    self.store.retry_delivery(&j.id)?;
+                    return Err(error);
                 }
                 return self.store.status(&j.id, "done");
             }

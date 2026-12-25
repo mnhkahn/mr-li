@@ -122,7 +122,9 @@ impl Aria2Rpc {
                     "errorMessage",
                     "dir",
                     "files",
-                    "infoHash"
+                    "infoHash",
+                    "followedBy",
+                    "following"
                 ]
             ]),
         )

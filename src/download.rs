@@ -799,6 +799,11 @@ impl DownloadManager {
                 (t.clone(), t.gid.clone())
             };
             if let (Some(client), Some(gid)) = (&rpc, gid) {
+                if let Ok(st) = client.tell_status(&gid).await {
+                    for child in followed_gids(&st) {
+                        let _ = client.pause(&child).await;
+                    }
+                }
                 let _ = client.pause(&gid).await;
             }
             if let Err(e) = db_upsert(&self.db.lock().unwrap(), &snapshot) {
@@ -946,6 +951,12 @@ impl DownloadManager {
             && let Some(client) = self.existing_rpc().await
         {
             for gid in &to_remove {
+                if let Ok(st) = client.tell_status(gid).await {
+                    for child in followed_gids(&st) {
+                        let _ = client.remove(&child).await;
+                        let _ = client.remove_result(&child).await;
+                    }
+                }
                 let _ = client.remove(gid).await;
                 let _ = client.remove_result(gid).await;
             }
@@ -1219,6 +1230,20 @@ impl DownloadManager {
                 }
             };
 
+            let next_gids = followed_gids(&st);
+            if !next_gids.is_empty() {
+                let next_gid = next_gids[next_gids.len() - 1].clone();
+                if cur.status == TaskStatus::Paused {
+                    let _ = client.pause(&next_gid).await;
+                }
+                if let Some(updated) = self.update_active(&cur.id, |t| {
+                    t.gid = Some(next_gid);
+                }) {
+                    to_save.push(updated);
+                }
+                continue;
+            }
+
             let aria_status = st["status"].as_str().unwrap_or("");
             let total = st["totalLength"]
                 .as_str()
@@ -1356,6 +1381,19 @@ impl DownloadManager {
 
         Ok(())
     }
+}
+
+fn followed_gids(st: &Value) -> Vec<String> {
+    st["followedBy"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn resolve_saved_path(st: &Value, cur: &DownloadTask) -> PathBuf {
@@ -2890,6 +2928,171 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(400)).await;
         let _ = std::fs::remove_dir_all(&root);
         res
+    }
+
+    #[tokio::test]
+    async fn magnet_metadata_follows_child_gid_before_completing() -> Result<()> {
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+        #[derive(Default)]
+        struct MockState {
+            meta_done: bool,
+            child_done: bool,
+        }
+
+        let state = StdArc::new(StdMutex::new(MockState::default()));
+        let closure_state = state.clone();
+        let app = axum::Router::new().route(
+            "/jsonrpc",
+            axum::routing::post(move |body: axum::Json<Value>| {
+                let body = body.0;
+                let method = body["method"].as_str().unwrap_or("").to_owned();
+                let params = body["params"].clone();
+                let st = closure_state.clone();
+                async move {
+                    let result = match method.as_str() {
+                        "aria2.getVersion" => json!("1.37.0"),
+                        "aria2.tellStatus" => {
+                            let gid = params[1].as_str().unwrap_or("");
+                            let s = st.lock().unwrap();
+                            if gid == "meta-gid" {
+                                if s.meta_done {
+                                    json!({
+                                        "gid": "meta-gid",
+                                        "status": "complete",
+                                        "totalLength": "8128",
+                                        "completedLength": "8128",
+                                        "infoHash": "74c36821bf9766649ea51d082ed330b99047f5b6",
+                                        "followedBy": ["child-gid"]
+                                    })
+                                } else {
+                                    json!({
+                                        "gid": "meta-gid",
+                                        "status": "active",
+                                        "totalLength": "8128",
+                                        "completedLength": "0",
+                                        "infoHash": "74c36821bf9766649ea51d082ed330b99047f5b6"
+                                    })
+                                }
+                            } else if gid == "child-gid" {
+                                if s.child_done {
+                                    json!({
+                                        "gid": "child-gid",
+                                        "status": "active",
+                                        "totalLength": "3354917144",
+                                        "completedLength": "3354917144",
+                                        "downloadSpeed": "0",
+                                        "infoHash": "74c36821bf9766649ea51d082ed330b99047f5b6",
+                                        "following": "meta-gid",
+                                        "files": [{"path": "/tmp/movie.mkv"}]
+                                    })
+                                } else {
+                                    json!({
+                                        "gid": "child-gid",
+                                        "status": "active",
+                                        "totalLength": "3354917144",
+                                        "completedLength": "12451840",
+                                        "downloadSpeed": "14834",
+                                        "infoHash": "74c36821bf9766649ea51d082ed330b99047f5b6",
+                                        "following": "meta-gid",
+                                        "files": [{"path": "/tmp/movie.mkv"}]
+                                    })
+                                }
+                            } else {
+                                json!({})
+                            }
+                        }
+                        _ => json!("OK"),
+                    };
+                    axum::Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let rpc_port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "mr-li-magnet-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data_dir = root.join("data");
+        tokio::fs::create_dir_all(&data_dir).await?;
+        rpc::load_or_create_secret(&data_dir)?;
+
+        let mgr = DownloadManager::with_options(
+            2,
+            "aria2c".into(),
+            data_dir.clone(),
+            Some(data_dir.join("downloads.db")),
+            rpc_port,
+            String::new(),
+        );
+        let id = "dl-magnet01".to_owned();
+        let (tx, done_rx) = watch::channel(false);
+        let task = DownloadTask {
+            id: id.clone(),
+            url: "magnet:?xt=urn:btih:74c36821bf9766649ea51d082ed330b99047f5b6".into(),
+            target_dir: root.join("downloads"),
+            requested_name: None,
+            saved_path: None,
+            file_size: None,
+            status: TaskStatus::Queued,
+            progress: String::new(),
+            proxy_label: String::new(),
+            connections: 16,
+            created_at: now_ts(),
+            finished_at: None,
+            error: None,
+            gid: Some("meta-gid".into()),
+            downloaded: 0,
+            total_size: 0,
+            speed: 0,
+            proxy_mode: ProxyMode::Off,
+            notify_on_finish: false,
+            notified: false,
+            notify_route: None,
+            torrent_name: String::new(),
+            torrent_path: String::new(),
+        };
+        mgr.inner.lock().unwrap().tasks.insert(id.clone(), task);
+        mgr.inner.lock().unwrap().done_txs.insert(id.clone(), tx);
+
+        mgr.reconcile_once().await?;
+        let t = mgr.get(&id).unwrap();
+        assert_eq!(t.gid.as_deref(), Some("meta-gid"));
+        assert!(!*done_rx.borrow());
+
+        state.lock().unwrap().meta_done = true;
+        mgr.reconcile_once().await?;
+        let t = mgr.get(&id).unwrap();
+        assert_ne!(
+            t.status,
+            TaskStatus::Completed,
+            "元数据完成不能标记整部电影完成"
+        );
+        assert_eq!(t.gid.as_deref(), Some("child-gid"));
+        assert!(!*done_rx.borrow());
+
+        mgr.reconcile_once().await?;
+        let t = mgr.get(&id).unwrap();
+        assert_eq!(t.status, TaskStatus::Downloading);
+        assert_eq!(t.downloaded, 12_451_840);
+        assert_eq!(t.total_size, 3_354_917_144);
+        assert_eq!(t.speed, 14_834);
+        assert!(!*done_rx.borrow());
+
+        state.lock().unwrap().child_done = true;
+        mgr.reconcile_once().await?;
+        let t = mgr.get(&id).unwrap();
+        assert_eq!(t.status, TaskStatus::Completed);
+        assert!(*done_rx.borrow());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]

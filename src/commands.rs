@@ -11,7 +11,6 @@ pub const HA_DEVICES_USAGE: &str = "/ha devices [筛选]";
 pub fn title(command: &str) -> &'static str {
     match command.split_whitespace().next().unwrap_or("") {
         "/status" => "会话状态",
-        "/plugins" => "插件状态",
         "/hub" => "CLI Hub",
         "/tablet" | "/channel" => "作业平板连接",
         "/proxy" => "网络代理",

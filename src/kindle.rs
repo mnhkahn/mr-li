@@ -28,10 +28,15 @@ use std::{
 };
 
 const WEATHER_URL: &str = "https://api.open-meteo.com/v1/forecast";
+const SLOGAN_URL: &str = "https://www.cyeam.com/api/slogan";
+const CALENDAR_URL: &str = "https://www.cyeam.com/api/calendar/dates";
 const BING_HP_URL: &str = "https://cn.bing.com/HPImageArchive.aspx?format=js&idx=0&n=1&mkt=zh-CN";
 const KINDLE_WALLPAPER_W: u32 = 1072;
 const KINDLE_WALLPAPER_H: u32 = 1448;
 const BING_CHECK_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const DEFAULT_CITY: &str = "北京";
+const DEFAULT_LAT: &str = "39.9042";
+const DEFAULT_LON: &str = "116.4074";
 const WEATHER_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const SLOGAN_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const CALENDAR_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -175,44 +180,27 @@ pub struct KindleState {
     wallpapers_dir: PathBuf,
     bing_cache: tokio::sync::Mutex<Option<(Instant, String)>>,
     city: String,
-    lat: Option<String>,
-    lon: Option<String>,
-    slogan_url: Option<String>,
-    calendar_url: Option<String>,
-    custom_title: Option<String>,
+    lat: String,
+    lon: String,
     version: AtomicU64,
     change_notify: tokio::sync::Notify,
     content_cache: Mutex<Option<String>>,
 }
 
 impl KindleState {
-    #[allow(dead_code)]
     pub fn new(ha: Option<home_assistant::Settings>) -> Self {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        Self::new_with_profile(ha, crate::profile::Profile::load(&cwd))
-    }
-
-    pub fn new_with_profile(
-        ha: Option<home_assistant::Settings>,
-        profile: crate::profile::Profile,
-    ) -> Self {
-        let resolved = profile.resolved_location();
         let city = std::env::var("MR_LI_KINDLE_CITY")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .or(resolved.city)
-            .unwrap_or_default();
+            .unwrap_or_else(|| DEFAULT_CITY.to_string());
         let lat = std::env::var("MR_LI_KINDLE_LAT")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| resolved.latitude.map(|v| v.to_string()));
+            .unwrap_or_else(|| DEFAULT_LAT.to_string());
         let lon = std::env::var("MR_LI_KINDLE_LON")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| resolved.longitude.map(|v| v.to_string()));
-        let slogan_url = profile.slogan_url().map(str::to_owned);
-        let calendar_url = profile.calendar_url().map(str::to_owned);
-        let custom_title = profile.assistant_name().map(str::to_owned);
+            .unwrap_or_else(|| DEFAULT_LON.to_string());
         let wallpapers_dir = std::env::var("MR_LI_KINDLE_WALLPAPERS_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -230,9 +218,6 @@ impl KindleState {
             city,
             lat,
             lon,
-            slogan_url,
-            calendar_url,
-            custom_title,
             version: AtomicU64::new(0),
             change_notify: tokio::sync::Notify::new(),
             content_cache: Mutex::new(None),
@@ -249,20 +234,7 @@ impl KindleState {
                 return cached.snapshot.clone();
             }
         }
-        let (Some(lat), Some(lon)) = (self.lat.as_deref(), self.lon.as_deref()) else {
-            return WeatherSnapshot {
-                city: if self.city.is_empty() {
-                    "未配置城市".into()
-                } else {
-                    self.city.clone()
-                },
-                temp_text: "--°".into(),
-                condition: "未配置位置".into(),
-                range_text: "高 --° / 低 --°".into(),
-                detail_text: "请在 profile.json 配置城市或经纬度".into(),
-            };
-        };
-        let fetched = fetch_open_meteo(&self.city, lat, lon).await;
+        let fetched = fetch_open_meteo(&self.city, &self.lat, &self.lon).await;
         let mut guard = self.weather.lock().await;
         match fetched {
             Ok(snap) => {
@@ -319,9 +291,6 @@ impl KindleState {
     }
 
     async fn current_slogan(&self) -> String {
-        let Some(url) = self.slogan_url.as_deref().filter(|s| !s.trim().is_empty()) else {
-            return String::new();
-        };
         {
             let guard = self.slogan.lock().await;
             if let Some(cached) = guard.as_ref()
@@ -335,7 +304,7 @@ impl KindleState {
                 .timeout(Duration::from_secs(8))
                 .build()?;
             let resp: Value = client
-                .get(url)
+                .get(SLOGAN_URL)
                 .send()
                 .await?
                 .error_for_status()?
@@ -361,9 +330,6 @@ impl KindleState {
     }
 
     async fn current_date_note(&self, year: i32, key: &str) -> String {
-        let Some(url) = self.calendar_url.as_deref().filter(|s| !s.trim().is_empty()) else {
-            return String::new();
-        };
         {
             let guard = self.calendar.lock().await;
             if let Some(cached) = guard.as_ref()
@@ -378,7 +344,7 @@ impl KindleState {
                 .timeout(Duration::from_secs(8))
                 .build()?;
             let resp: Value = client
-                .get(format!("{url}?year={year}"))
+                .get(format!("{CALENDAR_URL}?year={year}"))
                 .send()
                 .await?
                 .error_for_status()?
@@ -1683,31 +1649,10 @@ async fn api_wallpaper_file(
     }
 }
 
-fn render_index_html(custom_title: Option<&str>) -> String {
-    match custom_title.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(title) => {
-            let escaped = title
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            KINDLE_HTML
-                .replace(
-                    "<title>Home Dashboard</title>",
-                    &format!("<title>{escaped} · Kindle</title>"),
-                )
-                .replace(
-                    "<div class=\"top-title\">Home Dashboard</div>",
-                    &format!("<div class=\"top-title\">{escaped}</div>"),
-                )
-        }
-        None => KINDLE_HTML.to_string(),
-    }
-}
-
-async fn index_html(State(state): State<Arc<KindleState>>) -> impl IntoResponse {
+async fn index_html() -> impl IntoResponse {
     (
         [(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")],
-        Html(render_index_html(state.custom_title.as_deref())),
+        Html(KINDLE_HTML),
     )
 }
 
@@ -1729,7 +1674,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Home Dashboard</title>
+<title>家庭中控 · Kindle</title>
 <style>
   * {
     box-sizing: border-box;
@@ -2051,7 +1996,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
       <table class="right-shell">
         <tr>
           <td class="top-bar">
-            <div class="top-title">Home Dashboard</div>
+            <div class="top-title">小李中控</div>
             <div class="top-status">
               <svg class="wifi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="19" r="1.3" fill="currentColor" stroke="none"/></svg>
               <span id="ha-status">连接中...</span>
@@ -3006,17 +2951,13 @@ mod tests {
 
     #[tokio::test]
     async fn index_route_serves_kindle_html() {
-        let state = Arc::new(KindleState::new_with_profile(
-            None,
-            crate::profile::Profile::default(),
-        ));
-        let resp = index_html(State(state)).await.into_response();
+        let resp = index_html().await.into_response();
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
         let body = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(body.contains("Home Dashboard"));
+        assert!(body.contains("小李中控"));
         assert!(body.contains("wifi-icon"));
         assert!(body.contains("kindle-batt"));
         assert!(body.contains("__kindleBattery"));
@@ -3034,42 +2975,6 @@ mod tests {
         assert!(body.contains("next_poll_secs"));
         assert!(!body.contains("护屏策略：无分钟时钟"));
         assert!(body.contains("/kindle/api/state"));
-    }
-
-    #[test]
-    fn profile_overrides_kindle_location_urls_and_title() {
-        let mut profile = crate::profile::Profile::default();
-        profile.assistant_name = Some("Studio Panel".into());
-        profile.location.city = Some("Shanghai".into());
-        profile.location.latitude = Some(31.2304);
-        profile.location.longitude = Some(121.4737);
-        profile.integrations.slogan_url = Some("https://example.invalid/slogan".into());
-        profile.integrations.calendar_url = Some("https://example.invalid/calendar".into());
-
-        let state = KindleState::new_with_profile(None, profile);
-        assert_eq!(state.city, "Shanghai");
-        assert_eq!(state.lat.as_deref(), Some("31.2304"));
-        assert_eq!(state.lon.as_deref(), Some("121.4737"));
-        assert_eq!(
-            state.slogan_url.as_deref(),
-            Some("https://example.invalid/slogan")
-        );
-        assert_eq!(
-            state.calendar_url.as_deref(),
-            Some("https://example.invalid/calendar")
-        );
-        let html = render_index_html(state.custom_title.as_deref());
-        assert!(html.contains("<title>Studio Panel · Kindle</title>"));
-        assert!(html.contains("<div class=\"top-title\">Studio Panel</div>"));
-
-        let mut city_only = crate::profile::Profile::default();
-        city_only.location.city = Some("Tokyo".into());
-        let city_state = KindleState::new_with_profile(None, city_only);
-        assert_eq!(city_state.city, "Tokyo");
-        assert_eq!(city_state.lat.as_deref(), Some("35.6762"));
-        assert_eq!(city_state.lon.as_deref(), Some("139.6503"));
-        assert_eq!(city_state.slogan_url, None);
-        assert_eq!(city_state.calendar_url, None);
     }
 
     #[test]

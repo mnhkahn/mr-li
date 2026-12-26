@@ -20,6 +20,7 @@ const COMMUTE_WIND_GUST_THRESHOLD: f64 = 35.0;
 const COMMUTE_COLD_LOW_C: i64 = 0;
 const COMMUTE_COLD_HIGH_C: i64 = 5;
 const COMMUTE_HOT_HIGH_C: i64 = 35;
+const GEEK_URL: &str = "https://www.cyeam.com/geek";
 const GEEK_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const PREPARE_FETCH_DEADLINE_HOUR: u32 = 7;
 const PREPARE_FETCH_DEADLINE_MINUTE: u32 = 57;
@@ -311,10 +312,6 @@ fn strip_tags(input: &str) -> String {
 }
 
 pub(crate) fn decode_news(page: &str, date: &str) -> Result<NewsData> {
-    decode_news_with_origin(page, date, "")
-}
-
-fn decode_news_with_origin(page: &str, date: &str, origin: &str) -> Result<NewsData> {
     let mut ai_items = Vec::new();
     let mut tech_items = Vec::new();
     let mut wrong_date = false;
@@ -363,14 +360,10 @@ fn decode_news_with_origin(page: &str, date: &str, origin: &str) -> Result<NewsD
         if title.is_empty() {
             continue;
         }
-        let link = if href.starts_with("http://") || href.starts_with("https://") {
-            href.to_string()
-        } else if !origin.is_empty() {
-            format!("{origin}{href}")
-        } else {
-            href.to_string()
+        let item = NewsItem {
+            title,
+            link: format!("https://www.cyeam.com{href}"),
         };
-        let item = NewsItem { title, link };
         if section == "ai" {
             ai_items.push(item);
         } else {
@@ -392,26 +385,12 @@ fn decode_news_with_origin(page: &str, date: &str, origin: &str) -> Result<NewsD
     })
 }
 
-async fn fetch_news(date: &str, timeout: Duration, news_url: &str) -> Result<NewsData> {
-    let base = news_url.trim();
-    if base.is_empty() {
-        bail!("未配置新闻源 URL（请在 profile.json 配置 integrations.news_url）");
-    }
+async fn fetch_news(date: &str, timeout: Duration) -> Result<NewsData> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(timeout)
         .build()?;
-    let url = format!("{base}?d={date}");
-    let origin = reqwest::Url::parse(base)
-        .ok()
-        .and_then(|u| {
-            let host = u.host_str()?;
-            Some(match u.port() {
-                Some(port) => format!("{}://{host}:{port}", u.scheme()),
-                None => format!("{}://{host}", u.scheme()),
-            })
-        })
-        .unwrap_or_default();
+    let url = format!("{GEEK_URL}?d={date}");
     let page = client
         .get(&url)
         .send()
@@ -419,14 +398,10 @@ async fn fetch_news(date: &str, timeout: Duration, news_url: &str) -> Result<New
         .error_for_status()?
         .text()
         .await?;
-    decode_news_with_origin(&page, date, &origin)
+    decode_news(&page, date)
 }
 
-async fn fetch_with_backoff(
-    date: &str,
-    deadline: DateTime<FixedOffset>,
-    news_url: &str,
-) -> Result<NewsData> {
+async fn fetch_with_backoff(date: &str, deadline: DateTime<FixedOffset>) -> Result<NewsData> {
     let mut delay_secs: u64 = 20;
     let final_probe = deadline - chrono::Duration::seconds(15);
     let mut partial: Option<NewsData> = None;
@@ -439,7 +414,7 @@ async fn fetch_with_backoff(
             break;
         }
         let timeout = GEEK_FETCH_TIMEOUT.min(Duration::from_millis(remaining_ms as u64));
-        match fetch_news(date, timeout, news_url).await {
+        match fetch_news(date, timeout).await {
             Err(error) => {
                 last_error = error;
             }
@@ -601,15 +576,9 @@ pub(crate) fn recommend_commute(weather: &WeatherReport) -> CommuteAdvice {
     }
 }
 
-pub(crate) async fn fetch_weather_at(
-    date: &str,
-    lat: &str,
-    lon: &str,
-    timezone: &str,
-) -> Result<WeatherReport> {
-    let tz_encoded = timezone.replace('/', "%2F");
+pub(crate) async fn fetch_weather(date: &str) -> Result<WeatherReport> {
     let url = format!(
-        "{WEATHER_URL}?latitude={lat}&longitude={lon}&timezone={tz_encoded}\
+        "{WEATHER_URL}?latitude=39.9042&longitude=116.4074&timezone=Asia%2FShanghai\
          &daily=weather_code,temperature_2m_min,temperature_2m_max,snowfall_sum,wind_gusts_10m_max\
          &wind_speed_unit=kmh&forecast_days=1"
     );
@@ -2172,26 +2141,16 @@ async fn run_prepare(cfg: &Config, day: NaiveDate, preview: bool) -> Result<Stri
                 String::new()
             }
         };
-        let resolved_loc = cfg.profile.resolved_location();
-        let (weather_text, music_name, commute_advice) =
-            if let (Some(lat), Some(lon)) = (resolved_loc.latitude, resolved_loc.longitude) {
-                let lat_s = lat.to_string();
-                let lon_s = lon.to_string();
-                let tz = resolved_loc.timezone.as_deref().unwrap_or("Asia/Shanghai");
-                match fetch_weather_at(&date, &lat_s, &lon_s, tz).await {
-                    Ok(w) => {
-                        let advice = recommend_commute(&w);
-                        (w.text, w.music, Some(advice))
-                    }
-                    Err(e) => {
-                        tracing::warn!(%e, %date, "weather 查询失败");
-                        (String::new(), DEFAULT_MUSIC, None)
-                    }
-                }
-            } else {
-                tracing::info!("未配置城市或经纬度，跳过早间天气查询");
+        let (weather_text, music_name, commute_advice) = match fetch_weather(&date).await {
+            Ok(w) => {
+                let advice = recommend_commute(&w);
+                (w.text, w.music, Some(advice))
+            }
+            Err(e) => {
+                tracing::warn!(%e, %date, "weather 查询失败");
                 (String::new(), DEFAULT_MUSIC, None)
-            };
+            }
+        };
         let commute_text = commute_advice
             .as_ref()
             .map(|a| a.morning_text.as_str())
@@ -2210,17 +2169,10 @@ async fn run_prepare(cfg: &Config, day: NaiveDate, preview: bool) -> Result<Stri
                 String::new()
             }
         };
-        let data = if let Some(news_url) = cfg.profile.news_url() {
-            if preview {
-                fetch_news(&date, GEEK_FETCH_TIMEOUT, news_url).await.ok()
-            } else {
-                fetch_with_backoff(&date, fetch_deadline, news_url)
-                    .await
-                    .ok()
-            }
+        let data = if preview {
+            fetch_news(&date, GEEK_FETCH_TIMEOUT).await.ok()
         } else {
-            tracing::info!("未配置 integrations.news_url，跳过早间头条拉取");
-            None
+            fetch_with_backoff(&date, fetch_deadline).await.ok()
         };
 
         let suffix = if preview { "-preview" } else { "" };

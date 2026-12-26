@@ -1,109 +1,34 @@
 #!/usr/bin/env bash
-# 在当前 Mac 上挂载远程 Mac 的 Mr.Li 下载共享目录（SMB）。
+# 在当前 Mac 上挂载 Mac mini 的 Mr.Li 下载共享目录（SMB）。
 # 用法：
-#   scripts/mount-downloads.sh [open|mount|umount|status|install-agent|uninstall-agent|setup-server] [--host HOST] [--user USER] [--share SHARE]
+#   scripts/mount-downloads.sh [open|mount|umount|status|install-agent|uninstall-agent|setup-server]
 #
-# 配置来源优先级：命令行参数 > 环境变量 > .env > profile.json（smb_host / smb_user）
-#   MR_LI_SMB_HOST   远程主机的局域网 IP 或 .local 主机名（如 192.168.1.10 或 macmini.local）
-#   MR_LI_SMB_USER   远程主机的登录用户名（可选，留空由钥匙串/系统弹窗处理）
+# 环境变量（可选，也可写进 ~/.zshrc）：
+#   MR_LI_SMB_HOST   Mac mini 的局域网 IP 或 .local 主机名（如 192.168.1.10 或 macmini.local）
+#   MR_LI_SMB_USER   Mac mini 的登录用户名（可选，留空由钥匙串/系统弹窗处理）
 #   MR_LI_SMB_SHARE  共享名，默认 MrLiDownloads
-#   MR_LI_SMB_PATH   服务端要共享的目录（仅 setup-server 用），默认 ~/TeacherLiWorkspace/downloads
+#   MR_LI_SMB_PATH   Mac mini 端要共享的目录（仅 setup-server 用），默认 ~/TeacherLiWorkspace/downloads
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
-# shellcheck source=lib/common.sh
-source "$SCRIPT_DIR/lib/common.sh"
-
-ROOT="$(mrli_root "$0")"
-ENV_FILE="${MR_LI_ENV:-$ROOT/.env}"
-
-ACTION=""
-CLI_HOST=""
-CLI_USER=""
-CLI_SHARE=""
-
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --host)
-      CLI_HOST="${2:-}"
-      shift 2
-      ;;
-    --user)
-      CLI_USER="${2:-}"
-      shift 2
-      ;;
-    --share)
-      CLI_SHARE="${2:-}"
-      shift 2
-      ;;
-    -h|--help)
-      echo "用法：$0 [open|mount|umount|status|install-agent|uninstall-agent|setup-server] [--host HOST] [--user USER] [--share SHARE]"
-      exit 0
-      ;;
-    *)
-      if [[ -z "$ACTION" ]]; then
-        ACTION="$1"
-        shift
-      else
-        echo "未知参数：$1" >&2
-        exit 1
-      fi
-      ;;
-  esac
-done
-
-ACTION="${ACTION:-open}"
-
-read_profile_smb_field() {
-  local field="$1"
-  local profile_dir=""
-  profile_dir="$(mrli_profile_dir "$ROOT" 2>/dev/null || true)"
-  if [[ -z "$profile_dir" || ! -f "$profile_dir/profile.json" ]]; then
-    return 0
-  fi
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - "$profile_dir/profile.json" "$field" <<'PY' 2>/dev/null || true
-import json, sys
-try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    sys.exit(0)
-val = data.get(sys.argv[2])
-if not val and isinstance(data.get("integrations"), dict):
-    val = data["integrations"].get(sys.argv[2])
-if isinstance(val, str) and val.strip():
-    print(val.strip())
-PY
-  fi
-}
-
-HOST="${CLI_HOST:-$(mrli_read_env MR_LI_SMB_HOST "" "$ENV_FILE")}"
-if [[ -z "$HOST" ]]; then
-  HOST="$(read_profile_smb_field smb_host)"
-fi
-
-USER_NAME="${CLI_USER:-$(mrli_read_env MR_LI_SMB_USER "" "$ENV_FILE")}"
-if [[ -z "$USER_NAME" ]]; then
-  USER_NAME="$(read_profile_smb_field smb_user)"
-fi
-
-SHARE="${CLI_SHARE:-$(mrli_read_env MR_LI_SMB_SHARE "MrLiDownloads" "$ENV_FILE")}"
+HOST="${MR_LI_SMB_HOST:-ChaodeMac-mini.local}"
+USER_NAME="${MR_LI_SMB_USER:-Bryce}"
+SHARE="${MR_LI_SMB_SHARE:-MrLiDownloads}"
 MOUNT_POINT="/Volumes/${SHARE}"
 LABEL="com.mrli.mount-downloads"
 PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
 
 require_host() {
-  if [[ -z "$HOST" ]]; then
-    echo "请先配置 SMB 主机地址（MR_LI_SMB_HOST、.env、profile.json 或 --host）：" >&2
+  if [ -z "$HOST" ]; then
+    echo "请先设置 Mac mini 地址，例如：" >&2
     echo "  export MR_LI_SMB_HOST=192.168.x.x   # 或 macmini.local" >&2
-    echo "  $0 $* --host 192.168.x.x" >&2
+    echo "  $0 $*" >&2
     exit 1
   fi
 }
 
 smb_url() {
-  if [[ -n "$USER_NAME" ]]; then
+  if [ -n "$USER_NAME" ]; then
     echo "smb://${USER_NAME}@${HOST}/${SHARE}"
   else
     echo "smb://${HOST}/${SHARE}"
@@ -126,12 +51,12 @@ cmd_mount() {
     return 0
   fi
   if ! smb_reachable; then
-    echo "无法连接 ${HOST}:445（不在同一局域网，或远程主机未开启 SMB 文件共享）" >&2
+    echo "无法连接 ${HOST}:445（不在同一局域网，或 Mac mini 未开启 SMB 文件共享）" >&2
     return 1
   fi
   local url
   url="$(smb_url)"
-  if [[ "$background" == "1" ]]; then
+  if [ "$background" = "1" ]; then
     # -g 后台挂载不抢焦点；首次需手动 mount 一次并勾选「在钥匙串中记住密码」
     open -g "$url"
   else
@@ -144,7 +69,7 @@ cmd_mount() {
     fi
     sleep 0.5
   done
-  echo "已发起挂载请求（${url}）；如为首次连接，请在系统弹窗输入远程主机密码并勾选「在我的钥匙串中记住此密码」。"
+  echo "已发起挂载请求（${url}）；如为首次连接，请在系统弹窗输入 Mac mini 密码并勾选「在我的钥匙串中记住此密码」。"
 }
 
 cmd_open() {
@@ -171,7 +96,7 @@ cmd_status() {
   else
     echo "挂载状态：未挂载"
   fi
-  if [[ -n "$HOST" ]]; then
+  if [ -n "$HOST" ]; then
     if smb_reachable; then
       echo "SMB 连通：可达 (${HOST}:445)"
     else
@@ -180,7 +105,7 @@ cmd_status() {
   else
     echo "SMB 主机：未设置 MR_LI_SMB_HOST"
   fi
-  if [[ -f "$PLIST" ]]; then
+  if [ -f "$PLIST" ]; then
     echo "自动挂载：已安装 LaunchAgent (${LABEL})"
   else
     echo "自动挂载：未安装（按需手动挂载模式）"
@@ -234,10 +159,9 @@ cmd_uninstall_agent() {
 }
 
 cmd_setup_server() {
-  local dir
-  dir="$(mrli_read_env MR_LI_SMB_PATH "${HOME}/TeacherLiWorkspace/downloads" "$ENV_FILE")"
+  local dir="${MR_LI_SMB_PATH:-/Users/Bryce/TeacherLiWorkspace/downloads}"
   cat <<EOF
-在部署机上执行以下两步即可开启 SMB 共享：
+在部署机（Mac mini）上执行以下两步即可开启 SMB 共享：
 
 1. 创建下载目录并添加 SMB 共享点（名称 ${SHARE}）：
    mkdir -p "${dir}"
@@ -245,14 +169,14 @@ cmd_setup_server() {
 
 2. 确保 macOS 文件共享已开启（如未开启）：
    系统设置 -> 通用 -> 共享 -> 打开「文件共享」
-   （或在终端执行：sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.smbd.plist）
+   （或在 Mac mini 终端执行：sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.smbd.plist）
 
 开启后回到当前电脑执行：
-   MR_LI_SMB_HOST=<远程主机局域网IP> $0 open
+   MR_LI_SMB_HOST=<Mac-mini局域网IP> $0 open
 EOF
 }
 
-case "$ACTION" in
+case "${1:-open}" in
   open) cmd_open ;;
   mount) cmd_mount 0 ;;
   mount-bg) cmd_mount 1 >/dev/null 2>&1 || true ;;
@@ -262,7 +186,7 @@ case "$ACTION" in
   uninstall-agent) cmd_uninstall_agent ;;
   setup-server) cmd_setup_server ;;
   *)
-    echo "用法：$0 [open|mount|umount|status|install-agent|uninstall-agent|setup-server] [--host HOST] [--user USER] [--share SHARE]" >&2
+    echo "用法：$0 [open|mount|umount|status|install-agent|uninstall-agent|setup-server]" >&2
     exit 1
     ;;
 esac

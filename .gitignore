@@ -17,8 +17,6 @@
 logs/
 *.log
 .DS_Store
-profiles/local/
-profiles/*/.env
 
 .venv/
 .pytest_cache/

@@ -955,7 +955,6 @@ impl Bridge {
         let sid = self.session(&skey)?;
         match cmd {
             "/help" => Ok(HELP.into()),
-            "/plugins" => Ok(crate::plugin::PluginRegistry::from_config(&self.cfg).render_summary()),
             "/inbox" => crate::inbox::command(&self.cfg, &j.key, args),
             "/memory" => crate::memory::command(&self.store, &skey, args),
             "/proxy" => crate::proxy::command(args).await,
@@ -1037,44 +1036,16 @@ impl Bridge {
             "/cron" => {
                 let words: Vec<_> = args.split_whitespace().collect();
                 match words.as_slice() {
-                    [] | ["list"] => {
-                        let mut out = format!(
-                            "Mac mini 定时任务：早间新闻播报（ID：news，每天北京时间 07:10 准备，08:15 播放）\n{}\n摄像头开关提醒（周一至周四工作日北京时间 18:00–20:00，每 5 分钟检测，未开启时语音提醒）\n{}\n\n当前聊天的定时任务：坐姿监测（ID：posture，每 10 分钟图文汇总）\n{}\n/cron run posture 立即检测一次",
-                            crate::news::status(&self.cfg),
-                            if self.cfg.home_assistant.is_some() {
-                                "通过 Home Assistant 检测"
-                            } else {
-                                "未配置 Home Assistant"
-                            },
-                            self.store.posture_watch_status(&models::scope(&j.key)?)?
-                        );
-                        if !self.cfg.profile.schedules.is_empty() {
-                            out.push_str("\n\n自定义定时任务（profile）：");
-                            for s in &self.cfg.profile.schedules {
-                                let state = if s.enabled { "已启用" } else { "已禁用" };
-                                let action = if s.target.trim().is_empty() {
-                                    s.action_type.trim().to_string()
-                                } else if s.action_type.trim().is_empty() {
-                                    s.target.trim().to_string()
-                                } else {
-                                    format!("{}: {}", s.action_type.trim(), s.target.trim())
-                                };
-                                out.push_str(&format!(
-                                    "\n- {}（ID：{}，Cron：{}，{}）{}",
-                                    s.name,
-                                    s.id,
-                                    s.cron,
-                                    state,
-                                    if action.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(" — {action}")
-                                    }
-                                ));
-                            }
-                        }
-                        Ok(out)
-                    }
+                    [] | ["list"] => Ok(format!(
+                        "Mac mini 定时任务：早间新闻播报（ID：news，每天北京时间 07:10 准备，08:15 播放）\n{}\n摄像头开关提醒（周一至周四工作日北京时间 18:00–20:00，每 5 分钟检测，未开启时语音提醒）\n{}\n\n当前聊天的定时任务：坐姿监测（ID：posture，每 10 分钟图文汇总）\n{}\n/cron run posture 立即检测一次",
+                        crate::news::status(&self.cfg),
+                        if self.cfg.home_assistant.is_some() {
+                            "通过 Home Assistant 检测"
+                        } else {
+                            "未配置 Home Assistant"
+                        },
+                        self.store.posture_watch_status(&models::scope(&j.key)?)?
+                    )),
                     ["run", id] => anyhow::bail!("未找到定时任务：{id}。用 /cron list 查看。"),
                     _ => Ok("/cron list 查看定时任务\n/cron run <任务ID> 立即执行".into()),
                 }

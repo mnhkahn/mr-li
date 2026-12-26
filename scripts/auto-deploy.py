@@ -17,7 +17,7 @@ import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
-ALLOWED = {'bin', 'scripts', 'resource', 'models', 'README.md', '.env.example', 'opencode.example.json'}
+ALLOWED = {'bin', 'scripts', 'resource', 'profiles', 'models', 'README.md', '.env.example', 'opencode.example.json'}
 MANIFEST = 'release.json'
 FAILED_BACKOFF_SECONDS = (600, 1800, 3600)
 HA_COMPONENTS_PATH = 'hardware/home-assistant/custom_components'

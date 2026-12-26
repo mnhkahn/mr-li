@@ -63,15 +63,16 @@ def test_src_has_no_personal_literals() -> None:
     assert not violations, "Personal literals leaked into src/:\n" + "\n".join(violations)
 
 
-def test_personal_profile_is_gitignored() -> None:
-    proc = subprocess.run(
-        ["git", "check-ignore", "-q", "profiles/personal/"],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"profiles/personal/ must be gitignored: stderr={proc.stderr!r}"
+def test_profile_gitignore_and_validation() -> None:
+    for ignored_path in ("profiles/local/", "profiles/personal/.env"):
+        proc = subprocess.run(
+            ["git", "check-ignore", "-q", ignored_path],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{ignored_path} must be gitignored: stderr={proc.stderr!r}"
 
     personal_dir = ROOT / "profiles" / "personal"
     if personal_dir.is_dir():
@@ -82,7 +83,7 @@ def test_personal_profile_is_gitignored() -> None:
 def main() -> None:
     test_cli_help_and_agent_list()
     test_src_has_no_personal_literals()
-    test_personal_profile_is_gitignored()
+    test_profile_gitignore_and_validation()
     print("test-dashboard-cli: ok")
 
 

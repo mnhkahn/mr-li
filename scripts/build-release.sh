@@ -66,6 +66,13 @@ cp resource/feishu-replies.txt "$DEST/resource/"
 cp resource/morning-mood.wav resource/morning-rain.wav resource/morning-snow.wav resource/morning-wind.wav "$DEST/resource/"
 mkdir -p "$DEST/resource/voice"
 cp resource/voice/*.wav "$DEST/resource/voice/"
+for profile_name in example personal; do
+  if [[ -d "$ROOT/profiles/$profile_name" ]]; then
+    mkdir -p "$DEST/profiles/$profile_name"
+    cp -R "$ROOT/profiles/$profile_name/." "$DEST/profiles/$profile_name/"
+    rm -f -- "$DEST/profiles/$profile_name/.env" "$DEST/profiles/$profile_name/.env."*
+  fi
+done
 cp README.md .env.example opencode.example.json "$DEST/"
 chmod +x "$DEST/bin/mr-li" "$DEST/scripts/"*.sh "$DEST/scripts/plugins/"*.sh
 python3 scripts/auto-deploy.py manifest --package "$DEST" --source "$ROOT"

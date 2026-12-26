@@ -1,0 +1,26 @@
+{
+  "assistant_name": "李老师",
+  "service_label_prefix": "com.cyeam.mr-li",
+  "location": {
+    "city": "北京",
+    "latitude": 39.9042,
+    "longitude": 116.4074,
+    "timezone": "Asia/Shanghai"
+  },
+  "speech": {
+    "default_voice": "Ting-Ting",
+    "audio_device": "Built-in Output"
+  },
+  "integrations": {
+    "slogan_url": "https://www.cyeam.com/api/slogan",
+    "calendar_url": "https://www.cyeam.com/api/calendar/dates",
+    "news_url": "https://www.cyeam.com/geek",
+    "direct_domains": [
+      "cyeam.com"
+    ],
+    "external_cli": "cyeam"
+  },
+  "plugins": {
+    "enabled": []
+  }
+}

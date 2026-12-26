@@ -256,9 +256,7 @@ impl OpenRouterBackend {
         }
         let binding = {
             let pool = self.mcp.lock().await;
-            pool.bindings
-                .get(name)
-                .map(|b| (b.transport.clone(), b.original_name.clone()))
+            resolve_mcp_binding(&pool, name)
         };
         let Some((transport, orig_name)) = binding else {
             return format!("未知工具: {name}");
@@ -402,7 +400,11 @@ impl OpenRouterBackend {
         let base_messages = {
             let history = session.history.lock().await;
             let mut msgs = Vec::with_capacity(history.len() + 2);
-            if let Some(sys) = build_system_prompt(&skills, !tools.is_empty()) {
+            if let Some(sys) = build_system_prompt(
+                &skills,
+                !tools.is_empty(),
+                self.cfg.profile.system_prompt(),
+            ) {
                 msgs.push(Message::new(Role::System, sys));
             }
             msgs.extend(history.iter().cloned());
@@ -796,8 +798,47 @@ fn trim_history(history: &mut Vec<Message>, max_messages: usize) {
     }
 }
 
+fn resolve_mcp_binding(pool: &McpPool, name: &str) -> Option<(McpTransport, String)> {
+    if let Some(b) = pool.bindings.get(name) {
+        return Some((b.transport.clone(), b.original_name.clone()));
+    }
+    let trimmed = name.trim();
+    if trimmed != name
+        && let Some(b) = pool.bindings.get(trimmed)
+    {
+        return Some((b.transport.clone(), b.original_name.clone()));
+    }
+    // 兼容模型按原始 MCP 工具名调用（如 ha_devices、teacher_download）
+    let mut orig_matches = pool
+        .bindings
+        .values()
+        .filter(|b| b.original_name == trimmed);
+    if let Some(first) = orig_matches.next()
+        && orig_matches.next().is_none()
+    {
+        return Some((first.transport.clone(), first.original_name.clone()));
+    }
+    // 兼容旧历史会话中残留的双重前缀（如 teacher_teacher_download）
+    let mut suffix_matches = pool.bindings.values().filter(|b| {
+        trimmed
+            .strip_suffix(&b.original_name)
+            .is_some_and(|prefix| prefix.ends_with('_'))
+    });
+    if let Some(first) = suffix_matches.next()
+        && suffix_matches.next().is_none()
+    {
+        return Some((first.transport.clone(), first.original_name.clone()));
+    }
+    None
+}
+
 fn sanitize_tool_name(server: &str, tool: &str) -> String {
-    let raw = format!("{server}_{tool}");
+    let prefix = format!("{server}_");
+    let raw = if tool.starts_with(&prefix) {
+        tool.to_string()
+    } else {
+        format!("{server}_{tool}")
+    };
     let mut out: String = raw
         .chars()
         .map(|c| {
@@ -904,12 +945,20 @@ fn read_skill_file(path: &Path) -> String {
     }
 }
 
-fn build_system_prompt(skills: &[SkillEntry], has_tools: bool) -> Option<String> {
-    if skills.is_empty() && !has_tools {
+fn build_system_prompt(
+    skills: &[SkillEntry],
+    has_tools: bool,
+    custom_prompt: Option<&str>,
+) -> Option<String> {
+    let custom = custom_prompt.map(str::trim).filter(|s| !s.is_empty());
+    if custom.is_none() && skills.is_empty() && !has_tools {
         return None;
     }
-    let mut prompt = String::from("你是李老师，请用简洁自然的中文回答。");
-    if has_tools {
+    let mut prompt = match custom {
+        Some(text) => text.to_string(),
+        None => String::from("你是一个简洁、高效的个人智能助手。"),
+    };
+    if has_tools && custom.is_none() {
         prompt.push_str("需要查询设备、家居、拍照、提醒或执行特定技能时，请优先调用提供的工具。");
     }
     if !skills.is_empty() {
@@ -1000,8 +1049,10 @@ mod tests {
         let found = skills.iter().find(|s| s.name == "demo-skill").unwrap();
         assert_eq!(found.description, "示例技能");
         assert!(read_skill_file(&found.path).contains("步骤1"));
-        let sys = build_system_prompt(&skills, true).unwrap();
+        let sys = build_system_prompt(&skills, true, None).unwrap();
         assert!(sys.contains("demo-skill: 示例技能"));
+        let custom = build_system_prompt(&[], false, Some("Custom assistant prompt.")).unwrap();
+        assert_eq!(custom, "Custom assistant prompt.");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -1031,6 +1082,66 @@ mod tests {
         backend.validate("restored-after-restart").await?;
         assert!(backend.validate("").await.is_err());
         Ok(())
+    }
+
+    #[test]
+    fn mcp_tool_names_deduplicate_prefix_and_resolve_aliases() {
+        assert_eq!(
+            sanitize_tool_name("teacher", "teacher_download"),
+            "teacher_download"
+        );
+        assert_eq!(
+            sanitize_tool_name("home_assistant", "ha_devices"),
+            "home_assistant_ha_devices"
+        );
+
+        let mut pool = McpPool::default();
+        let dummy_transport = McpTransport::Http {
+            url: "http://127.0.0.1:0/mcp".into(),
+            http: reqwest::Client::new(),
+            session_id: None,
+        };
+        register_mcp_tools(
+            &mut pool,
+            "teacher",
+            &json!({
+                "tools": [
+                    {"name": "teacher_download", "description": "download & search torrents"}
+                ]
+            }),
+            dummy_transport.clone(),
+        );
+        register_mcp_tools(
+            &mut pool,
+            "home_assistant",
+            &json!({
+                "tools": [
+                    {"name": "ha_devices", "description": "list HA devices"}
+                ]
+            }),
+            dummy_transport,
+        );
+
+        // 1. 直接匹配去重后的名称 teacher_download（与桥接提示词一致）
+        let (_, orig) = resolve_mcp_binding(&pool, "teacher_download")
+            .expect("teacher_download should resolve");
+        assert_eq!(orig, "teacher_download");
+
+        // 2. 兼容历史会话残留的双重前缀 teacher_teacher_download
+        let (_, orig_legacy) = resolve_mcp_binding(&pool, "teacher_teacher_download")
+            .expect("legacy double-prefixed teacher_teacher_download should resolve");
+        assert_eq!(orig_legacy, "teacher_download");
+
+        // 3. 兼容带 server 前缀及不带前缀的 HA 工具名
+        let (_, ha_full) = resolve_mcp_binding(&pool, "home_assistant_ha_devices")
+            .expect("home_assistant_ha_devices should resolve");
+        assert_eq!(ha_full, "ha_devices");
+        let (_, ha_short) = resolve_mcp_binding(&pool, "ha_devices")
+            .expect("short alias ha_devices should resolve");
+        assert_eq!(ha_short, "ha_devices");
+
+        // 4. 真正不存在的工具仍返回 None
+        assert!(resolve_mcp_binding(&pool, "nonexistent_tool").is_none());
     }
 
     #[tokio::test]

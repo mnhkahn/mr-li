@@ -1,6 +1,8 @@
-use crate::{config::Config, opencode::OpenCode};
+use crate::{config::Config, opencode::OpenCode, profile::Profile};
 use anyhow::{Context, Result, ensure};
 use std::{os::unix::process::CommandExt, process::Command, sync::Arc, time::Duration};
+
+pub const DEFAULT_SERVICE_PREFIX: &str = "com.mr-li";
 
 pub fn opencode(cfg: &Config) -> Result<()> {
     let v = Command::new(&cfg.opencode_bin)
@@ -50,22 +52,54 @@ fn configure_network(cmd: &mut Command, direct: bool) {
     }
 }
 
-fn restart(domain: &str, name: &str) -> Result<()> {
+fn validate_domain(domain: &str) -> Result<()> {
     ensure!(
-        matches!(domain, "system") || domain.starts_with("gui/"),
+        matches!(domain, "system")
+            || domain
+                .strip_prefix("gui/")
+                .or_else(|| domain.strip_prefix("user/"))
+                .is_some_and(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit())),
         "无效 launchd domain"
     );
+    Ok(())
+}
+
+fn resolve_service_prefix(cfg: Option<&Config>, env_prefix: Option<&str>) -> String {
+    if let Some(prefix) = env_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        return prefix.to_string();
+    }
+    if let Some(cfg) = cfg {
+        let configured = cfg.service_label_prefix.trim();
+        if !configured.is_empty() && configured != DEFAULT_SERVICE_PREFIX {
+            return configured.to_string();
+        }
+        if let Some(prefix) = cfg.profile.service_label_prefix() {
+            return prefix.to_string();
+        }
+    } else if let Ok(cwd) = std::env::current_dir()
+        && let Some(prefix) = Profile::load(&cwd).service_label_prefix()
+    {
+        return prefix.to_string();
+    }
+    DEFAULT_SERVICE_PREFIX.to_string()
+}
+
+fn service_target(domain: &str, prefix: &str, name: &str) -> Result<String> {
+    validate_domain(domain)?;
+    Ok(format!("{domain}/{prefix}.{name}"))
+}
+
+fn restart(domain: &str, prefix: &str, name: &str) -> Result<()> {
+    let target = service_target(domain, prefix, name)?;
     let status = Command::new("/bin/launchctl")
-        .args([
-            "kickstart",
-            "-k",
-            &format!("{domain}/com.cyeam.mr-li.{name}"),
-        ])
+        .args(["kickstart", "-k", &target])
         .status()?;
     ensure!(status.success(), "无法重启 {name}");
     Ok(())
 }
 pub async fn watchdog(cfg: Arc<Config>, oc: &OpenCode, domain: &str) -> Result<()> {
+    let env_prefix = std::env::var("MR_LI_SERVICE_PREFIX").ok();
+    let prefix = resolve_service_prefix(Some(&cfg), env_prefix.as_deref());
     std::fs::create_dir_all(&cfg.data_dir)?;
     let failures = cfg.data_dir.join("health-failures");
     if oc.health().await.is_err() {
@@ -77,7 +111,7 @@ pub async fn watchdog(cfg: Arc<Config>, oc: &OpenCode, domain: &str) -> Result<(
         std::fs::write(&failures, n.to_string())?;
         if n >= 3 {
             tracing::warn!("OpenCode 连续三次健康检查失败，重启服务");
-            restart(domain, "opencode")?;
+            restart(domain, &prefix, "opencode")?;
             std::fs::write(&failures, "0")?;
         }
     } else {
@@ -90,7 +124,7 @@ pub async fn watchdog(cfg: Arc<Config>, oc: &OpenCode, domain: &str) -> Result<(
         .unwrap_or(Duration::from_secs(0));
     if age > Duration::from_secs(180) {
         tracing::warn!("桥接心跳超过 180 秒未更新，重启服务");
-        restart(domain, "bridge")?;
+        restart(domain, &prefix, "bridge")?;
     }
     Ok(())
 }
@@ -125,5 +159,51 @@ mod tests {
         let mut untouched = Command::new("opencode");
         configure_network(&mut untouched, false);
         assert_eq!(untouched.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn validate_domain_accepts_system_gui_and_user_domains() {
+        assert!(validate_domain("system").is_ok());
+        assert!(validate_domain("gui/501").is_ok());
+        assert!(validate_domain("user/501").is_ok());
+        assert!(validate_domain("user/0").is_ok());
+    }
+
+    #[test]
+    fn validate_domain_rejects_invalid_domains() {
+        for bad in [
+            "",
+            "gui/",
+            "user/",
+            "gui/abc",
+            "user/501/extra",
+            "session/501",
+            "system/501",
+            "../system",
+        ] {
+            assert!(
+                validate_domain(bad).is_err(),
+                "expected invalid domain to fail: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn service_prefix_respects_env_and_profile_with_default_fallback() {
+        let mut cfg = Config::fixture();
+        assert_eq!(
+            resolve_service_prefix(Some(&cfg), None),
+            DEFAULT_SERVICE_PREFIX
+        );
+        cfg.profile.service_label_prefix = Some("com.example.home".into());
+        assert_eq!(resolve_service_prefix(Some(&cfg), None), "com.example.home");
+        assert_eq!(
+            resolve_service_prefix(Some(&cfg), Some("com.override.svc")),
+            "com.override.svc"
+        );
+        assert_eq!(
+            service_target("gui/501", "com.example.home", "bridge").unwrap(),
+            "gui/501/com.example.home.bridge"
+        );
     }
 }

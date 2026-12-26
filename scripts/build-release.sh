@@ -28,7 +28,25 @@ fi
 CGO_ENABLED=0 GOTOOLCHAIN=go1.25.5 GOBIN="$DEST/bin" "$GO_BIN" install \
   -trimpath -ldflags="-s -w" "github.com/mnhkahn/cyeam-cli/cmd/cyeam@$CYEAM_CLI_REVISION"
 mv "$DEST/bin/cyeam" "$DEST/bin/cyeam-homework-status"
-cp scripts/init.sh scripts/init-camera.sh scripts/setup-pose.sh scripts/setup-local-router.sh scripts/run.sh scripts/service.sh scripts/watchdog-system.sh scripts/boot-start.sh "$DEST/scripts/"
+MANIFEST="$ROOT/scripts/release-manifest.txt"
+[[ -f "$MANIFEST" ]] || { echo "Missing release manifest: $MANIFEST" >&2; exit 1; }
+MISSING_FILES=()
+while IFS= read -r rel || [[ -n "$rel" ]]; do
+  [[ -z "$rel" || "$rel" == \#* ]] && continue
+  if [[ ! -f "$ROOT/$rel" ]]; then
+    MISSING_FILES+=("$rel")
+  fi
+done < "$MANIFEST"
+if (( ${#MISSING_FILES[@]} > 0 )); then
+  printf 'Missing files listed in %s:\n' "$MANIFEST" >&2
+  printf '  %s\n' "${MISSING_FILES[@]}" >&2
+  exit 1
+fi
+while IFS= read -r rel || [[ -n "$rel" ]]; do
+  [[ -z "$rel" || "$rel" == \#* ]] && continue
+  mkdir -p "$DEST/$(dirname "$rel")"
+  cp "$ROOT/$rel" "$DEST/$rel"
+done < "$MANIFEST"
 if [[ "${MR_LI_BUILD_POSE:-0}" == 1 ]]; then
   cp target/release/mr-li-pose "$DEST/bin/"
   if [[ -f .data/pose-runtime/lib/libonnxruntime.1.18.0.dylib ]]; then
@@ -48,17 +66,8 @@ cp resource/feishu-replies.txt "$DEST/resource/"
 cp resource/morning-mood.wav resource/morning-rain.wav resource/morning-snow.wav resource/morning-wind.wav "$DEST/resource/"
 mkdir -p "$DEST/resource/voice"
 cp resource/voice/*.wav "$DEST/resource/voice/"
-cp scripts/smoke-builtin.py "$DEST/scripts/"
-cp scripts/smoke-home-assistant.py scripts/ha-sync-toolbox.sh "$DEST/scripts/"
-cp scripts/voice-clone.py scripts/voice-clone.sh "$DEST/scripts/"
-cp scripts/voice-input.py scripts/setup-voice.sh scripts/setup-voice-models.py "$DEST/scripts/"
-cp scripts/voice-mic-permission.m scripts/build-voice-mic.sh scripts/voice-start.sh "$DEST/scripts/"
-cp scripts/speech_api.py scripts/speech-api.sh scripts/import-xiaoli-speech.py "$DEST/scripts/"
-cp scripts/local-voice.cc scripts/local-voice.py scripts/local-voice.sh scripts/build-local-voice.sh "$DEST/scripts/"
 cp README.md .env.example opencode.example.json "$DEST/"
-cp scripts/auto-deploy.py "$DEST/scripts/"
-cp scripts/github-release-broadcast.py "$DEST/scripts/"
-chmod +x "$DEST/bin/mr-li" "$DEST/scripts/"*.sh
+chmod +x "$DEST/bin/mr-li" "$DEST/scripts/"*.sh "$DEST/scripts/plugins/"*.sh
 python3 scripts/auto-deploy.py manifest --package "$DEST" --source "$ROOT"
 COPYFILE_DISABLE=1 tar -czf "$ROOT/dist/mr-li-$PLATFORM.tar.gz" -C "$ROOT/dist" "mr-li-$PLATFORM"
 echo "Built: $ROOT/dist/mr-li-$PLATFORM.tar.gz"

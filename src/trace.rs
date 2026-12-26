@@ -149,14 +149,93 @@ struct TestRouteReq {
     text: String,
 }
 
-async fn api_traces(State(hub): State<Arc<TraceHub>>) -> Json<Vec<SessionTrace>> {
-    Json(hub.list())
+#[derive(Clone)]
+struct ServerState {
+    hub: Arc<TraceHub>,
+    cfg: Arc<crate::config::Config>,
+    registry: Arc<crate::plugin::PluginRegistry>,
+}
+
+async fn api_traces(State(state): State<ServerState>) -> Json<Vec<SessionTrace>> {
+    Json(state.hub.list())
+}
+
+async fn api_plugins(
+    State(state): State<ServerState>,
+) -> Json<Vec<crate::plugin::PluginStatus>> {
+    Json(state.registry.statuses())
+}
+
+async fn api_schedules(
+    State(state): State<ServerState>,
+) -> Json<Vec<crate::plugin::ScheduledJobSpec>> {
+    Json(state.registry.scheduled_jobs(&state.cfg))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DashboardCoreStatus {
+    pub feishu_configured: bool,
+    pub openrouter_configured: bool,
+    pub ha_configured: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DashboardOverview {
+    pub assistant_name: String,
+    pub profile_dir: Option<String>,
+    pub service_prefix: String,
+    pub location: crate::profile::ResolvedLocation,
+    pub plugins_total: usize,
+    pub plugins_enabled: usize,
+    pub schedules_total: usize,
+    pub core: DashboardCoreStatus,
+}
+
+async fn api_dashboard_overview(State(state): State<ServerState>) -> Json<DashboardOverview> {
+    let plugins = state.registry.statuses();
+    let plugins_total = plugins.len();
+    let plugins_enabled = plugins.iter().filter(|p| p.enabled).count();
+    let schedules_total = state.registry.scheduled_jobs(&state.cfg).len();
+    let assistant_name = state
+        .cfg
+        .profile
+        .assistant_name()
+        .unwrap_or("Mr.Li")
+        .to_string();
+    let profile_dir = state
+        .cfg
+        .profile
+        .source_dir
+        .as_ref()
+        .map(|p| p.display().to_string());
+    let service_prefix = state.cfg.service_label_prefix.clone();
+    let location = state.cfg.profile.resolved_location();
+    let core = DashboardCoreStatus {
+        feishu_configured: !state.cfg.app_id.trim().is_empty()
+            && !state.cfg.app_secret.trim().is_empty(),
+        openrouter_configured: !state.cfg.openrouter_api_key.trim().is_empty(),
+        ha_configured: state.cfg.home_assistant.is_some(),
+    };
+    Json(DashboardOverview {
+        assistant_name,
+        profile_dir,
+        service_prefix,
+        location,
+        plugins_total,
+        plugins_enabled,
+        schedules_total,
+        core,
+    })
+}
+
+async fn dashboard_page() -> Html<&'static str> {
+    Html(DASHBOARD_HTML)
 }
 
 async fn api_stream(
-    State(hub): State<Arc<TraceHub>>,
+    State(state): State<ServerState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let mut rx = hub.tx.subscribe();
+    let mut rx = state.hub.tx.subscribe();
     let stream = async_stream(move |tx| async move {
         while let Ok(item) = rx.recv().await {
             if let Ok(data) = serde_json::to_string(&item) {
@@ -190,9 +269,10 @@ impl<T> Stream for ReceiverStream<T> {
 }
 
 async fn api_test_route(
-    State(hub): State<Arc<TraceHub>>,
+    State(state): State<ServerState>,
     Json(req): Json<TestRouteReq>,
 ) -> Json<SessionTrace> {
+    let hub = &state.hub;
     let text = req.text.trim().to_string();
     let decision = crate::router::route(&text).await;
     let trace = match decision {
@@ -268,23 +348,52 @@ async fn ui_page() -> Html<&'static str> {
     Html(TRACE_HTML)
 }
 
-pub async fn serve(data_dir: PathBuf, download_dir: PathBuf) -> Result<()> {
-    let hub = TraceHub::init(&data_dir);
-    let addr = listen_addr();
-    let ha = crate::home_assistant::Settings::load().ok().flatten();
-    let kindle_state = Arc::new(crate::kindle::KindleState::new(ha));
-    crate::kindle::spawn_state_watcher(kindle_state.clone());
-    let app = Router::new()
+pub fn build_app(
+    hub: Arc<TraceHub>,
+    cfg: Arc<crate::config::Config>,
+    ha: Option<Arc<crate::home_assistant::Settings>>,
+) -> Router {
+    let registry = Arc::new(crate::plugin::PluginRegistry::from_config(&cfg));
+    let state = ServerState {
+        hub,
+        cfg: cfg.clone(),
+        registry: registry.clone(),
+    };
+    let base = Router::new()
         .route("/", get(ui_page))
+        .route("/dashboard", get(dashboard_page))
         .route("/debug/traces", get(ui_page))
+        .route("/api/dashboard/overview", get(api_dashboard_overview))
         .route("/api/traces", get(api_traces))
         .route("/api/traces/stream", get(api_stream))
         .route("/api/test-route", post(api_test_route))
-        .with_state(hub)
-        .merge(crate::kindle::router(kindle_state))
-        .merge(crate::download::router(download_dir));
+        .route("/api/plugins", get(api_plugins))
+        .route("/api/schedules", get(api_schedules))
+        .with_state(state);
+    registry.merge_http_routers(base, &cfg, ha)
+}
+
+pub async fn serve(data_dir: PathBuf, download_dir: PathBuf) -> Result<()> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut cfg = crate::config::Config::standalone_download(cwd.clone());
+    cfg.data_dir = data_dir;
+    cfg.download_dir = download_dir;
+    cfg.profile = crate::profile::Profile::load(&cwd);
+    cfg.home_assistant = crate::home_assistant::Settings::load().ok().flatten();
+    serve_with_config(cfg).await
+}
+
+pub async fn serve_with_config(cfg: crate::config::Config) -> Result<()> {
+    let hub = TraceHub::init(&cfg.data_dir);
+    let addr = listen_addr();
+    let ha = cfg
+        .home_assistant
+        .clone()
+        .or_else(|| crate::home_assistant::Settings::load().ok().flatten())
+        .map(Arc::new);
+    let app = build_app(hub, Arc::new(cfg), ha);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!(addr = %addr, "Web 服务已启动（Trace: / ，Kindle 中控: /kindle ，共享下载: /downloads/）");
+    tracing::info!(addr = %addr, "Web 服务已启动（Control UI: /dashboard ，Trace: /debug/traces ，Kindle 中控: /kindle ，共享下载: /downloads/ ，插件: /api/plugins）");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -434,3 +543,302 @@ load();
 </script>
 </body>
 </html>"#;
+
+const DASHBOARD_HTML: &str = r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Mr.Li Control UI</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --panel:#11161d; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --off:#6e7681; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif; padding:24px 20px 48px; line-height:1.5; }
+  .wrap { max-width:1120px; margin:0 auto; }
+  header { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; flex-wrap:wrap; margin-bottom:20px; padding-bottom:16px; border-bottom:1px solid var(--border); }
+  h1 { font-size:22px; margin:0 0 4px; }
+  h2 { font-size:16px; margin:0 0 12px; display:flex; align-items:center; justify-content:space-between; }
+  .sub { color:var(--muted); font-size:13px; }
+  .nav { display:flex; gap:8px; flex-wrap:wrap; }
+  .nav a { color:var(--text); text-decoration:none; background:var(--card); border:1px solid var(--border); padding:7px 12px; border-radius:8px; font-size:13px; font-weight:500; }
+  .nav a:hover { border-color:var(--accent); color:var(--accent); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin-bottom:20px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }
+  .section { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:18px; margin-bottom:18px; }
+  .label { color:var(--muted); font-size:12px; margin-bottom:6px; }
+  .val { font-size:18px; font-weight:600; word-break:break-all; }
+  .small { font-size:12px; color:var(--muted); margin-top:4px; word-break:break-all; }
+  .badges { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
+  .badge { display:inline-flex; align-items:center; gap:5px; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600; }
+  .b-ok { background:rgba(63,185,80,.16); color:var(--ok); }
+  .b-off { background:rgba(110,118,129,.18); color:var(--muted); }
+  .b-cat { background:rgba(88,166,255,.16); color:var(--accent); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--border); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; font-size:12px; }
+  tr:last-child td { border-bottom:none; }
+  code { background:var(--panel); border:1px solid var(--border); padding:2px 6px; border-radius:5px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:#c9d1d9; }
+  pre { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:12px; overflow:auto; font-size:12px; color:#c9d1d9; margin:8px 0 0; }
+  .cmd-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:12px; }
+  .cmd-box { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:12px; }
+  .cmd-title { font-size:13px; font-weight:600; margin-bottom:6px; }
+  .muted { color:var(--muted); }
+  button.refresh { background:#238636; color:#fff; border:none; padding:6px 12px; border-radius:8px; cursor:pointer; font-size:12px; font-weight:600; }
+  button.refresh:hover { opacity:.9; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1 id="title">Mr.Li Control UI</h1>
+      <div class="sub" id="subtitle">本地离线控制台 · Core + Plugins + Schedules + AI Agents</div>
+    </div>
+    <div class="nav">
+      <a href="/debug/traces">Session Traces</a>
+      <a href="/downloads">Downloads</a>
+      <a href="/kindle">Kindle 中控</a>
+      <button class="refresh" onclick="loadAll()">刷新状态</button>
+    </div>
+  </header>
+
+  <section id="overview">
+    <div class="grid">
+      <div class="card">
+        <div class="label">Core 通道与引擎</div>
+        <div class="badges" id="core-badges"><span class="badge b-off">加载中...</span></div>
+        <div class="small" id="service-prefix">Service Prefix: --</div>
+      </div>
+      <div class="card">
+        <div class="label">Profile 配置</div>
+        <div class="val" id="assistant-name">--</div>
+        <div class="small" id="profile-dir">未加载自定义 Profile（使用通用默认值）</div>
+      </div>
+      <div class="card">
+        <div class="label">地理位置与时区</div>
+        <div class="val" id="location-city">未配置</div>
+        <div class="small" id="location-detail">--</div>
+      </div>
+      <div class="card">
+        <div class="label">能力与任务总览</div>
+        <div class="val" id="counts">--</div>
+        <div class="small" id="counts-sub">--</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="plugins-section">
+    <h2>
+      <span>Plugins 插件列表</span>
+      <span class="sub">通过 <code>profiles/personal/profile.json</code> 的 <code>plugins.enabled</code> 控制启停</span>
+    </h2>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr><th>ID</th><th>名称 / 说明</th><th>分类</th><th>状态</th><th>命令与 HTTP 挂载</th><th>CLI 管理提示</th></tr>
+        </thead>
+        <tbody id="plugins-body"><tr><td colspan="6" class="muted">加载中...</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="section" id="schedules-section">
+    <h2>
+      <span>Schedules 定时任务</span>
+      <span class="sub">汇总已启用插件内置任务 + <code>schedules.json</code> 自定义任务</span>
+    </h2>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr><th>ID</th><th>名称</th><th>计划</th><th>来源</th><th>状态</th><th>说明</th></tr>
+        </thead>
+        <tbody id="schedules-body"><tr><td colspan="6" class="muted">加载中...</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="section" id="agents-section">
+    <h2>
+      <span>AI Agents &amp; Onboarding 自助接入</span>
+      <span class="sub">开箱即用命令参考</span>
+    </h2>
+    <div class="cmd-grid">
+      <div class="cmd-box">
+        <div class="cmd-title">1. 一键引导向导（Onboard）</div>
+        <div class="small">初始化个人 Profile、城市、核心通道与插件开关</div>
+        <pre>scripts/mrli.sh onboard --quickstart
+scripts/mrli.sh onboard --manual</pre>
+      </div>
+      <div class="cmd-box">
+        <div class="cmd-title">2. AI Agent 后端配置（OpenRouter / OpenCode / CLI）</div>
+        <div class="small">查看支持的 AI 后端、引导配置密钥并做只读体检</div>
+        <pre>scripts/mrli.sh agent list
+scripts/mrli.sh agent setup
+scripts/mrli.sh agent test</pre>
+      </div>
+      <div class="cmd-box">
+        <div class="cmd-title">3. MCP 工具与后台服务</div>
+        <div class="small">查看内置 MCP 能力与 launchd 服务状态</div>
+        <pre>mr-li builtin-mcp   # 内置工具 MCP
+mr-li ha-mcp        # Home Assistant MCP
+scripts/mrli.sh service status user</pre>
+      </div>
+    </div>
+  </section>
+</div>
+<script>
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+function badge(ok, onText, offText) {
+  return `<span class="badge ${ok ? 'b-ok' : 'b-off'}">${ok ? '● ' + onText : '○ ' + offText}</span>`;
+}
+
+async function loadAll() {
+  try {
+    const [ovRes, plRes, scRes] = await Promise.all([
+      fetch('/api/dashboard/overview'),
+      fetch('/api/plugins'),
+      fetch('/api/schedules')
+    ]);
+    const ov = await ovRes.json();
+    const plugins = await plRes.json();
+    const schedules = await scRes.json();
+
+    document.getElementById('title').textContent = `${ov.assistant_name || 'Mr.Li'} · Control UI`;
+    document.getElementById('assistant-name').textContent = ov.assistant_name || 'Mr.Li';
+    document.getElementById('profile-dir').textContent = ov.profile_dir || '未加载自定义 Profile（使用通用默认值）';
+    document.getElementById('service-prefix').textContent = `Service Prefix: ${ov.service_prefix || 'com.mr-li'}`;
+
+    const core = ov.core || {};
+    document.getElementById('core-badges').innerHTML = [
+      badge(core.feishu_configured, '飞书已配置', '飞书未配置'),
+      badge(core.openrouter_configured, 'OpenRouter 已配置', 'OpenRouter 未配置'),
+      badge(core.ha_configured, 'HA 已连接', 'HA 未配置')
+    ].join('');
+
+    const loc = ov.location || {};
+    document.getElementById('location-city').textContent = loc.city || '未配置城市';
+    const coords = (loc.latitude != null && loc.longitude != null) ? `${loc.latitude}, ${loc.longitude}` : '未解析经纬度';
+    document.getElementById('location-detail').textContent = `${coords} · ${loc.timezone || '默认时区'}`;
+
+    document.getElementById('counts').textContent = `${ov.plugins_enabled} / ${ov.plugins_total} 插件`;
+    document.getElementById('counts-sub').textContent = `已注册定时任务：${ov.schedules_total} 项`;
+
+    const pb = document.getElementById('plugins-body');
+    if (!plugins.length) {
+      pb.innerHTML = '<tr><td colspan="6" class="muted">暂无已注册插件</td></tr>';
+    } else {
+      pb.innerHTML = plugins.map(p => {
+        const cmds = (p.commands || []).map(c => `<code>${esc(c)}</code>`).join(' ');
+        const mounts = (p.http_mounts || []).map(m => `<code>${esc(m)}</code>`).join(' ');
+        const combined = [cmds, mounts].filter(Boolean).join('<br/>') || '<span class="muted">-</span>';
+        return `<tr>
+          <td><code>${esc(p.id)}</code></td>
+          <td><b>${esc(p.name)}</b><div class="small">${esc(p.description)}</div></td>
+          <td><span class="badge b-cat">${esc(p.category)}</span></td>
+          <td>${badge(p.enabled, '已启用', '已禁用')}</td>
+          <td>${combined}</td>
+          <td><code>scripts/mrli.sh plugin ${esc(p.id)} status</code></td>
+        </tr>`;
+      }).join('');
+    }
+
+    const sb = document.getElementById('schedules-body');
+    if (!schedules.length) {
+      sb.innerHTML = '<tr><td colspan="6" class="muted">当前无定时任务</td></tr>';
+    } else {
+      sb.innerHTML = schedules.map(s => `<tr>
+        <td><code>${esc(s.id)}</code></td>
+        <td><b>${esc(s.name)}</b></td>
+        <td><code>${esc(s.schedule)}</code></td>
+        <td><code>${esc(s.source)}</code></td>
+        <td>${badge(s.enabled, '启用', '停用')}</td>
+        <td>${esc(s.description)}</td>
+      </tr>`).join('');
+    }
+  } catch (err) {
+    document.getElementById('subtitle').textContent = '加载失败：' + err;
+  }
+}
+
+loadAll();
+</script>
+</body>
+</html>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::ScheduleSpec;
+
+    fn test_state(cfg: crate::config::Config) -> ServerState {
+        let dir = std::env::temp_dir().join(format!("mr-li-trace-test-{}", Uuid::new_v4()));
+        let hub = TraceHub::init(&dir);
+        let cfg = Arc::new(cfg);
+        let registry = Arc::new(crate::plugin::PluginRegistry::from_config(&cfg));
+        ServerState { hub, cfg, registry }
+    }
+
+    #[tokio::test]
+    async fn api_plugins_and_schedules_reflect_registry_state() {
+        let mut cfg = crate::config::Config::fixture();
+        cfg.profile.plugins.enabled = vec!["ha".into(), "news".into()];
+        cfg.news_enabled = true;
+        cfg.profile.schedules.push(ScheduleSpec {
+            id: "bedtime".into(),
+            name: "晚间关灯".into(),
+            cron: "0 22 * * *".into(),
+            enabled: true,
+            action_type: "ha_service".into(),
+            target: "light.bedroom".into(),
+        });
+        let state = test_state(cfg.clone());
+        let Json(plugins) = api_plugins(State(state.clone())).await;
+        assert_eq!(plugins.len(), 13);
+        assert_eq!(plugins.iter().filter(|p| p.enabled).count(), 2);
+        assert!(plugins.iter().any(|p| p.id == "ha" && p.enabled));
+        assert!(plugins.iter().any(|p| p.id == "kindle" && !p.enabled));
+
+        let Json(schedules) = api_schedules(State(state.clone())).await;
+        assert!(schedules.iter().any(|s| s.id == "news" && s.source == "plugin:news"));
+        assert!(schedules.iter().any(|s| s.id == "bedtime" && s.source == "profile"));
+        assert!(!schedules.iter().any(|s| s.id == "posture"));
+
+        // Ensure router merges cleanly without panicking (both minimal and full).
+        let _minimal_router = build_app(state.hub.clone(), Arc::new(cfg), None);
+        let full_cfg = Arc::new(crate::config::Config::fixture());
+        let _full_router = build_app(state.hub, full_cfg, None);
+    }
+
+    #[tokio::test]
+    async fn dashboard_page_and_overview_api_work() {
+        let mut cfg = crate::config::Config::fixture();
+        cfg.profile.assistant_name = Some("Studio Assistant".into());
+        cfg.profile.location.city = Some("Tokyo".into());
+        cfg.profile.plugins.enabled = vec!["ha".into(), "kindle".into()];
+        cfg.openrouter_api_key = "sk-test-key".into();
+
+        let state = test_state(cfg);
+        let Html(html) = dashboard_page().await;
+        assert!(html.contains("Control UI"));
+        assert!(html.contains("/api/dashboard/overview"));
+        assert!(html.contains("/api/plugins"));
+        assert!(html.contains("/api/schedules"));
+        assert!(html.contains("scripts/mrli.sh onboard"));
+
+        let Json(overview) = api_dashboard_overview(State(state)).await;
+        assert_eq!(overview.assistant_name, "Studio Assistant");
+        assert_eq!(overview.service_prefix, crate::service::DEFAULT_SERVICE_PREFIX);
+        assert_eq!(overview.location.city.as_deref(), Some("Tokyo"));
+        assert_eq!(overview.location.latitude, Some(35.6762));
+        assert_eq!(overview.location.longitude, Some(139.6503));
+        assert_eq!(overview.location.timezone.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(overview.plugins_total, 13);
+        assert_eq!(overview.plugins_enabled, 2);
+        assert!(overview.core.feishu_configured);
+        assert!(overview.core.openrouter_configured);
+        assert!(!overview.core.ha_configured);
+    }
+}

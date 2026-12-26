@@ -29,7 +29,7 @@ const WELCOME_MIN_CHARS: usize = 12;
 const WELCOME_MAX_CHARS: usize = 110;
 const WELCOME_SYNTH_TIMEOUT: Duration = Duration::from_secs(45);
 
-const WELCOME_SYSTEM_PROMPT: &str = "你是家庭语音助手“李老师”。主人刚回到家，请自由发挥生成一段自然、温暖、有生活气息的中文欢迎语。要求：1）长度控制在 40 到 85 个字之间，适合语音朗读；2）不要报日期、星期或天气；3）如果提供了孩子今天的作业情况，自然顺带提一下进展（如完成了几项、还有哪项待做或待检查），没提供时就轻松关心休息；4）风格像熟悉靠谱的家人朋友，不要肉麻或套模板，不要和历史欢迎语重复；5）只输出欢迎语本身，纯中文口语，不要引号、emoji、标题或解释。";
+const WELCOME_SYSTEM_PROMPT: &str = "你是家庭语音助手。主人刚回到家，请自由发挥生成一段自然、温暖、有生活气息的中文欢迎语。要求：1）长度控制在 40 到 85 个字之间，适合语音朗读；2）不要报日期、星期或天气；3）如果提供了今天的任务或作业进展，自然顺带提一下，没提供时就轻松关心休息；4）风格像熟悉靠谱的家人朋友，不要肉麻或套模板，不要和历史欢迎语重复；5）只输出欢迎语本身，纯中文口语，不要引号、emoji、标题或解释。";
 
 const FALLBACK_WELCOMES: &[&str] = &[
     "欢迎回家！外面奔波辛苦了，先换双鞋喝口水，把包放下好好喘口气，家里一切都安稳着呢。",
@@ -62,8 +62,16 @@ fn is_sleep_dropout_time(hour: u32, minute: u32) -> bool {
     hour * 60 + minute < SLEEP_DROPOUT_END_MINUTES
 }
 
-fn target_entity() -> String {
-    music::local_setting("MR_LI_WELCOME_ENTITY", "person.jia_ting_guan_li_yuan")
+fn target_entity(cfg: &Config) -> Option<String> {
+    let configured = music::local_setting("MR_LI_WELCOME_ENTITY", "");
+    if !configured.trim().is_empty() {
+        return Some(configured.trim().to_string());
+    }
+    cfg.profile.welcome_person_entity().map(str::to_owned)
+}
+
+fn welcome_system_prompt(cfg: &Config) -> &str {
+    cfg.profile.welcome_prompt().unwrap_or(WELCOME_SYSTEM_PROMPT)
 }
 
 fn history_path(cfg: &Config) -> PathBuf {
@@ -277,7 +285,7 @@ async fn generate_welcome_text(
     history: &[String],
 ) -> (String, &'static str) {
     let prompt = build_welcome_prompt(homework_summary, history);
-    match news::call_llm(cfg, WELCOME_SYSTEM_PROMPT, &prompt, 4096, "生成欢迎语").await {
+    match news::call_llm(cfg, welcome_system_prompt(cfg), &prompt, 4096, "生成欢迎语").await {
         Ok(raw) => {
             if let Some(cleaned) = sanitize_welcome_text(&raw)
                 && !history.iter().any(|h| h == &cleaned)
@@ -343,10 +351,10 @@ pub async fn command(cfg: &Config, mode: &str) -> Result<()> {
 }
 
 pub async fn maintain(cfg: Arc<Config>) {
-    let entity = target_entity();
-    if entity.trim().is_empty() {
+    let Some(entity) = target_entity(&cfg) else {
+        tracing::info!("未配置欢迎回家人员实体，欢迎回家功能不启用");
         return;
-    }
+    };
     let Some(ha) = cfg.home_assistant.clone() else {
         tracing::info!("未配置 HA，欢迎回家功能不启用");
         return;
@@ -516,5 +524,21 @@ mod tests {
         let first = pick_fallback_welcome(&[], 3);
         let second = pick_fallback_welcome(std::slice::from_ref(&first), 3);
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn profile_overrides_welcome_entity_and_prompt() {
+        let mut cfg = Config::fixture();
+        assert_eq!(welcome_system_prompt(&cfg), WELCOME_SYSTEM_PROMPT);
+        if music::local_setting("MR_LI_WELCOME_ENTITY", "").trim().is_empty() {
+            assert_eq!(target_entity(&cfg), None);
+        }
+
+        cfg.profile.devices.welcome_person_entity = Some("person.alex".into());
+        cfg.profile.prompts.welcome = Some("Custom welcome system prompt".into());
+        assert_eq!(welcome_system_prompt(&cfg), "Custom welcome system prompt");
+        if music::local_setting("MR_LI_WELCOME_ENTITY", "").trim().is_empty() {
+            assert_eq!(target_entity(&cfg), Some("person.alex".to_string()));
+        }
     }
 }

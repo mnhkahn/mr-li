@@ -345,11 +345,11 @@ pub async fn command(cfg: &Config, mode: &str) -> Result<()> {
 pub async fn maintain(cfg: Arc<Config>) {
     let entity = target_entity();
     if entity.trim().is_empty() {
-        return;
+        return std::future::pending::<()>().await;
     }
     let Some(ha) = cfg.home_assistant.clone() else {
         tracing::info!("未配置 HA，欢迎回家功能不启用");
-        return;
+        return std::future::pending::<()>().await;
     };
     loop {
         match home_assistant::EventStream::open(&ha).await {
@@ -516,5 +516,20 @@ mod tests {
         let first = pick_fallback_welcome(&[], 3);
         let second = pick_fallback_welcome(std::slice::from_ref(&first), 3);
         assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn maintain_stays_pending_when_unconfigured() {
+        let mut cfg = Config::fixture();
+        cfg.home_assistant = None;
+        let res = tokio::time::timeout(
+            Duration::from_millis(50),
+            maintain(Arc::new(cfg)),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "maintain() must stay pending instead of returning early and terminating tokio::select!"
+        );
     }
 }

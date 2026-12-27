@@ -17,7 +17,7 @@ import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
-ALLOWED = {'bin', 'scripts', 'resource', 'models', 'README.md', '.env.example', 'opencode.example.json'}
+ALLOWED = {'bin', 'scripts', 'resource', 'profiles', 'models', 'README.md', '.env.example', 'opencode.example.json'}
 MANIFEST = 'release.json'
 FAILED_BACKOFF_SECONDS = (600, 1800, 3600)
 HA_COMPONENTS_PATH = 'hardware/home-assistant/custom_components'
@@ -185,20 +185,36 @@ def restart(domain):
         run(['/bin/launchctl', 'kickstart', '-k', domain + '/com.cyeam.mr-li.' + name])
 
 
-def healthy(root, since, data_dir=None):
-    # A fresh heartbeat confirms the NEW process started, unlike probe alone.
+def healthy(root, since, data_dir=None, timeout_seconds=90, poll_interval=2):
+    # Require two fresh heartbeat updates from the SAME live process (gap <= 10s),
+    # so a crash-looping bridge that writes one heartbeat and exits immediately cannot pass.
     heartbeat = (data_dir or root / '.data') / 'heartbeat'
-    deadline = time.monotonic() + 90
+    deadline = time.monotonic() + timeout_seconds
+    first_hb = None
     while time.monotonic() < deadline:
-        if heartbeat.exists() and heartbeat.stat().st_mtime > since:
-            try:
-                result = subprocess.run([str(root / 'scripts/run.sh'), 'health'], cwd=root, timeout=10,
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if result.returncode == 0:
-                    return
-            except subprocess.TimeoutExpired:
-                pass
-        time.sleep(2)
+        if heartbeat.exists():
+            mtime = heartbeat.stat().st_mtime
+            if mtime > since:
+                if first_hb is None:
+                    first_hb = mtime
+                elif mtime > first_hb:
+                    if mtime - first_hb <= 10:
+                        try:
+                            result = subprocess.run(
+                                [str(root / 'scripts/run.sh'), 'health'],
+                                cwd=root,
+                                timeout=10,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                            if result.returncode == 0:
+                                return
+                        except subprocess.TimeoutExpired:
+                            pass
+                    else:
+                        # Large gap suggests launchd restarted a crashed process; re-anchor.
+                        first_hb = mtime
+        time.sleep(poll_interval)
     raise RuntimeError('New service failed health check within 90 seconds')
 
 

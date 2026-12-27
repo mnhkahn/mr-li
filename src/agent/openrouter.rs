@@ -256,9 +256,7 @@ impl OpenRouterBackend {
         }
         let binding = {
             let pool = self.mcp.lock().await;
-            pool.bindings
-                .get(name)
-                .map(|b| (b.transport.clone(), b.original_name.clone()))
+            resolve_mcp_binding(&pool, name)
         };
         let Some((transport, orig_name)) = binding else {
             return format!("未知工具: {name}");
@@ -796,8 +794,47 @@ fn trim_history(history: &mut Vec<Message>, max_messages: usize) {
     }
 }
 
+fn resolve_mcp_binding(pool: &McpPool, name: &str) -> Option<(McpTransport, String)> {
+    if let Some(b) = pool.bindings.get(name) {
+        return Some((b.transport.clone(), b.original_name.clone()));
+    }
+    let trimmed = name.trim();
+    if trimmed != name
+        && let Some(b) = pool.bindings.get(trimmed)
+    {
+        return Some((b.transport.clone(), b.original_name.clone()));
+    }
+    // 兼容模型按原始 MCP 工具名调用（如 ha_devices、teacher_download）
+    let mut orig_matches = pool
+        .bindings
+        .values()
+        .filter(|b| b.original_name == trimmed);
+    if let Some(first) = orig_matches.next()
+        && orig_matches.next().is_none()
+    {
+        return Some((first.transport.clone(), first.original_name.clone()));
+    }
+    // 兼容旧历史会话中残留的双重前缀（如 teacher_teacher_download）
+    let mut suffix_matches = pool.bindings.values().filter(|b| {
+        trimmed
+            .strip_suffix(&b.original_name)
+            .is_some_and(|prefix| prefix.ends_with('_'))
+    });
+    if let Some(first) = suffix_matches.next()
+        && suffix_matches.next().is_none()
+    {
+        return Some((first.transport.clone(), first.original_name.clone()));
+    }
+    None
+}
+
 fn sanitize_tool_name(server: &str, tool: &str) -> String {
-    let raw = format!("{server}_{tool}");
+    let prefix = format!("{server}_");
+    let raw = if tool.starts_with(&prefix) {
+        tool.to_string()
+    } else {
+        format!("{server}_{tool}")
+    };
     let mut out: String = raw
         .chars()
         .map(|c| {
@@ -1031,6 +1068,62 @@ mod tests {
         backend.validate("restored-after-restart").await?;
         assert!(backend.validate("").await.is_err());
         Ok(())
+    }
+
+    #[test]
+    fn mcp_tool_names_deduplicate_prefix_and_resolve_aliases() {
+        assert_eq!(
+            sanitize_tool_name("teacher", "teacher_download"),
+            "teacher_download"
+        );
+        assert_eq!(
+            sanitize_tool_name("home_assistant", "ha_devices"),
+            "home_assistant_ha_devices"
+        );
+
+        let mut pool = McpPool::default();
+        let dummy_transport = McpTransport::Http {
+            url: "http://127.0.0.1:0/mcp".into(),
+            http: reqwest::Client::new(),
+            session_id: None,
+        };
+        register_mcp_tools(
+            &mut pool,
+            "teacher",
+            &json!({
+                "tools": [
+                    {"name": "teacher_download", "description": "download & search torrents"}
+                ]
+            }),
+            dummy_transport.clone(),
+        );
+        register_mcp_tools(
+            &mut pool,
+            "home_assistant",
+            &json!({
+                "tools": [
+                    {"name": "ha_devices", "description": "list HA devices"}
+                ]
+            }),
+            dummy_transport,
+        );
+
+        let (_, orig) = resolve_mcp_binding(&pool, "teacher_download")
+            .expect("teacher_download should resolve");
+        assert_eq!(orig, "teacher_download");
+
+        let (_, orig_legacy) = resolve_mcp_binding(&pool, "teacher_teacher_download")
+            .expect("legacy double-prefixed teacher_teacher_download should resolve");
+        assert_eq!(orig_legacy, "teacher_download");
+
+        let (_, ha_full) = resolve_mcp_binding(&pool, "home_assistant_ha_devices")
+            .expect("home_assistant_ha_devices should resolve");
+        assert_eq!(ha_full, "ha_devices");
+        let (_, ha_short) = resolve_mcp_binding(&pool, "ha_devices")
+            .expect("short alias ha_devices should resolve");
+        assert_eq!(ha_short, "ha_devices");
+
+        assert!(resolve_mcp_binding(&pool, "nonexistent_tool").is_none());
     }
 
     #[tokio::test]

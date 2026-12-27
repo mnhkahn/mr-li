@@ -378,6 +378,43 @@ class DeploymentTests(unittest.TestCase):
                                                        self.git('rev-parse', 'HEAD')))
         run_mock.assert_not_called()
 
+    def test_profiles_directory_is_allowed_in_package(self):
+        (self.package / 'profiles/example').mkdir(parents=True)
+        (self.package / 'profiles/example/profile.json').write_text('{"assistant_name":"Test"}\n')
+        value = auto.manifest(self.package, self.source)
+        self.assertIn('profiles/example/profile.json', value['files'])
+        auto.validate(self.package)
+
+    def test_healthy_requires_consecutive_heartbeats_from_live_process(self):
+        import os
+        import threading
+        import time
+
+        data_dir = self.root / '.data'
+        hb = data_dir / 'heartbeat'
+        since = time.time() - 1.0
+
+        # Single heartbeat from a crash-exiting process must NOT pass health check.
+        hb.write_text('1')
+        with self.assertRaises(RuntimeError):
+            auto.healthy(self.root, since, data_dir=data_dir, timeout_seconds=0.3, poll_interval=0.05)
+
+        # Two consecutive heartbeats within 10s from a live process MUST pass.
+        hb.write_text('1')
+        os.utime(hb, (since + 0.5, since + 0.5))
+
+        def second_tick():
+            time.sleep(0.1)
+            hb.write_text('2')
+            os.utime(hb, (since + 2.5, since + 2.5))
+
+        t = threading.Thread(target=second_tick)
+        t.start()
+        try:
+            auto.healthy(self.root, since, data_dir=data_dir, timeout_seconds=1.5, poll_interval=0.05)
+        finally:
+            t.join()
+
 
 if __name__ == '__main__':
     unittest.main()

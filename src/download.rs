@@ -31,7 +31,7 @@ pub const HELP: &str = "/download <链接...> [选项] 高并发下载文件（�
   --proxy / --clash   强制走 Clash 代理\n\
   --direct / --no-proxy 强制直连（不走代理）\n\
   --name <文件名>      指定保存文件名（仅单链接有效）\n\
-  --dir <子目录>       保存到子目录（支持多级树结构，如 movies/2026）\n\
+  --dir <子目录>       保存到子目录（省略时电影自动归入 movies/、剧集自动归入 tv/）\n\
   -x <1-16>           单文件并发连接数（默认 16）\n\
 管理：\n\
   /download list                 查看进行中任务与最近记录\n\
@@ -301,34 +301,412 @@ fn bencode_skip(data: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
     }
 }
 
-/// Extract the actual downloaded file or folder name (`info.name.utf-8` / `info.name`) from a .torrent file.
-pub fn extract_torrent_display_name(bytes: &[u8]) -> Option<String> {
+/// Extract `info.name` and multi-file relative paths (`info.files[*].path`) from a .torrent file.
+fn extract_torrent_info_paths(bytes: &[u8]) -> (Option<String>, Vec<String>) {
     if bytes.first() != Some(&b'd') {
-        return None;
+        return (None, Vec::new());
     }
     let mut pos = 1;
     while pos < bytes.len() && bytes[pos] != b'e' {
-        let key = bencode_read_bytes(bytes, &mut pos)?;
+        let Some(key) = bencode_read_bytes(bytes, &mut pos) else {
+            break;
+        };
         if key == b"info" && bytes.get(pos) == Some(&b'd') {
             pos += 1;
             let mut utf8_name: Option<String> = None;
             let mut fallback_name: Option<String> = None;
+            let mut files: Vec<String> = Vec::new();
             while pos < bytes.len() && bytes[pos] != b'e' {
-                let ikey = bencode_read_bytes(bytes, &mut pos)?;
+                let Some(ikey) = bencode_read_bytes(bytes, &mut pos) else {
+                    break;
+                };
                 if ikey == b"name.utf-8" {
-                    let val = bencode_read_bytes(bytes, &mut pos)?;
+                    let Some(val) = bencode_read_bytes(bytes, &mut pos) else {
+                        break;
+                    };
                     utf8_name = clean_display_name(&String::from_utf8_lossy(val));
                 } else if ikey == b"name" {
-                    let val = bencode_read_bytes(bytes, &mut pos)?;
+                    let Some(val) = bencode_read_bytes(bytes, &mut pos) else {
+                        break;
+                    };
                     fallback_name = clean_display_name(&String::from_utf8_lossy(val));
-                } else {
-                    bencode_skip(bytes, &mut pos, 1)?;
+                } else if ikey == b"files" && bytes.get(pos) == Some(&b'l') {
+                    pos += 1;
+                    while pos < bytes.len() && bytes[pos] != b'e' {
+                        if bytes.get(pos) != Some(&b'd') {
+                            if bencode_skip(bytes, &mut pos, 2).is_none() {
+                                break;
+                            }
+                            continue;
+                        }
+                        pos += 1;
+                        let mut utf8_path: Option<Vec<String>> = None;
+                        let mut fallback_path: Option<Vec<String>> = None;
+                        while pos < bytes.len() && bytes[pos] != b'e' {
+                            let Some(fkey) = bencode_read_bytes(bytes, &mut pos) else {
+                                break;
+                            };
+                            if (fkey == b"path.utf-8" || fkey == b"path")
+                                && bytes.get(pos) == Some(&b'l')
+                            {
+                                pos += 1;
+                                let mut segs = Vec::new();
+                                while pos < bytes.len() && bytes[pos] != b'e' {
+                                    let Some(seg) = bencode_read_bytes(bytes, &mut pos) else {
+                                        break;
+                                    };
+                                    segs.push(String::from_utf8_lossy(seg).into_owned());
+                                }
+                                if bytes.get(pos) == Some(&b'e') {
+                                    pos += 1;
+                                }
+                                if !segs.is_empty() {
+                                    if fkey == b"path.utf-8" {
+                                        utf8_path = Some(segs);
+                                    } else {
+                                        fallback_path = Some(segs);
+                                    }
+                                }
+                            } else if bencode_skip(bytes, &mut pos, 3).is_none() {
+                                break;
+                            }
+                        }
+                        if bytes.get(pos) == Some(&b'e') {
+                            pos += 1;
+                        }
+                        if let Some(segs) = utf8_path.or(fallback_path) {
+                            files.push(segs.join("/"));
+                        }
+                    }
+                    if bytes.get(pos) == Some(&b'e') {
+                        pos += 1;
+                    }
+                } else if bencode_skip(bytes, &mut pos, 1).is_none() {
+                    break;
                 }
             }
-            return utf8_name.or(fallback_name);
-        } else {
-            bencode_skip(bytes, &mut pos, 0)?;
+            return (utf8_name.or(fallback_name), files);
+        } else if bencode_skip(bytes, &mut pos, 0).is_none() {
+            break;
         }
+    }
+    (None, Vec::new())
+}
+
+/// Extract the actual downloaded file or folder name (`info.name.utf-8` / `info.name`) from a .torrent file.
+pub fn extract_torrent_display_name(bytes: &[u8]) -> Option<String> {
+    extract_torrent_info_paths(bytes).0
+}
+
+fn file_extension_lower(name: &str) -> Option<String> {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let (_, ext) = base.rsplit_once('.')?;
+    let ext = ext.trim();
+    (!ext.is_empty() && ext.len() <= 8).then(|| ext.to_ascii_lowercase())
+}
+
+fn is_video_file_name(name: &str) -> bool {
+    matches!(
+        file_extension_lower(name).as_deref(),
+        Some(
+            "mkv" | "mp4" | "avi" | "mov" | "m4v" | "ts" | "m2ts" | "webm" | "wmv" | "flv" | "rmvb"
+        )
+    )
+}
+
+fn is_non_video_file_name(name: &str) -> bool {
+    matches!(
+        file_extension_lower(name).as_deref(),
+        Some(
+            "zip"
+                | "tar"
+                | "gz"
+                | "tgz"
+                | "xz"
+                | "bz2"
+                | "7z"
+                | "rar"
+                | "dmg"
+                | "pkg"
+                | "exe"
+                | "msi"
+                | "apk"
+                | "ipa"
+                | "deb"
+                | "rpm"
+                | "epub"
+                | "pdf"
+                | "mobi"
+                | "azw3"
+                | "mp3"
+                | "flac"
+                | "wav"
+                | "aac"
+                | "m4a"
+                | "ogg"
+                | "txt"
+                | "csv"
+                | "json"
+                | "xml"
+                | "docx"
+                | "xlsx"
+                | "pptx"
+        )
+    )
+}
+
+fn ascii_tokens_lower(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_season_episode_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    // S01E01 / S1E02 / S01E01E02
+    if let Some(rest) = bytes.strip_prefix(b"s") {
+        let s_digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=2).contains(&s_digits) {
+            if s_digits == rest.len() {
+                // Standalone two-digit season code like S01 / S02
+                return s_digits == 2;
+            }
+            if let Some(after_e) = rest[s_digits..].strip_prefix(b"e") {
+                let e_digits = after_e.iter().take_while(|b| b.is_ascii_digit()).count();
+                if (1..=3).contains(&e_digits) {
+                    return true;
+                }
+            }
+        }
+    }
+    // EP01 / EP12
+    if let Some(rest) = bytes.strip_prefix(b"ep")
+        && (1..=3).contains(&rest.len())
+        && rest.iter().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    // 1x01 / 02x12 (avoid resolutions like 1920x1080)
+    if let Some((a, b)) = tok.split_once('x')
+        && (1..=2).contains(&a.len())
+        && (2..=3).contains(&b.len())
+        && a.bytes().all(|c| c.is_ascii_digit())
+        && b.bytes().all(|c| c.is_ascii_digit())
+        && let (Ok(season), Ok(ep)) = (a.parse::<u16>(), b.parse::<u16>())
+        && (1..=30).contains(&season)
+        && (1..=200).contains(&ep)
+    {
+        return true;
+    }
+    false
+}
+
+pub fn looks_like_tv_title(title: &str) -> bool {
+    if [
+        "电视剧",
+        "连续剧",
+        "美剧",
+        "英剧",
+        "韩剧",
+        "日剧",
+        "国剧",
+        "台剧",
+        "港剧",
+        "泰剧",
+        "番剧",
+        "全集",
+        "第一季",
+        "第二季",
+        "第三季",
+        "第四季",
+        "第五季",
+    ]
+    .iter()
+    .any(|kw| title.contains(kw))
+    {
+        return true;
+    }
+    // Chinese patterns like 第1季 / 第02集 / 全24集
+    let chars: Vec<char> = title.chars().collect();
+    for i in 0..chars.len() {
+        if matches!(chars[i], '第' | '全') {
+            let mut j = i + 1;
+            let mut saw_digit = false;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                saw_digit = true;
+                j += 1;
+            }
+            if saw_digit && j < chars.len() && matches!(chars[j], '季' | '集' | '话' | '期') {
+                return true;
+            }
+        }
+    }
+
+    let tokens = ascii_tokens_lower(title);
+    for (idx, tok) in tokens.iter().enumerate() {
+        if is_season_episode_token(tok) || tok == "miniseries" {
+            return true;
+        }
+        if tok == "season"
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()) && !n.is_empty())
+        {
+            return true;
+        }
+        if matches!(tok.as_str(), "complete" | "mini")
+            && tokens.get(idx + 1).map(String::as_str) == Some("series")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_movie_or_video_title(title: &str) -> bool {
+    if is_video_file_name(title) {
+        return true;
+    }
+    let lower = title.to_ascii_lowercase();
+    if lower.contains("web-dl") || lower.contains("blu-ray") || lower.contains("dts-hd") {
+        return true;
+    }
+    ascii_tokens_lower(title).iter().any(|tok| {
+        matches!(
+            tok.as_str(),
+            "2160p"
+                | "1080p"
+                | "720p"
+                | "480p"
+                | "4k"
+                | "uhd"
+                | "bluray"
+                | "bdrip"
+                | "brrip"
+                | "remux"
+                | "webdl"
+                | "webrip"
+                | "hdrip"
+                | "dvdrip"
+                | "hdtv"
+                | "x264"
+                | "x265"
+                | "h264"
+                | "h265"
+                | "hevc"
+                | "av1"
+                | "atmos"
+                | "yts"
+                | "rarbg"
+        )
+    })
+}
+
+fn infer_sub_dir_from_search_hit(hit: &crate::torrent_search::TorrentHit) -> Option<&'static str> {
+    match hit.category.trim().to_ascii_lowercase().as_str() {
+        "tv" | "tv shows" | "television" => Some("tv"),
+        "movies" | "movie" | "anime" | "documentaries" => {
+            if looks_like_tv_title(&hit.title) {
+                Some("tv")
+            } else {
+                Some("movies")
+            }
+        }
+        "music" | "games" | "apps" | "books" | "other" | "xxx" => None,
+        _ => infer_sub_dir_from_url(&hit.magnet, Some(&hit.title)),
+    }
+}
+
+pub fn infer_sub_dir_from_url(url: &str, file_name: Option<&str>) -> Option<&'static str> {
+    if url.starts_with("magnet:?") {
+        let name = file_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| magnet_display_name(url))?;
+        if is_non_video_file_name(&name) {
+            return None;
+        }
+        if looks_like_tv_title(&name) {
+            return Some("tv");
+        }
+        if looks_like_movie_or_video_title(&name) {
+            return Some("movies");
+        }
+        return None;
+    }
+    let name = file_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| url_file_name(url))?;
+    if !is_video_file_name(&name) {
+        return None;
+    }
+    if looks_like_tv_title(&name) {
+        Some("tv")
+    } else {
+        Some("movies")
+    }
+}
+
+fn infer_media_sub_dir_for_url(
+    session_key: &str,
+    url: &str,
+    file_name: Option<&str>,
+) -> Option<&'static str> {
+    if url.starts_with("magnet:?")
+        && let Some(hit) = crate::torrent_search::lookup_cached_by_magnet(session_key, url)
+    {
+        return infer_sub_dir_from_search_hit(&hit);
+    }
+    infer_sub_dir_from_url(url, file_name)
+}
+
+pub fn infer_sub_dir_from_torrent(file_name: &str, bytes: &[u8]) -> Option<&'static str> {
+    let (info_name, paths) = extract_torrent_info_paths(bytes);
+    let mut video_paths: Vec<&str> = paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| is_video_file_name(p))
+        .collect();
+    if video_paths.is_empty()
+        && let Some(ref name) = info_name
+        && is_video_file_name(name)
+    {
+        video_paths.push(name.as_str());
+    }
+
+    if !video_paths.is_empty() {
+        let non_sample_videos = video_paths
+            .iter()
+            .filter(|p| {
+                let base = p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase();
+                !base.contains("sample")
+            })
+            .count();
+        if info_name.as_deref().is_some_and(looks_like_tv_title)
+            || looks_like_tv_title(file_name)
+            || video_paths.iter().any(|p| looks_like_tv_title(p))
+            || non_sample_videos >= 3
+        {
+            return Some("tv");
+        }
+        return Some("movies");
+    }
+
+    if info_name.as_deref().is_some_and(is_non_video_file_name) {
+        return None;
+    }
+    if info_name.as_deref().is_some_and(looks_like_tv_title) || looks_like_tv_title(file_name) {
+        return Some("tv");
+    }
+    if info_name
+        .as_deref()
+        .is_some_and(looks_like_movie_or_video_title)
+    {
+        return Some("movies");
     }
     None
 }
@@ -2320,17 +2698,29 @@ pub async fn command_for(
             sub_dir,
             connections,
         } => {
-            let target_dir = resolve_download_dir(cfg, sub_dir.as_deref())?;
+            let explicit_target_dir = if sub_dir.is_some() {
+                Some(resolve_download_dir(cfg, sub_dir.as_deref())?)
+            } else {
+                None
+            };
             let conns = connections.unwrap_or(cfg.download_connections).clamp(1, 16);
             let mut submitted = Vec::with_capacity(urls.len());
             for (idx, url) in urls.into_iter().enumerate() {
                 let (_proxy_url, proxy_label) =
                     resolve_proxy(proxy, &url, &cfg.download_proxy).await?;
                 let req_name = if idx == 0 { file_name.clone() } else { None };
+                let target_dir = match &explicit_target_dir {
+                    Some(dir) => dir.clone(),
+                    None => {
+                        let auto_sub =
+                            infer_media_sub_dir_for_url(session_key, &url, req_name.as_deref());
+                        resolve_download_dir(cfg, auto_sub)?
+                    }
+                };
                 let (id, notify_rx) = mgr
                     .submit(
                         url,
-                        target_dir.clone(),
+                        target_dir,
                         req_name,
                         proxy,
                         proxy_label,
@@ -2431,7 +2821,8 @@ pub async fn submit_torrent_file(
     }
 
     let mgr = global_manager(cfg);
-    let target_dir = resolve_download_dir(cfg, None)?;
+    let auto_sub = infer_sub_dir_from_torrent(file_name, bytes);
+    let target_dir = resolve_download_dir(cfg, auto_sub)?;
     let conns = cfg.download_connections.clamp(1, 16);
     let (id, mut done_rx) = mgr
         .submit_torrent(
@@ -4788,5 +5179,153 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn auto_routes_movies_and_tv_downloads_by_title_category_and_torrent() {
+        // TV title patterns
+        assert!(looks_like_tv_title(
+            "Servant.of.the.People.S01.1080p.NF.WEB-DL.AAC2.0.H.264-EniaHD"
+        ));
+        assert!(looks_like_tv_title("Sluga.naroda.S02E18.2017.WEB-DL.mkv"));
+        assert!(looks_like_tv_title(
+            "Breaking Bad Season 1-5 Complete Series"
+        ));
+        assert!(looks_like_tv_title("人民公仆 第一季 全24集"));
+        assert!(!looks_like_tv_title(
+            "Thor Love and Thunder (2022) 1080p BluRay"
+        ));
+        assert!(!looks_like_tv_title("Superman 2025 1080p WEB-DL HEVC x265"));
+        assert!(!looks_like_tv_title("Top Gun Maverick 2022 1920x1080"));
+
+        // Direct URL / magnet routing
+        assert_eq!(
+            infer_sub_dir_from_url(
+                "magnet:?xt=urn:btih:74c36821bf9766649ea51d082ed330b99047f5b6&dn=Thor.Love.and.Thunder.2022.1080p.BluRay.x264",
+                None
+            ),
+            Some("movies")
+        );
+        assert_eq!(
+            infer_sub_dir_from_url(
+                "magnet:?xt=urn:btih:74c36821bf9766649ea51d082ed330b99047f5b6&dn=Servant.of.the.People.S01.1080p.WEB-DL",
+                None
+            ),
+            Some("tv")
+        );
+        assert_eq!(
+            infer_sub_dir_from_url("https://example.com/CNote-0.5.14-macOS-arm64.zip", None),
+            None
+        );
+        assert_eq!(
+            infer_sub_dir_from_url("https://example.com/The.Odyssey.2026.mp4", None),
+            Some("movies")
+        );
+        assert_eq!(
+            infer_sub_dir_from_url("https://example.com/Show.S01E03.mkv", None),
+            Some("tv")
+        );
+
+        // Cached search category routing
+        let key = "test-auto-route-session";
+        crate::torrent_search::cache_results(
+            key,
+            &[
+                crate::torrent_search::TorrentHit {
+                    title: "Servant of the People".into(),
+                    infohash: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                    size: 10_000_000,
+                    seeders: 10,
+                    leechers: 1,
+                    category: "TV".into(),
+                    magnet: "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                },
+                crate::torrent_search::TorrentHit {
+                    title: "Superman 2025".into(),
+                    infohash: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into(),
+                    size: 2_000_000,
+                    seeders: 50,
+                    leechers: 2,
+                    category: "Movies".into(),
+                    magnet: "magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into(),
+                },
+                crate::torrent_search::TorrentHit {
+                    title: "Some App v1.0".into(),
+                    infohash: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".into(),
+                    size: 500_000,
+                    seeders: 5,
+                    leechers: 0,
+                    category: "Apps".into(),
+                    magnet: "magnet:?xt=urn:btih:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".into(),
+                },
+            ],
+        );
+        assert_eq!(
+            infer_media_sub_dir_for_url(
+                key,
+                "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                None
+            ),
+            Some("tv")
+        );
+        assert_eq!(
+            infer_media_sub_dir_for_url(
+                key,
+                "magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                None
+            ),
+            Some("movies")
+        );
+        assert_eq!(
+            infer_media_sub_dir_for_url(
+                key,
+                "magnet:?xt=urn:btih:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+                None
+            ),
+            None
+        );
+
+        // Torrent bencode inspection (single movie, multi-file movie + sample, multi-episode TV, non-video)
+        let bencode_str = |s: &str| format!("{}:{s}", s.len());
+        let movie_torrent = format!(
+            "d4:infod6:lengthi100e4:name{}12:piece lengthi16384e6:pieces20:01234567890123456789ee",
+            bencode_str("Superman.2025.1080p.mkv")
+        );
+        assert_eq!(
+            infer_sub_dir_from_torrent("random.torrent", movie_torrent.as_bytes()),
+            Some("movies")
+        );
+
+        let movie_with_sample = format!(
+            "d4:infod5:filesld6:lengthi100e4:pathl{}eed6:lengthi10e4:pathl{}eed6:lengthi5e4:pathl{}eee4:name{}12:piece lengthi16384e6:pieces20:01234567890123456789ee",
+            bencode_str("Pirates.2017.1080p.mkv"),
+            bencode_str("sample.mkv"),
+            bencode_str("RARBG.txt"),
+            bencode_str("Pirates.2017.1080p")
+        );
+        assert_eq!(
+            infer_sub_dir_from_torrent("random.torrent", movie_with_sample.as_bytes()),
+            Some("movies")
+        );
+
+        let tv_torrent = format!(
+            "d4:infod5:filesld6:lengthi100e4:pathl{}{}eed6:lengthi100e4:pathl{}{}eed6:lengthi100e4:pathl{}{}eee4:name{}12:piece lengthi16384e6:pieces20:01234567890123456789ee",
+            bencode_str("Season 1"),
+            bencode_str("Ep1.mkv"),
+            bencode_str("Season 1"),
+            bencode_str("Ep2.mkv"),
+            bencode_str("Season 1"),
+            bencode_str("Ep3.mkv"),
+            bencode_str("Servant.of.the.People")
+        );
+        assert_eq!(
+            infer_sub_dir_from_torrent("random.torrent", tv_torrent.as_bytes()),
+            Some("tv")
+        );
+
+        assert_eq!(
+            infer_sub_dir_from_torrent("demo.torrent", &sample_torrent_bytes()),
+            None
+        );
     }
 }

@@ -62,6 +62,17 @@ pub fn resolve_cached_index(session_key: &str, index: usize) -> Result<TorrentHi
     }
     Ok(hits[index - 1].clone())
 }
+
+pub fn lookup_cached_by_magnet(session_key: &str, magnet: &str) -> Option<TorrentHit> {
+    let map = search_cache().lock().unwrap();
+    let find_in = |hits: &Vec<TorrentHit>| hits.iter().find(|h| h.magnet == magnet).cloned();
+    if !session_key.is_empty()
+        && let Some(hit) = map.get(session_key).and_then(find_in)
+    {
+        return Some(hit);
+    }
+    map.get(GLOBAL_CACHE_KEY).and_then(find_in)
+}
 const MAGNET_TRACKERS: [&str; 4] = [
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",

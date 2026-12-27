@@ -361,7 +361,11 @@ impl KindleState {
     }
 
     async fn current_date_note(&self, year: i32, key: &str) -> String {
-        let Some(url) = self.calendar_url.as_deref().filter(|s| !s.trim().is_empty()) else {
+        let Some(url) = self
+            .calendar_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        else {
             return String::new();
         };
         {

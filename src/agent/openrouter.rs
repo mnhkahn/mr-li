@@ -400,11 +400,9 @@ impl OpenRouterBackend {
         let base_messages = {
             let history = session.history.lock().await;
             let mut msgs = Vec::with_capacity(history.len() + 2);
-            if let Some(sys) = build_system_prompt(
-                &skills,
-                !tools.is_empty(),
-                self.cfg.profile.system_prompt(),
-            ) {
+            if let Some(sys) =
+                build_system_prompt(&skills, !tools.is_empty(), self.cfg.profile.system_prompt())
+            {
                 msgs.push(Message::new(Role::System, sys));
             }
             msgs.extend(history.iter().cloned());

@@ -484,7 +484,10 @@ mod tests {
             "ha", "kindle", "download", "jellyfin", "camera", "voice", "music", "news", "welcome",
             "tablet", "wechat", "lamp", "proxy",
         ] {
-            assert!(registry.is_enabled(id), "expected plugin {id} to be enabled");
+            assert!(
+                registry.is_enabled(id),
+                "expected plugin {id} to be enabled"
+            );
         }
     }
 
@@ -520,9 +523,21 @@ mod tests {
 
         let full_registry = PluginRegistry::from_config(&cfg);
         let full_jobs = full_registry.scheduled_jobs(&cfg);
-        assert!(full_jobs.iter().any(|j| j.id == "posture" && j.source == "plugin:camera"));
-        assert!(full_jobs.iter().any(|j| j.id == "camera-reminder" && j.source == "plugin:camera"));
-        assert!(full_jobs.iter().any(|j| j.id == "news" && j.source == "plugin:news" && j.enabled));
+        assert!(
+            full_jobs
+                .iter()
+                .any(|j| j.id == "posture" && j.source == "plugin:camera")
+        );
+        assert!(
+            full_jobs
+                .iter()
+                .any(|j| j.id == "camera-reminder" && j.source == "plugin:camera")
+        );
+        assert!(
+            full_jobs
+                .iter()
+                .any(|j| j.id == "news" && j.source == "plugin:news" && j.enabled)
+        );
         assert!(
             full_jobs
                 .iter()

@@ -955,10 +955,13 @@ impl Bridge {
         let sid = self.session(&skey)?;
         match cmd {
             "/help" => Ok(HELP.into()),
-            "/plugins" => Ok(crate::plugin::PluginRegistry::from_config(&self.cfg).render_summary()),
+            "/plugins" => {
+                Ok(crate::plugin::PluginRegistry::from_config(&self.cfg).render_summary())
+            }
             "/inbox" => crate::inbox::command(&self.cfg, &j.key, args),
             "/memory" => crate::memory::command(&self.store, &skey, args),
             "/proxy" => crate::proxy::command(args).await,
+            "/mrli" => crate::system::command(args, &self.cfg.data_dir).await,
             "/download" => self.download_command(j, args).await,
             "/search" | "/torrents" | "/torrent" => {
                 crate::torrent_search::command_for(&self.cfg, &skey, args).await

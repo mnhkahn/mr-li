@@ -160,9 +160,7 @@ async fn api_traces(State(state): State<ServerState>) -> Json<Vec<SessionTrace>>
     Json(state.hub.list())
 }
 
-async fn api_plugins(
-    State(state): State<ServerState>,
-) -> Json<Vec<crate::plugin::PluginStatus>> {
+async fn api_plugins(State(state): State<ServerState>) -> Json<Vec<crate::plugin::PluginStatus>> {
     Json(state.registry.statuses())
 }
 
@@ -802,8 +800,16 @@ mod tests {
         assert!(plugins.iter().any(|p| p.id == "kindle" && !p.enabled));
 
         let Json(schedules) = api_schedules(State(state.clone())).await;
-        assert!(schedules.iter().any(|s| s.id == "news" && s.source == "plugin:news"));
-        assert!(schedules.iter().any(|s| s.id == "bedtime" && s.source == "profile"));
+        assert!(
+            schedules
+                .iter()
+                .any(|s| s.id == "news" && s.source == "plugin:news")
+        );
+        assert!(
+            schedules
+                .iter()
+                .any(|s| s.id == "bedtime" && s.source == "profile")
+        );
         assert!(!schedules.iter().any(|s| s.id == "posture"));
 
         // Ensure router merges cleanly without panicking (both minimal and full).
@@ -830,7 +836,10 @@ mod tests {
 
         let Json(overview) = api_dashboard_overview(State(state)).await;
         assert_eq!(overview.assistant_name, "Studio Assistant");
-        assert_eq!(overview.service_prefix, crate::service::DEFAULT_SERVICE_PREFIX);
+        assert_eq!(
+            overview.service_prefix,
+            crate::service::DEFAULT_SERVICE_PREFIX
+        );
         assert_eq!(overview.location.city.as_deref(), Some("Tokyo"));
         assert_eq!(overview.location.latitude, Some(35.6762));
         assert_eq!(overview.location.longitude, Some(139.6503));

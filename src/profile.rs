@@ -572,7 +572,10 @@ mod tests {
         assert_eq!(default_profile.calendar_url(), None);
         assert_eq!(default_profile.news_url(), None);
         assert_eq!(default_profile.welcome_person_entity(), None);
-        assert_eq!(default_profile.resolved_location(), ResolvedLocation::default());
+        assert_eq!(
+            default_profile.resolved_location(),
+            ResolvedLocation::default()
+        );
         assert_eq!(crate::service::DEFAULT_SERVICE_PREFIX, "com.mr-li");
     }
 }

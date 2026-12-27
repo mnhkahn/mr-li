@@ -71,7 +71,9 @@ fn target_entity(cfg: &Config) -> Option<String> {
 }
 
 fn welcome_system_prompt(cfg: &Config) -> &str {
-    cfg.profile.welcome_prompt().unwrap_or(WELCOME_SYSTEM_PROMPT)
+    cfg.profile
+        .welcome_prompt()
+        .unwrap_or(WELCOME_SYSTEM_PROMPT)
 }
 
 fn history_path(cfg: &Config) -> PathBuf {
@@ -530,14 +532,20 @@ mod tests {
     fn profile_overrides_welcome_entity_and_prompt() {
         let mut cfg = Config::fixture();
         assert_eq!(welcome_system_prompt(&cfg), WELCOME_SYSTEM_PROMPT);
-        if music::local_setting("MR_LI_WELCOME_ENTITY", "").trim().is_empty() {
+        if music::local_setting("MR_LI_WELCOME_ENTITY", "")
+            .trim()
+            .is_empty()
+        {
             assert_eq!(target_entity(&cfg), None);
         }
 
         cfg.profile.devices.welcome_person_entity = Some("person.alex".into());
         cfg.profile.prompts.welcome = Some("Custom welcome system prompt".into());
         assert_eq!(welcome_system_prompt(&cfg), "Custom welcome system prompt");
-        if music::local_setting("MR_LI_WELCOME_ENTITY", "").trim().is_empty() {
+        if music::local_setting("MR_LI_WELCOME_ENTITY", "")
+            .trim()
+            .is_empty()
+        {
             assert_eq!(target_entity(&cfg), Some("person.alex".to_string()));
         }
     }
@@ -547,11 +555,7 @@ mod tests {
         let mut cfg = Config::fixture();
         cfg.home_assistant = None;
         cfg.profile.devices.welcome_person_entity = None;
-        let res = tokio::time::timeout(
-            Duration::from_millis(50),
-            maintain(Arc::new(cfg)),
-        )
-        .await;
+        let res = tokio::time::timeout(Duration::from_millis(50), maintain(Arc::new(cfg))).await;
         assert!(
             res.is_err(),
             "maintain() must stay pending instead of returning early and terminating tokio::select!"

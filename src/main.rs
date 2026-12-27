@@ -30,6 +30,7 @@ mod router;
 mod service;
 mod speech;
 mod store;
+mod system;
 mod tablet;
 mod torrent_search;
 mod trace;
@@ -172,7 +173,9 @@ async fn main() -> Result<()> {
                     let val = arg.trim_start_matches("--port=");
                     port = val.parse::<u16>().context("无效端口号")?;
                 }
-                other => anyhow::bail!("未知参数：{other}（用法：mr-li dashboard [--port 18081] [--no-open]）"),
+                other => anyhow::bail!(
+                    "未知参数：{other}（用法：mr-li dashboard [--port 18081] [--no-open]）"
+                ),
             }
         }
         let overview_url = format!("http://127.0.0.1:{port}/api/dashboard/overview");
@@ -197,7 +200,9 @@ async fn main() -> Result<()> {
         if is_up {
             println!("Control UI is running: {dashboard_url}");
             if cfg!(target_os = "macos") && !no_open {
-                let _ = std::process::Command::new("open").arg(&dashboard_url).status();
+                let _ = std::process::Command::new("open")
+                    .arg(&dashboard_url)
+                    .status();
             }
         } else {
             println!("Control UI 未在 127.0.0.1:{port} 响应。");

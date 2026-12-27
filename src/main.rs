@@ -20,7 +20,9 @@ mod music;
 mod news;
 mod notices;
 mod opencode;
+mod plugin;
 mod posture;
+mod profile;
 mod proxy;
 mod reminders;
 mod reply;
@@ -124,12 +126,85 @@ async fn main() -> Result<()> {
     if mode == "tablet-mcp" {
         return tablet::stdio().await;
     }
+    if mode == "plugins" {
+        let json_mode = std::env::args().skip(2).any(|a| a == "--json");
+        let cfg = config::Config::load(true).unwrap_or_else(|_| {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let mut c = config::Config::standalone_download(cwd.clone());
+            c.profile = profile::Profile::load(&cwd);
+            c
+        });
+        let registry = plugin::PluginRegistry::from_config(&cfg);
+        if json_mode {
+            println!("{}", serde_json::to_string_pretty(&registry.statuses())?);
+        } else {
+            println!("{}", registry.render_summary());
+        }
+        return Ok(());
+    }
     if mode == "trace-server" {
         let data_dir = std::env::var("MR_LI_DATA_DIR").unwrap_or_else(|_| ".data".into());
         let download_dir = std::env::var("MR_LI_DOWNLOAD_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::path::PathBuf::from("downloads"));
         return trace::serve(std::path::PathBuf::from(data_dir), download_dir).await;
+    }
+    if mode == "dashboard" {
+        let mut port: u16 = trace::listen_addr()
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(18081);
+        let mut no_open = false;
+        let mut args = std::env::args().skip(2);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "-h" | "--help" => {
+                    println!("Usage: mr-li dashboard [--port 18081] [--no-open]");
+                    return Ok(());
+                }
+                "--no-open" => no_open = true,
+                "--port" => {
+                    let val = args.next().context("--port 需要指定端口号")?;
+                    port = val.parse::<u16>().context("无效端口号")?;
+                }
+                _ if arg.starts_with("--port=") => {
+                    let val = arg.trim_start_matches("--port=");
+                    port = val.parse::<u16>().context("无效端口号")?;
+                }
+                other => anyhow::bail!("未知参数：{other}（用法：mr-li dashboard [--port 18081] [--no-open]）"),
+            }
+        }
+        let overview_url = format!("http://127.0.0.1:{port}/api/dashboard/overview");
+        let dashboard_url = format!("http://127.0.0.1:{port}/dashboard");
+        let reachable = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .ok()
+            .map(|client| async move {
+                client
+                    .get(&overview_url)
+                    .send()
+                    .await
+                    .map(|r| r.status().is_success())
+                    .unwrap_or(false)
+            });
+        let is_up = match reachable {
+            Some(fut) => fut.await,
+            None => false,
+        };
+        if is_up {
+            println!("Control UI is running: {dashboard_url}");
+            if cfg!(target_os = "macos") && !no_open {
+                let _ = std::process::Command::new("open").arg(&dashboard_url).status();
+            }
+        } else {
+            println!("Control UI 未在 127.0.0.1:{port} 响应。");
+            println!("请先启动服务：mr-li trace-server  或检查  scripts/mrli.sh service status");
+            println!("启动后访问：{dashboard_url}");
+        }
+        return Ok(());
     }
     let cfg = Arc::new(config::Config::load(mode == "enroll")?);
     jellyfin::init(cfg.jellyfin.clone());
@@ -326,26 +401,33 @@ async fn main() -> Result<()> {
             }
         }
     };
+    let registry = plugin::PluginRegistry::from_config(&bridge.cfg);
+    let wechat_enabled = registry.is_enabled("wechat");
+    let news_enabled = registry.is_enabled("news");
+    let lamp_enabled = registry.is_enabled("lamp");
+    let camera_enabled = registry.is_enabled("camera");
+    let voice_enabled = registry.is_enabled("voice");
+    let tablet_enabled = registry.is_enabled("tablet");
+    let download_enabled = registry.is_enabled("download");
+    let ha_enabled = registry.is_enabled("ha");
+    let welcome_enabled = registry.is_enabled("welcome");
     tokio::select! {
         r=builtin.serve()=>r?,
         _=builtin::maintain(&bridge.cfg, &oc)=>{},
         _=feishu_loop=>{},
-        _=wechat_loop=>{},
+        _=async { if wechat_enabled { wechat_loop.await } else { std::future::pending::<()>().await } }=>{},
         r=bridge.clone().run()=>r?,
-        _=news::maintain(&bridge.cfg)=>{},
-        _=lamp::maintain(&bridge.cfg)=>{},
-        _=camera::maintain_reminder(&bridge.cfg)=>{},
-        _=inbox::maintain(&bridge.cfg)=>{},
-        _=voice::maintain(bridge.cfg.clone())=>{},
-        r=posture::follow_homework(&bridge.cfg, &store)=>r?,
-        r=tablet.serve()=>r?,
-        r=trace::serve(
-            bridge.cfg.data_dir.clone(),
-            download::resolve_download_dir(&bridge.cfg, None)?,
-        )=>r?,
-        _=download::maintain(bridge.cfg.clone(), bridge.feishu.clone(), bridge.store.clone())=>{},
-        _=async {if let Some(ha)=&bridge.cfg.home_assistant {ha.maintain(&oc).await}else{std::future::pending::<()>().await}}=>{},
-        _=welcome::maintain(bridge.cfg.clone())=>{},
+        _=async { if news_enabled { news::maintain(&bridge.cfg).await } else { std::future::pending::<()>().await } }=>{},
+        _=async { if lamp_enabled { lamp::maintain(&bridge.cfg).await } else { std::future::pending::<()>().await } }=>{},
+        _=async { if camera_enabled { camera::maintain_reminder(&bridge.cfg).await } else { std::future::pending::<()>().await } }=>{},
+        _=async { if voice_enabled { inbox::maintain(&bridge.cfg).await } else { std::future::pending::<()>().await } }=>{},
+        _=async { if voice_enabled { voice::maintain(bridge.cfg.clone()).await } else { std::future::pending::<()>().await } }=>{},
+        r=async { if camera_enabled { posture::follow_homework(&bridge.cfg, &store).await } else { std::future::pending::<Result<()>>().await } }=>r?,
+        r=async { if tablet_enabled { tablet.serve().await } else { std::future::pending::<Result<()>>().await } }=>r?,
+        r=trace::serve_with_config((*bridge.cfg).clone())=>r?,
+        _=async { if download_enabled { download::maintain(bridge.cfg.clone(), bridge.feishu.clone(), bridge.store.clone()).await } else { std::future::pending::<()>().await } }=>{},
+        _=async { if ha_enabled && let Some(ha)=&bridge.cfg.home_assistant { ha.maintain(&oc).await } else { std::future::pending::<()>().await } }=>{},
+        _=async { if welcome_enabled { welcome::maintain(bridge.cfg.clone()).await } else { std::future::pending::<()>().await } }=>{},
         _=tokio::signal::ctrl_c()=>{},
         _=terminate.recv()=>{},
     }

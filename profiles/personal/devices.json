@@ -1,0 +1,15 @@
+{
+  "welcome_person_entity": "person.jia_ting_guan_li_yuan",
+  "default_room": "客厅",
+  "lamp_keywords": [
+    "台灯",
+    "书桌灯",
+    "桌灯"
+  ],
+  "projector_confirm_aliases": [
+    "投影",
+    "投影仪",
+    "极米"
+  ],
+  "kindle_slots": []
+}

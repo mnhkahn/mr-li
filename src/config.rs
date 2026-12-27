@@ -2,6 +2,8 @@ use anyhow::{Context, Result, bail};
 use std::{env, path::PathBuf, time::Duration};
 #[derive(Clone)]
 pub struct Config {
+    pub profile: crate::profile::Profile,
+    pub service_label_prefix: String,
     pub music_storefront: String,
     pub music_media_dir: String,
     pub desk_lamp_entity: String,
@@ -104,6 +106,23 @@ impl Config {
                 .or_else(|| values.get(k).cloned())
                 .unwrap_or_else(|| d.into())
         };
+        let profile_root = std::path::Path::new(&env_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let profile = crate::profile::Profile::load(&profile_root);
+        let service_label_prefix = get(
+            "MR_LI_SERVICE_PREFIX",
+            profile
+                .service_label_prefix()
+                .unwrap_or(crate::service::DEFAULT_SERVICE_PREFIX),
+        );
+        let default_voice = profile.default_voice().unwrap_or("Ting-Ting").to_string();
+        let default_audio_device = profile
+            .audio_device()
+            .unwrap_or("Built-in Output")
+            .to_string();
         let allowed: Vec<String> = get("FEISHU_ALLOWED_OPEN_IDS", "")
             .split(',')
             .map(str::trim)
@@ -113,6 +132,7 @@ impl Config {
         if allowed.is_empty() && !enrollment {
             bail!("请配置 FEISHU_ALLOWED_OPEN_IDS（逗号分隔的用户 open_id）");
         }
+        let app_id = get("FEISHU_APP_ID", profile.feishu_app_id().unwrap_or(""));
         let app_secret = get("FEISHU_APP_SECRET", "");
         let feishu_base_url = match get("FEISHU_DOMAIN", "feishu").as_str() {
             "feishu" => "https://open.feishu.cn",
@@ -121,6 +141,9 @@ impl Config {
         }
         .to_string();
         let password = get("OPENCODE_SERVER_PASSWORD", "");
+        if app_id.trim().is_empty() {
+            bail!("请配置 FEISHU_APP_ID（或在 profile.json 中设置 integrations.feishu_app_id）");
+        }
         if app_secret.is_empty() || password.is_empty() {
             bail!("密钥不能为空");
         }
@@ -153,6 +176,8 @@ impl Config {
             );
         }
         Ok(Self {
+            profile,
+            service_label_prefix,
             desk_lamp_entity: get("MR_LI_DESK_LAMP_ENTITY", ""),
             music_media_dir: get(crate::music::MEDIA_DIR_KEY, ""),
             music_storefront: get(
@@ -165,7 +190,7 @@ impl Config {
             wechat: WechatSettings::from_settings(get)?,
             tablet_listen: get("MR_LI_TABLET_LISTEN", "127.0.0.1:8787"),
             tablet_public_url: get("MR_LI_TABLET_PUBLIC_URL", ""),
-            app_id: get("FEISHU_APP_ID", "cli_aa9b39cf2f789eef"),
+            app_id,
             app_secret,
             feishu_base_url,
             allowed,
@@ -241,19 +266,19 @@ impl Config {
             },
             speak_voice: get(
                 "MR_LI_SPEAK_VOICE",
-                &get("MR_LI_POSTURE_VOICE", "Ting-Ting"),
+                &get("MR_LI_POSTURE_VOICE", &default_voice),
             ),
             speak_audio_device: get(
                 "MR_LI_SPEAK_AUDIO_DEVICE",
-                &get("MR_LI_POSTURE_AUDIO_DEVICE", "Built-in Output"),
+                &get("MR_LI_POSTURE_AUDIO_DEVICE", &default_audio_device),
             ),
             posture_speech: match get("MR_LI_POSTURE_SPEECH", "true").as_str() {
                 "true" => true,
                 "false" => false,
                 _ => bail!("MR_LI_POSTURE_SPEECH 必须是 true 或 false"),
             },
-            posture_voice: get("MR_LI_POSTURE_VOICE", "Ting-Ting"),
-            posture_audio_device: get("MR_LI_POSTURE_AUDIO_DEVICE", "Built-in Output"),
+            posture_voice: get("MR_LI_POSTURE_VOICE", &default_voice),
+            posture_audio_device: get("MR_LI_POSTURE_AUDIO_DEVICE", &default_audio_device),
             free_only: match get("MR_LI_FREE_ONLY", "true").as_str() {
                 "true" => true,
                 "false" => false,
@@ -288,6 +313,8 @@ impl Config {
     pub fn standalone_download(workspace: PathBuf) -> Self {
         let get = |k: &str, d: &str| env::var(k).unwrap_or_else(|_| d.into());
         Self {
+            profile: crate::profile::Profile::default(),
+            service_label_prefix: crate::service::DEFAULT_SERVICE_PREFIX.into(),
             voice: crate::voice::Settings::from_settings(|_, d| d.into()),
             home_assistant: None,
             jellyfin: None,
@@ -365,6 +392,8 @@ impl Config {
 impl Config {
     pub fn fixture() -> Self {
         Self {
+            profile: crate::profile::Profile::default(),
+            service_label_prefix: crate::service::DEFAULT_SERVICE_PREFIX.into(),
             voice: crate::voice::Settings::from_settings(|_, d| d.into()),
             home_assistant: None,
             jellyfin: None,

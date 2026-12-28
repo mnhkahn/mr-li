@@ -36,8 +36,9 @@ const WEATHER_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const SLOGAN_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const CALENDAR_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const POLL_INTERVAL_SECS: u64 = 15 * 60; // 15 minutes short-poll, diff-only updates
+const DOWNLOAD_POLL_INTERVAL_SECS: u64 = 60; // tighter cadence only while downloads are active
 const QUIET_END_HOUR: u32 = 8; // Overnight quiet hours: 00:00-08:00 Beijing time
-const UI_VERSION: u32 = 18;
+const UI_VERSION: u32 = 19;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WeatherSnapshot {
@@ -67,6 +68,13 @@ pub struct SensorRow {
     pub value: String,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DownloadRow {
+    pub title: String,
+    pub progress: String,
+    pub speed: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DashboardState {
     pub version: u64,
@@ -80,8 +88,9 @@ pub struct DashboardState {
     pub ha_status_text: String,
     pub weather: WeatherSnapshot,
     pub env_rows: Vec<SensorRow>,
-    pub battery_line: String,
     pub indoor_note: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub downloads: Vec<DownloadRow>,
     pub slogan: String,
     pub wallpaper_version: String,
     pub slots: Vec<TileSlot>,
@@ -301,7 +310,6 @@ impl KindleState {
             "ha": s.ha_status_text,
             "weather": s.weather,
             "env": s.env_rows,
-            "battery": s.battery_line,
             "note": s.indoor_note,
             "date_note": s.date_note,
             "slogan": s.slogan,
@@ -425,7 +433,14 @@ impl KindleState {
         let date_main = format!("{}月{}日", now.month(), now.day());
         let date_sub = format!("{}年 · {}", now.year(), weekday);
         let date_key = format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day());
-        let next_poll_secs = next_poll_secs_for(now.hour(), now.minute(), now.second());
+        let downloads = current_download_rows();
+        let poll_interval_secs = if downloads.is_empty() {
+            POLL_INTERVAL_SECS
+        } else {
+            DOWNLOAD_POLL_INTERVAL_SECS
+        };
+        let next_poll_secs =
+            next_poll_secs_for(now.hour(), now.minute(), now.second(), poll_interval_secs);
         let date_note = self.current_date_note(now.year(), &date_key).await;
         let weather = self.current_weather(force_weather).await;
         let slogan = self.current_slogan().await;
@@ -445,14 +460,14 @@ impl KindleState {
                         date_main,
                         date_sub,
                         date_note: date_note.clone(),
-                        poll_interval_secs: POLL_INTERVAL_SECS,
+                        poll_interval_secs,
                         next_poll_secs,
                         ha_configured: true,
                         ha_status_text: resolved.status_text,
                         weather,
                         env_rows: resolved.env_rows,
-                        battery_line: resolved.battery_line,
                         indoor_note: resolved.indoor_note,
+                        downloads,
                         slogan,
                         wallpaper_version,
                         slots: resolved.slots,
@@ -471,14 +486,14 @@ impl KindleState {
                         date_main,
                         date_sub,
                         date_note,
-                        poll_interval_secs: POLL_INTERVAL_SECS,
+                        poll_interval_secs,
                         next_poll_secs,
                         ha_configured: true,
                         ha_status_text: "HA 连接异常".into(),
                         weather,
                         env_rows: dash_env_rows(),
-                        battery_line: "--".into(),
                         indoor_note: "等待 HA 恢复连接".into(),
+                        downloads,
                         slogan,
                         wallpaper_version,
                         slots,
@@ -499,14 +514,14 @@ impl KindleState {
             date_main,
             date_sub,
             date_note,
-            poll_interval_secs: POLL_INTERVAL_SECS,
+            poll_interval_secs,
             next_poll_secs,
             ha_configured: false,
             ha_status_text: "占位预览模式".into(),
             weather,
             env_rows: dash_env_rows(),
-            battery_line: "--".into(),
             indoor_note: "待接入 HA 传感器".into(),
+            downloads,
             slogan,
             wallpaper_version,
             slots,
@@ -763,7 +778,6 @@ impl KindleState {
 struct ResolvedHa {
     status_text: String,
     env_rows: Vec<SensorRow>,
-    battery_line: String,
     indoor_note: String,
     slots: Vec<TileSlot>,
 }
@@ -901,32 +915,6 @@ fn pm25_grade(v: f64) -> &'static str {
     }
 }
 
-fn find_battery_value(states: &[Value], name_keywords: &[&str]) -> Option<String> {
-    for st in states {
-        let Some(eid) = st["entity_id"].as_str() else {
-            continue;
-        };
-        if !eid.starts_with("sensor.") || !is_available(st) {
-            continue;
-        }
-        let Ok(v) = st["state"].as_str().unwrap_or("").parse::<f64>() else {
-            continue;
-        };
-        let hay = format!("{} {}", eid, entity_friendly(st)).to_lowercase();
-        let is_battery = st["attributes"]["device_class"].as_str() == Some("battery")
-            || hay.contains("battery")
-            || hay.contains("电池")
-            || hay.contains("电量");
-        if !is_battery {
-            continue;
-        }
-        if name_keywords.iter().any(|k| hay.contains(k)) {
-            return Some(format!("{}%", v.round() as i64));
-        }
-    }
-    None
-}
-
 fn find_device<'a>(
     states: &'a [Value],
     override_id: Option<&str>,
@@ -985,7 +973,7 @@ fn find_device<'a>(
 }
 
 fn dash_env_rows() -> Vec<SensorRow> {
-    ["温度", "湿度", "净化器", "PM2.5", "滤芯"]
+    ["温度", "湿度", "净化器", "PM2.5"]
         .iter()
         .map(|l| SensorRow {
             label: (*l).into(),
@@ -1031,15 +1019,6 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
         &[],
         &[],
     );
-    let filter_st = find_sensor(
-        states,
-        None,
-        "",
-        &["滤芯剩余", "filter_life"],
-        &["%"],
-        &[],
-        &[],
-    );
 
     let pm25_row = match pm25_st
         .filter(|v| !is_offline(v))
@@ -1059,28 +1038,15 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
         sensor_row(hum_st, "湿度", 0, "%"),
         sensor_row(purifier_temp_st, "净化器", 0, "°C"),
         pm25_row,
-        sensor_row(filter_st, "滤芯", 0, "%"),
     ];
-    let sensor_count = [temp_st, hum_st, purifier_temp_st, pm25_st, filter_st]
+    let sensor_count = [temp_st, hum_st, purifier_temp_st, pm25_st]
         .iter()
         .filter(|s| s.is_some())
         .count();
     let indoor_note = if sensor_count > 0 {
-        format!("HA 实时传感 ({sensor_count}/5)")
+        format!("HA 实时传感 ({sensor_count}/4)")
     } else {
         "未发现室内传感器".into()
-    };
-
-    let mut batteries = Vec::new();
-    for (label, keys) in [("温湿度计", &["温湿度计", "温湿度"][..])] {
-        if let Some(v) = find_battery_value(states, keys) {
-            batteries.push(format!("{label} {v}"));
-        }
-    }
-    let battery_line = if batteries.is_empty() {
-        "--".into()
-    } else {
-        batteries.join(" · ")
     };
 
     let lamp_mode_st = find_device(
@@ -1241,7 +1207,6 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
     ResolvedHa {
         status_text: format!("HA 在线 · 已绑定 {bound}/9"),
         env_rows,
-        battery_line,
         indoor_note,
         slots,
     }
@@ -1529,7 +1494,7 @@ async fn fetch_open_meteo(city: &str, lat: &str, lon: &str) -> Result<WeatherSna
 /// Computes seconds until the next Kindle poll in Beijing time.
 /// Quiet hours are 00:00–08:00: if currently inside quiet hours, or if the next
 /// regular poll would land inside quiet hours, sleep straight until 08:00:05.
-fn next_poll_secs_for(hour: u32, minute: u32, second: u32) -> u64 {
+fn next_poll_secs_for(hour: u32, minute: u32, second: u32, interval_secs: u64) -> u64 {
     const DAY_SECS: u64 = 24 * 60 * 60;
     const WAKE_MARGIN_SECS: u64 = 5;
     let quiet_end_secs = u64::from(QUIET_END_HOUR) * 3600 + WAKE_MARGIN_SECS;
@@ -1537,10 +1502,60 @@ fn next_poll_secs_for(hour: u32, minute: u32, second: u32) -> u64 {
     if hour < QUIET_END_HOUR {
         return quiet_end_secs.saturating_sub(now_secs).max(60);
     }
-    if now_secs + POLL_INTERVAL_SECS >= DAY_SECS {
+    if now_secs + interval_secs >= DAY_SECS {
         return (DAY_SECS - now_secs) + quiet_end_secs;
     }
-    POLL_INTERVAL_SECS
+    interval_secs
+}
+
+/// Builds one compact e-ink row for an in-flight download task.
+fn download_row(
+    title: &str,
+    status: crate::download::TaskStatus,
+    downloaded: u64,
+    total_size: u64,
+    speed: u64,
+) -> DownloadRow {
+    let title: String = title.trim().chars().take(20).collect();
+    let progress = if total_size > 0 {
+        let pct = (downloaded as f64 * 100.0 / total_size as f64).min(100.0);
+        format!("{pct:.1}%")
+    } else {
+        crate::download::format_bytes(downloaded)
+    };
+    let speed = if status == crate::download::TaskStatus::Downloading {
+        format!("{}/s", crate::download::format_bytes(speed))
+    } else {
+        status.label().to_string()
+    };
+    DownloadRow {
+        title,
+        progress,
+        speed,
+    }
+}
+
+/// Live snapshot of non-terminal download tasks (aria2 state is synced every 2s
+/// by the download supervisor while anything is active).
+fn current_download_rows() -> Vec<DownloadRow> {
+    let Some(manager) = crate::download::try_global_manager() else {
+        return Vec::new();
+    };
+    manager
+        .list()
+        .into_iter()
+        .filter(|t| !t.status.is_terminal())
+        .take(3)
+        .map(|t| {
+            download_row(
+                &t.display_title(),
+                t.status,
+                t.downloaded,
+                t.total_size,
+                t.speed,
+            )
+        })
+        .collect()
 }
 
 async fn api_state(State(state): State<Arc<KindleState>>) -> Json<DashboardState> {
@@ -1855,12 +1870,6 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     font-size: 30px;
     font-weight: 800;
   }
-  .mini-line {
-    margin-top: 10px;
-    font-size: 20px;
-    font-weight: 600;
-    line-height: 1.5;
-  }
   .indoor-note {
     margin-top: 6px;
     font-size: 18px;
@@ -1873,6 +1882,27 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     font-size: 26px;
     font-weight: 700;
     line-height: 1.4;
+  }
+  .dl-block {
+    border-top: 2px solid #000000;
+    margin-top: 12px;
+    padding-top: 8px;
+  }
+  .dl-title {
+    font-size: 22px;
+    font-weight: 800;
+    margin-bottom: 4px;
+  }
+  .dl-row {
+    font-size: 20px;
+    font-weight: 600;
+    line-height: 1.5;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .dl-row .dl-stat {
+    float: right;
+    font-weight: 800;
   }
 
   /* Right Control Panel */
@@ -2047,9 +2077,14 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
 
       <div class="indoor-title">室内环境</div>
       <table class="env-table" id="env-table"><tr><td class="env-k">温度</td><td class="env-v">--</td><td class="env-k">湿度</td><td class="env-v">--</td></tr></table>
-      <div class="mini-line" id="battery-line">电量：--</div>
       <div class="indoor-note" id="indoor-note">待接入 HA 传感器</div>
       <div class="slogan-line" id="slogan-line"></div>
+      <div class="dl-block" id="dl-block" style="display:none">
+        <div class="dl-title">正在下载</div>
+        <div class="dl-row" id="dl-row-0"></div>
+        <div class="dl-row" id="dl-row-1"></div>
+        <div class="dl-row" id="dl-row-2"></div>
+      </div>
     </td>
     <td class="right-pane">
       <table class="right-shell">
@@ -2109,7 +2144,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
   var lastState = null;
   var pollTimer = null;
   var pollIntervalMs = 900000; // 15 min fallback
-  var PAGE_UI_VERSION = 18;
+  var PAGE_UI_VERSION = 19;
   var lastSyncAt = 0;
   var lastWallpaperVer = '';
 
@@ -2373,6 +2408,45 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     el.innerHTML = html;
   }
 
+  var dlKey = null;
+
+  function renderDownloads(rows) {
+    var block = byId('dl-block');
+    if (!block) return;
+    var list = rows || [];
+    var key = JSON.stringify(list);
+    if (key === dlKey) return;
+    dlKey = key;
+    if (!list.length) {
+      if (block.style.display !== 'none') {
+        block.style.display = 'none';
+      }
+      return;
+    }
+    if (block.style.display !== 'block') {
+      block.style.display = 'block';
+    }
+    for (var i = 0; i < 3; i++) {
+      var el = byId('dl-row-' + i);
+      if (!el) continue;
+      var row = list[i];
+      if (!row) {
+        if (el.style.display !== 'none') {
+          el.style.display = 'none';
+        }
+        continue;
+      }
+      if (el.style.display !== 'block') {
+        el.style.display = 'block';
+      }
+      var html = '<span class="dl-name">' + escapeHtml(row.title) + '</span>' +
+        '<span class="dl-stat">' + escapeHtml(row.progress + ' · ' + row.speed) + '</span>';
+      if (el.innerHTML !== html) {
+        el.innerHTML = html;
+      }
+    }
+  }
+
   function applyState(next) {
     if (next.ui_version && next.ui_version !== PAGE_UI_VERSION) {
       window.location.reload(true);
@@ -2402,9 +2476,9 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     }
 
     setTextIfChanged('indoor-note', next.indoor_note);
-    setTextIfChanged('battery-line', '电量：' + (next.battery_line || '--'));
     setTextIfChanged('slogan-line', next.slogan || '');
     renderEnv(next.env_rows || []);
+    renderDownloads(next.downloads || []);
 
     var slots = next.slots || [];
     var prevSlots = prev && prev.slots ? prev.slots : [];
@@ -2785,8 +2859,8 @@ mod tests {
                 label: "温度".into(),
                 value: "28.1°C".into(),
             }],
-            battery_line: "温湿度计 100%".into(),
-            indoor_note: "HA 实时传感 (1/5)".into(),
+            indoor_note: "HA 实时传感 (1/4)".into(),
+            downloads: Vec::new(),
             slogan: "12月13日，今天是冬月初五。".into(),
             wallpaper_version: "test-ver".into(),
             slots: default_placeholder_slots(),
@@ -2801,7 +2875,7 @@ mod tests {
         assert_eq!(state.version.load(Ordering::Relaxed), v1);
         // Rendered content change must bump
         let mut content_changed = snap.clone();
-        content_changed.battery_line = "温湿度计 100% · 手机 87%".into();
+        content_changed.indoor_note = "HA 实时传感 (2/4)".into();
         state.publish(&content_changed);
         assert!(state.version.load(Ordering::Relaxed) > v1);
     }
@@ -2845,10 +2919,9 @@ mod tests {
         assert_eq!(row("湿度").as_deref(), Some("70%"));
         assert_eq!(row("净化器").as_deref(), Some("14°C"));
         assert_eq!(row("PM2.5").as_deref(), Some("16 优"));
-        assert_eq!(row("滤芯").as_deref(), Some("57%"));
-        assert_eq!(resolved.indoor_note, "HA 实时传感 (5/5)");
-        assert!(resolved.battery_line.contains("温湿度计 100%"));
-        assert!(!resolved.battery_line.contains("手机 87%"));
+        // 滤芯与电量行已按需求移除，传感器虽然存在也不应出现在面板里
+        assert_eq!(row("滤芯").as_deref(), None);
+        assert_eq!(resolved.indoor_note, "HA 实时传感 (4/4)");
         assert_eq!(
             resolved
                 .slots
@@ -3033,6 +3106,9 @@ mod tests {
         assert!(body.contains("weather-icon"));
         assert!(body.contains("is-pressed"));
         assert!(body.contains("slogan-line"));
+        assert!(body.contains("dl-block"));
+        assert!(body.contains("正在下载"));
+        assert!(body.contains("renderDownloads"));
         assert!(!body.contains(".tile.is-active"));
         assert!(!body.contains("/kindle/api/wait"));
         assert!(body.contains("next_poll_secs"));
@@ -3079,14 +3155,86 @@ mod tests {
     #[test]
     fn next_poll_skips_overnight_quiet_hours() {
         // Daytime: normal 15-minute interval
-        assert_eq!(next_poll_secs_for(8, 0, 0), POLL_INTERVAL_SECS);
-        assert_eq!(next_poll_secs_for(14, 30, 0), POLL_INTERVAL_SECS);
-        assert_eq!(next_poll_secs_for(23, 44, 59), POLL_INTERVAL_SECS);
+        assert_eq!(
+            next_poll_secs_for(8, 0, 0, POLL_INTERVAL_SECS),
+            POLL_INTERVAL_SECS
+        );
+        assert_eq!(
+            next_poll_secs_for(14, 30, 0, POLL_INTERVAL_SECS),
+            POLL_INTERVAL_SECS
+        );
+        assert_eq!(
+            next_poll_secs_for(23, 44, 59, POLL_INTERVAL_SECS),
+            POLL_INTERVAL_SECS
+        );
         // Late night where next poll would land in 00:00-08:00: sleep straight to 08:00:05
-        assert_eq!(next_poll_secs_for(23, 50, 0), 600 + 8 * 3600 + 5);
+        assert_eq!(
+            next_poll_secs_for(23, 50, 0, POLL_INTERVAL_SECS),
+            600 + 8 * 3600 + 5
+        );
         // Inside 00:00-08:00 quiet hours: sleep straight to 08:00:05
-        assert_eq!(next_poll_secs_for(0, 0, 0), 8 * 3600 + 5);
-        assert_eq!(next_poll_secs_for(3, 30, 0), 4 * 3600 + 30 * 60 + 5);
-        assert_eq!(next_poll_secs_for(7, 59, 0), 65);
+        assert_eq!(
+            next_poll_secs_for(0, 0, 0, POLL_INTERVAL_SECS),
+            8 * 3600 + 5
+        );
+        assert_eq!(
+            next_poll_secs_for(3, 30, 0, POLL_INTERVAL_SECS),
+            4 * 3600 + 30 * 60 + 5
+        );
+        assert_eq!(next_poll_secs_for(7, 59, 0, POLL_INTERVAL_SECS), 65);
+    }
+
+    #[test]
+    fn active_downloads_tighten_poll_interval_still_respecting_quiet_hours() {
+        assert_eq!(
+            next_poll_secs_for(14, 30, 0, DOWNLOAD_POLL_INTERVAL_SECS),
+            DOWNLOAD_POLL_INTERVAL_SECS
+        );
+        // Even at 1-minute cadence the pre-quiet-hours boundary jumps to 08:00:05
+        assert_eq!(
+            next_poll_secs_for(23, 59, 30, DOWNLOAD_POLL_INTERVAL_SECS),
+            30 + 8 * 3600 + 5
+        );
+    }
+
+    #[test]
+    fn download_row_formats_progress_speed_and_non_active_status() {
+        let row = download_row(
+            "  流浪地球2.4K.mkv  ",
+            crate::download::TaskStatus::Downloading,
+            512,
+            1024,
+            2 * 1024 * 1024,
+        );
+        assert_eq!(row.title, "流浪地球2.4K.mkv");
+        assert_eq!(row.progress, "50.0%");
+        assert_eq!(
+            row.speed,
+            format!("{}/s", crate::download::format_bytes(2 * 1024 * 1024))
+        );
+
+        // Unknown total size falls back to downloaded bytes
+        let row = download_row(
+            "magnet-task",
+            crate::download::TaskStatus::Downloading,
+            5 * 1024 * 1024,
+            0,
+            0,
+        );
+        assert_eq!(row.progress, crate::download::format_bytes(5 * 1024 * 1024));
+        assert!(row.speed.ends_with("/s"));
+
+        // Paused / queued tasks show the status label instead of speed
+        let row = download_row("demo", crate::download::TaskStatus::Paused, 10, 100, 999);
+        assert_eq!(row.speed, "已暂停");
+        assert_eq!(row.progress, "10.0%");
+        let row = download_row("demo", crate::download::TaskStatus::Queued, 0, 0, 0);
+        assert_eq!(row.speed, "排队中");
+        assert_eq!(row.progress, "0 B");
+
+        // Long titles are truncated to a fixed char budget
+        let long = "这是一个特别特别长的电影名字超过了二十个字符需要被截断显示.mkv";
+        let row = download_row(long, crate::download::TaskStatus::Downloading, 0, 0, 0);
+        assert_eq!(row.title.chars().count(), 20);
     }
 }

@@ -1,7 +1,11 @@
-//! /mrli：查看 Mac mini 的 CPU、内存与磁盘占用（macOS Mach/BSD 接口）。
+//! /mrli：查看 Mac mini 的 CPU、内存与磁盘（含外接磁盘）占用（macOS Mach/BSD 接口）。
 use anyhow::{Context, Result, ensure};
+use std::collections::BTreeSet;
 use std::ffi::CString;
+use std::path::Path;
 use std::time::Duration;
+
+const VOLUMES_DIR: &str = "/Volumes";
 
 unsafe extern "C" {
     // libc crate 未暴露此符号，libsystem 提供。
@@ -11,17 +15,27 @@ unsafe extern "C" {
     ) -> libc::kern_return_t;
 }
 
-pub async fn command(args: &str, data_dir: &std::path::Path) -> Result<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiskUsage {
+    mount: String,
+    used: u64,
+    total: u64,
+    available: u64,
+}
+
+pub async fn command(args: &str, data_dir: &Path) -> Result<String> {
     ensure!(args.is_empty(), "用法：/mrli");
-    let (cpu, load) = cpu_usage().await?;
+    let cpu = cpu_usage().await?;
     Ok(format!(
-        "CPU：{cpu:.0}%（负载 {:.2} / {:.2} / {:.2}）\n{}\n{}",
-        load[0],
-        load[1],
-        load[2],
+        "{}\n{}\n{}",
+        format_cpu(cpu),
         memory()?,
-        disk(data_dir)?
+        disks(data_dir)?
     ))
+}
+
+fn format_cpu(cpu: f64) -> String {
+    format!("CPU：{cpu:.0}%")
 }
 
 /// Mach 每核 tick 计数：user, system, idle, nice。
@@ -65,7 +79,7 @@ fn cpu_ticks() -> Result<Vec<[u64; 4]>> {
     }
 }
 
-async fn cpu_usage() -> Result<(f64, [f64; 3])> {
+async fn cpu_usage() -> Result<f64> {
     let first = cpu_ticks()?;
     tokio::time::sleep(Duration::from_millis(400)).await;
     let second = cpu_ticks()?;
@@ -78,16 +92,11 @@ async fn cpu_usage() -> Result<(f64, [f64; 3])> {
         busy += after.saturating_sub(before);
         total += span_b.saturating_sub(span_a);
     }
-    let mut load = [0.0; 3];
-    unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
-    Ok((
-        if total > 0 {
-            busy as f64 / total as f64 * 100.0
-        } else {
-            0.0
-        },
-        load,
-    ))
+    Ok(if total > 0 {
+        busy as f64 / total as f64 * 100.0
+    } else {
+        0.0
+    })
 }
 
 fn sysctl_u64(name: &str) -> Result<u64> {
@@ -181,10 +190,10 @@ fn swap_used() -> Option<u64> {
     }
 }
 
-fn disk(data_dir: &std::path::Path) -> Result<String> {
+fn disk_usage(target: &Path) -> Result<DiskUsage> {
     unsafe {
         let mut volume: libc::statfs = std::mem::zeroed();
-        let path = CString::new(data_dir.to_string_lossy().as_bytes())?;
+        let path = CString::new(target.to_string_lossy().as_bytes())?;
         ensure!(
             libc::statfs(path.as_ptr(), &mut volume) == 0,
             "磁盘统计失败"
@@ -200,15 +209,83 @@ fn disk(data_dir: &std::path::Path) -> Result<String> {
             .take_while(|&&c| c != 0)
             .map(|&c| c as u8)
             .collect();
-        let mount = String::from_utf8_lossy(&mount);
-        Ok(format!(
-            "磁盘（{mount}）：已用 {} / {}（{:.0}%），可用 {}",
-            size(used),
-            size(total),
-            used as f64 / total as f64 * 100.0,
-            size(available)
-        ))
+        Ok(DiskUsage {
+            mount: String::from_utf8_lossy(&mount).into_owned(),
+            used,
+            total,
+            available,
+        })
     }
+}
+
+fn is_external_mount(mount: &str, volumes_root: &str, exclude_mount: &str) -> bool {
+    let prefix = format!("{}/", volumes_root.trim_end_matches('/'));
+    mount.starts_with(&prefix) && mount != exclude_mount
+}
+
+fn external_disks_in(volumes_dir: &Path, exclude_mount: &str) -> Vec<DiskUsage> {
+    let Ok(entries) = std::fs::read_dir(volumes_dir) else {
+        return Vec::new();
+    };
+    let volumes_root = volumes_dir.to_string_lossy();
+    let mut paths: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                return None;
+            }
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            Some(path)
+        })
+        .collect();
+    paths.sort();
+
+    let mut seen = BTreeSet::new();
+    let mut results = Vec::new();
+    for path in paths {
+        let Ok(usage) = disk_usage(&path) else {
+            continue;
+        };
+        if !is_external_mount(&usage.mount, &volumes_root, exclude_mount) {
+            continue;
+        }
+        if seen.insert(usage.mount.clone()) {
+            results.push(usage);
+        }
+    }
+    results
+}
+
+fn format_disk(label: &str, usage: &DiskUsage) -> String {
+    format!(
+        "{label}（{}）：已用 {} / {}（{:.0}%），可用 {}",
+        usage.mount,
+        size(usage.used),
+        size(usage.total),
+        usage.used as f64 / usage.total as f64 * 100.0,
+        size(usage.available)
+    )
+}
+
+fn format_disks(primary: &DiskUsage, externals: &[DiskUsage]) -> String {
+    let mut lines = Vec::with_capacity(1 + externals.len());
+    lines.push(format_disk("磁盘", primary));
+    for ext in externals {
+        lines.push(format_disk("外接磁盘", ext));
+    }
+    lines.join("\n")
+}
+
+fn disks(data_dir: &Path) -> Result<String> {
+    let primary = disk_usage(data_dir)?;
+    let externals = external_disks_in(Path::new(VOLUMES_DIR), &primary.mount);
+    Ok(format_disks(&primary, &externals))
 }
 
 fn size(bytes: u64) -> String {
@@ -236,14 +313,76 @@ mod tests {
     }
 
     #[test]
+    fn formats_cpu_and_disks_with_externals() {
+        assert_eq!(format_cpu(12.4), "CPU：12%");
+        let gb = 1024 * 1024 * 1024u64;
+        let primary = DiskUsage {
+            mount: "/System/Volumes/Data".into(),
+            used: 384 * gb,
+            total: 466 * gb,
+            available: 62 * gb,
+        };
+        assert_eq!(
+            format_disks(&primary, &[]),
+            "磁盘（/System/Volumes/Data）：已用 384.0 GB / 466.0 GB（82%），可用 62.0 GB"
+        );
+        let ext = DiskUsage {
+            mount: "/Volumes/Cinema".into(),
+            used: 295 * gb,
+            total: 466 * gb,
+            available: 170 * gb,
+        };
+        assert_eq!(
+            format_disks(&primary, &[ext]),
+            "磁盘（/System/Volumes/Data）：已用 384.0 GB / 466.0 GB（82%），可用 62.0 GB\n外接磁盘（/Volumes/Cinema）：已用 295.0 GB / 466.0 GB（63%），可用 170.0 GB"
+        );
+    }
+
+    #[test]
+    fn filters_external_mounts_correctly() {
+        assert!(is_external_mount(
+            "/Volumes/Cinema",
+            "/Volumes",
+            "/System/Volumes/Data"
+        ));
+        assert!(!is_external_mount("/", "/Volumes", "/System/Volumes/Data"));
+        assert!(!is_external_mount(
+            "/System/Volumes/Data",
+            "/Volumes",
+            "/System/Volumes/Data"
+        ));
+        assert!(!is_external_mount(
+            "/Volumes/Cinema",
+            "/Volumes",
+            "/Volumes/Cinema"
+        ));
+        assert!(!is_external_mount(
+            "/Volumes",
+            "/Volumes",
+            "/System/Volumes/Data"
+        ));
+
+        // 临时目录内创建的普通子目录和符号链接均不代表真实挂载点，应被过滤。
+        let dir =
+            std::env::temp_dir().join(format!("mr-li-system-volumes-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Placeholder")).unwrap();
+        std::fs::create_dir_all(dir.join(".timemachine")).unwrap();
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink("/", dir.join("Apple disk"));
+        assert!(external_disks_in(&dir, "/").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn collects_real_host_metrics() {
         let ticks = cpu_ticks().unwrap();
         assert!(!ticks.is_empty());
         let data_dir = std::env::temp_dir();
-        let line = disk(&data_dir).unwrap();
-        assert!(line.starts_with("磁盘（"));
-        assert!(line.contains("已用"));
-        assert!(line.contains("可用"));
+        let all_disks = disks(&data_dir).unwrap();
+        assert!(all_disks.starts_with("磁盘（"));
+        assert!(all_disks.contains("已用"));
+        assert!(all_disks.contains("可用"));
         let memory_line = memory().unwrap();
         assert!(memory_line.starts_with("内存："));
         assert!(memory_line.ends_with('）'));

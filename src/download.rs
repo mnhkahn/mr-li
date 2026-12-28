@@ -2655,10 +2655,12 @@ pub async fn command_for(
                 "下载任务（进行中 {active} · 暂停 {paused} / 并发上限 {}）：",
                 mgr.max_concurrent
             )];
-            for task in tasks.iter().filter(|t| !t.status.is_terminal()).take(20) {
+            for task in tasks.iter().filter(|t| !t.status.is_terminal()) {
                 lines.push(task.summary_line());
             }
-            for task in tasks.iter().filter(|t| t.status.is_terminal()).take(8) {
+            let mut recent: Vec<_> = tasks.iter().filter(|t| t.status.is_terminal()).collect();
+            recent.sort_by_key(|t| !matches!(t.status, TaskStatus::Failed | TaskStatus::Cancelled));
+            for task in recent.iter().take(8) {
                 lines.push(task.summary_line());
             }
             if let Some(base) = share_base_url() {
@@ -2683,8 +2685,16 @@ pub async fn command_for(
                 return Ok("当前没有下载任务。".into());
             }
             let mut lines = vec![format!("进行中任务 {} 个：", active.len())];
-            for t in active.iter().take(20) {
+            for t in active.iter() {
                 lines.push(t.summary_line());
+            }
+            let mut recent: Vec<_> = tasks.iter().filter(|t| t.status.is_terminal()).collect();
+            recent.sort_by_key(|t| !matches!(t.status, TaskStatus::Failed | TaskStatus::Cancelled));
+            if !recent.is_empty() {
+                lines.push("最近记录：".to_owned());
+                for t in recent.iter().take(6) {
+                    lines.push(t.summary_line());
+                }
             }
             Ok(lines.join("\n"))
         }
@@ -3524,7 +3534,7 @@ pub async fn feishu_panel_card(
             }));
         }
 
-        for t in active.iter().take(8) {
+        for t in active.iter() {
             let name = md_escape(&t.display_title());
             let mut meta = format!("{} {} · `{}`", t.status_icon(), t.status.label(), t.id);
             if t.downloaded > 0 || t.total_size > 0 {
@@ -3566,7 +3576,9 @@ pub async fn feishu_panel_card(
 
         if !finished.is_empty() {
             let mut recent_lines = vec!["**最近记录**".to_owned()];
-            for t in finished.iter().take(6) {
+            let mut recent = finished.clone();
+            recent.sort_by_key(|t| !matches!(t.status, TaskStatus::Failed | TaskStatus::Cancelled));
+            for t in recent.iter().take(6) {
                 let name = md_escape(&t.display_title());
                 let extra = match t.status {
                     TaskStatus::Completed => {

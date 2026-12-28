@@ -181,13 +181,16 @@ def validate(package):
 
 
 def restart(domain):
-    for name in ('opencode', 'bridge'):
-        run(['/bin/launchctl', 'kickstart', '-k', domain + '/com.cyeam.mr-li.' + name])
+    # OpenCode 是外部常驻进程且有独立 watchdog 守护；升级 mr-li 仅重启 bridge，
+    # 避免强杀 OpenCode 导致冷启动慢、与 watchdog 撞车或中断进行中的会话。
+    run(['/bin/launchctl', 'kickstart', '-k', domain + '/com.cyeam.mr-li.bridge'])
 
 
 def healthy(root, since, data_dir=None, timeout_seconds=90, poll_interval=2):
     # Require two fresh heartbeat updates from the SAME live process (gap <= 10s),
     # so a crash-looping bridge that writes one heartbeat and exits immediately cannot pass.
+    # Probe bridge itself rather than OpenCode health so a slow/unavailable OpenCode
+    # backend never falsely rolls back a healthy bridge deployment.
     heartbeat = (data_dir or root / '.data') / 'heartbeat'
     deadline = time.monotonic() + timeout_seconds
     first_hb = None
@@ -201,7 +204,7 @@ def healthy(root, since, data_dir=None, timeout_seconds=90, poll_interval=2):
                     if mtime - first_hb <= 10:
                         try:
                             result = subprocess.run(
-                                [str(root / 'scripts/run.sh'), 'health'],
+                                [str(root / 'scripts/run.sh'), 'probe'],
                                 cwd=root,
                                 timeout=10,
                                 stdout=subprocess.DEVNULL,
@@ -546,6 +549,10 @@ def remote_package(root, config):
     announce_start(root, state, revision)
     build_env = dict(os.environ)
     build_env['PATH'] = str(Path.home() / '.cargo/bin') + os.pathsep + os.environ.get('PATH', '')
+    # 部署机（如 4 GB Mac mini）默认跳过重复单测，仅编译 release；
+    # 若需在部署机跑测试，可在 config.json 中设 run_tests=true 或外部传入 MR_LI_SKIP_TESTS=0。
+    if 'MR_LI_SKIP_TESTS' not in build_env and not config.get('run_tests'):
+        build_env['MR_LI_SKIP_TESTS'] = '1'
     if config.get('pose'):
         build_env['MR_LI_BUILD_POSE'] = '1'
     try:

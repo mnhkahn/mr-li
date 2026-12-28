@@ -47,7 +47,13 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 
 fontdue = { version = "0.9.4", optional = true }
 
+[profile.test]
+# 测试二进制不生成庞大 DWARF 调试符号，显著降低编译内存峰值与磁盘占用。
+debug = 0
+
 [profile.release]
 opt-level = "s"
 strip = true
 codegen-units = 16
+# 开启增量编译，小改动部署时只重编受影响的 codegen unit。
+incremental = true

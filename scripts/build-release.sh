@@ -3,12 +3,24 @@ set -euo pipefail
 umask 077
 ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT"
+# 在小内存机器（<= 8 GB，如 4 GB Mac mini）上限制并发编译线程数，避免触发 Swap 抖动拖垮编译速度。
+if [[ -z "${CARGO_BUILD_JOBS:-}" ]]; then
+  MEM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+  if [[ "$MEM_BYTES" =~ ^[0-9]+$ ]] && (( MEM_BYTES > 0 && MEM_BYTES <= 8589934592 )); then
+    export CARGO_BUILD_JOBS=2
+  fi
+fi
 # 部署构建在 mini 上跑：并行测试会因 CPU 和端口争抢把时序敏感的语音/HA 用例误报成失败，
-# 挡住发布并误播升级失败，所以这里单线程跑全套。
-cargo test --locked -- --test-threads=1
+# 挡住发布并误播升级失败，所以未跳过时单线程跑全套。
+# 设置 MR_LI_SKIP_TESTS=1 时跳过部署机重复单测（由开发机或 CI 承担），避免 4 GB 机器编两遍。
+if [[ "${MR_LI_SKIP_TESTS:-0}" != 1 ]]; then
+  cargo test --locked -- --test-threads=1
+fi
 cargo build --locked --release
 if [[ "${MR_LI_BUILD_POSE:-0}" == 1 ]]; then
-  cargo test --locked --features pose --bin mr-li-pose
+  if [[ "${MR_LI_SKIP_TESTS:-0}" != 1 ]]; then
+    cargo test --locked --features pose --bin mr-li-pose
+  fi
   cargo build --locked --release --features pose --bin mr-li-pose
 fi
 PLATFORM="$(uname -s)-$(uname -m)"
@@ -17,17 +29,26 @@ rm -rf -- "$DEST"
 mkdir -p "$DEST/bin" "$DEST/scripts"
 cp target/release/mr-li "$DEST/bin/"
 CYEAM_CLI_REVISION="1f049cef59204134161cac1685e3fa6aa7f936bb"
-GO_BIN="$(command -v go || true)"
-if [[ -z "$GO_BIN" && -x /usr/local/go/bin/go ]]; then
-  GO_BIN=/usr/local/go/bin/go
+TOOLS_CACHE_DIR="$ROOT/target/tools"
+CACHED_CYEAM="$TOOLS_CACHE_DIR/cyeam-homework-status-$PLATFORM-$CYEAM_CLI_REVISION"
+if [[ -x "$CACHED_CYEAM" ]]; then
+  cp "$CACHED_CYEAM" "$DEST/bin/cyeam-homework-status"
+else
+  GO_BIN="$(command -v go || true)"
+  if [[ -z "$GO_BIN" && -x /usr/local/go/bin/go ]]; then
+    GO_BIN=/usr/local/go/bin/go
+  fi
+  if [[ -z "$GO_BIN" ]]; then
+    echo 'Go is required to build the Homework CLI from GitHub.' >&2
+    exit 1
+  fi
+  mkdir -p "$TOOLS_CACHE_DIR"
+  CGO_ENABLED=0 GOTOOLCHAIN=go1.25.5 GOBIN="$DEST/bin" "$GO_BIN" install \
+    -trimpath -ldflags="-s -w" "github.com/mnhkahn/cyeam-cli/cmd/cyeam@$CYEAM_CLI_REVISION"
+  mv "$DEST/bin/cyeam" "$DEST/bin/cyeam-homework-status"
+  cp "$DEST/bin/cyeam-homework-status" "$CACHED_CYEAM.tmp.$$"
+  mv "$CACHED_CYEAM.tmp.$$" "$CACHED_CYEAM"
 fi
-if [[ -z "$GO_BIN" ]]; then
-  echo 'Go is required to build the Homework CLI from GitHub.' >&2
-  exit 1
-fi
-CGO_ENABLED=0 GOTOOLCHAIN=go1.25.5 GOBIN="$DEST/bin" "$GO_BIN" install \
-  -trimpath -ldflags="-s -w" "github.com/mnhkahn/cyeam-cli/cmd/cyeam@$CYEAM_CLI_REVISION"
-mv "$DEST/bin/cyeam" "$DEST/bin/cyeam-homework-status"
 MANIFEST="$ROOT/scripts/release-manifest.txt"
 [[ -f "$MANIFEST" ]] || { echo "Missing release manifest: $MANIFEST" >&2; exit 1; }
 MISSING_FILES=()

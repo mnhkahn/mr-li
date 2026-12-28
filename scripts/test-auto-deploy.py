@@ -399,7 +399,10 @@ class DeploymentTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             auto.healthy(self.root, since, data_dir=data_dir, timeout_seconds=0.3, poll_interval=0.05)
 
-        # Two consecutive heartbeats within 10s from a live process MUST pass.
+        # Two consecutive heartbeats within 10s from a live process MUST pass via `probe`.
+        (self.root / 'scripts/run.sh').write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$1" >> .data/probe-calls\nexit 0\n'
+        )
         hb.write_text('1')
         os.utime(hb, (since + 0.5, since + 0.5))
 
@@ -414,6 +417,38 @@ class DeploymentTests(unittest.TestCase):
             auto.healthy(self.root, since, data_dir=data_dir, timeout_seconds=1.5, poll_interval=0.05)
         finally:
             t.join()
+        self.assertEqual((self.root / '.data/probe-calls').read_text().splitlines(), ['probe'])
+
+    def test_restart_only_kicks_bridge_not_opencode(self):
+        with patch.object(auto, 'run') as run_mock:
+            auto.restart('user/501')
+        run_mock.assert_called_once_with(['/bin/launchctl', 'kickstart', '-k', 'user/501/com.cyeam.mr-li.bridge'])
+
+    def test_remote_package_skips_tests_by_default_unless_configured(self):
+        remote, config = self.prepare_remote(self.value['revision'])
+        (self.source / 'file').write_text('v2')
+        self.git('commit', '-qam', 'second')
+        original_run = auto.run
+        platform = auto.output(['uname', '-s']) + '-' + auto.output(['uname', '-m'])
+        built = remote / 'dist' / ('mr-li-' + platform)
+        seen_envs = []
+
+        def fake_build(args, **kwargs):
+            if str(args[0]) == '/bin/bash':
+                seen_envs.append(kwargs['env'].get('MR_LI_SKIP_TESTS'))
+                if built.exists():
+                    auto.shutil.rmtree(built)
+                auto.shutil.copytree(self.package, built)
+                auto.manifest(built, remote)
+                return None
+            return original_run(args, **kwargs)
+
+        with patch.dict(auto.os.environ, {}, clear=False):
+            auto.os.environ.pop('MR_LI_SKIP_TESTS', None)
+            with patch.object(auto, 'run', side_effect=fake_build):
+                auto.remote_package(self.root, config)
+                auto.remote_package(self.root, dict(config, run_tests=True))
+        self.assertEqual(seen_envs, ['1', None])
 
 
 if __name__ == '__main__':

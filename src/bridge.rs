@@ -479,8 +479,8 @@ impl Bridge {
         )
         .await
     }
-    async fn download_command(&self, j: &Job, args: &str) -> Result<String> {
-        let notify: Option<crate::download::NotifyRoute> = if crate::voice::is_job(j) {
+    fn download_notify_route(&self, j: &Job) -> Option<crate::download::NotifyRoute> {
+        if crate::voice::is_job(j) {
             None
         } else if crate::wechat::is_wechat(j) {
             destination(j).ok().and_then(|to| {
@@ -500,7 +500,10 @@ impl Bridge {
                     kind: "feishu".into(),
                     target,
                 })
-        };
+        }
+    }
+    async fn download_command(&self, j: &Job, args: &str) -> Result<String> {
+        let notify = self.download_notify_route(j);
         if args.trim() == "--feishu-file" {
             let (file_name, bytes) = self
                 .feishu
@@ -838,7 +841,7 @@ impl Bridge {
         let memory = crate::memory::prompt(&self.store, &skey)?;
         let token = self.store.builtin_context(&j.id)?;
         let prompt = format!(
-            "{}\n\n[李老师内置工具上下文]\n本次请求的 request_token 为 {token}。调用 teacher_* 工具时传入它，不向用户展示。不要复用历史 token；它只在本次任务执行期间有效。用户要求说话、拍照录像、坐姿检测、平板通知、代理查询/测速/切换、下载链接、文件或询问下载进度/速度时优先用对应 teacher_* 工具；下载提交、下载进度/速度查询与种子链接搜索使用 teacher_download（start 提交下载，电影传 sub_dir=movies、电视剧/剧集传 sub_dir=tv，普通文件留空；status/list 查真实下载进度与速度，不要用 teacher_query 的 status/tasks 代替；search 按关键词搜 torrentGalaxy 磁力链接供用户挑选，用户选定后 start 的 url 可直接传编号如 1 或磁力链接）；用户要求追踪写作业的人或调整学习摄像头构图时使用 teacher_reframe；需要用户补充信息或做选择时，用 teacher_ask_user_question 播报问题并等待一次语音回答；以返回的 answer 为准。代理使用 teacher_proxy，切换必须来自用户要求。播放、暂停、切歌、查询播放状态、搜歌或列出资料库歌曲时使用 teacher_music。用户请你唱歌或随便放一首时用 random；按歌手播放一首时用 artist 并传歌手名。用户明确点了一首歌时用 play 并传歌曲名，本地资料库支持直接点播。用户要求播放某个歌单时用 playlist 并传歌单名；列出本地歌单用 playlists。用户点播专辑时用 album 并传专辑名。用户要求发送图片时先保存到工作目录，再调用teacher_image发送原生图片；用户要求发送文件时，先将成果保存到工作目录，再调用 teacher_file 发送真实文件；本地路径或Markdown链接不能代替附件。file_delivery=pending只表示已上传等待发送，不得宣称已送达，也不要在最终富回复中重复附上同一文件；用teacher_query查询原任务。同一副作用重试沿用相同 operation_id。工具超时后先查询任务，不要换 operation_id 重做。权限批准、会话重置和 Agent/模型切换仍由用户操作。",
+            "{}\n\n[李老师内置工具上下文]\n本次请求的 request_token 为 {token}。调用 teacher_* 工具时传入它，不向用户展示。不要复用历史 token；它只在本次任务执行期间有效。用户要求说话、拍照录像、坐姿检测、平板通知、代理查询/测速/切换、下载链接、文件或询问下载进度/速度时优先用对应 teacher_* 工具；下载提交、下载进度/速度查询与种子链接搜索使用 teacher_download（start 提交下载，电影传 sub_dir=movies、电视剧/剧集传 sub_dir=tv，普通文件留空；status/list 查真实下载进度与速度，不要用 teacher_query 的 status/tasks 代替；search 按关键词搜 torrentGalaxy 磁力链接供用户挑选（飞书回复展示搜索结果时，优先用 feishu_reply card 的 action_table 并在每行 action 填 download 编号与 sub_dir，方便家长直接点击按钮开始后台下载），用户选定后 start 的 url 可直接传编号如 1 或磁力链接）；用户要求追踪写作业的人或调整学习摄像头构图时使用 teacher_reframe；需要用户补充信息或做选择时，用 teacher_ask_user_question 播报问题并等待一次语音回答；以返回的 answer 为准。代理使用 teacher_proxy，切换必须来自用户要求。播放、暂停、切歌、查询播放状态、搜歌或列出资料库歌曲时使用 teacher_music。用户请你唱歌或随便放一首时用 random；按歌手播放一首时用 artist 并传歌手名。用户明确点了一首歌时用 play 并传歌曲名，本地资料库支持直接点播。用户要求播放某个歌单时用 playlist 并传歌单名；列出本地歌单用 playlists。用户点播专辑时用 album 并传专辑名。用户要求发送图片时先保存到工作目录，再调用teacher_image发送原生图片；用户要求发送文件时，先将成果保存到工作目录，再调用 teacher_file 发送真实文件；本地路径或Markdown链接不能代替附件。file_delivery=pending只表示已上传等待发送，不得宣称已送达，也不要在最终富回复中重复附上同一文件；用teacher_query查询原任务。同一副作用重试沿用相同 operation_id。工具超时后先查询任务，不要换 operation_id 重做。权限批准、会话重置和 Agent/模型切换仍由用户操作。",
             j.text
         );
         let prompt = format!("{prompt}\n\n{memory}");
@@ -1280,7 +1283,196 @@ impl Bridge {
         let mut words = j.text.split_whitespace();
         let cmd = words.next().unwrap_or("");
         let args = j.text[cmd.len()..].trim_start();
-        if cmd == "/ha" && args.split_whitespace().next() == Some("devices") {
+        let torrent_search_query = if !crate::wechat::is_wechat(j) && !crate::voice::is_job(j) {
+            if matches!(cmd, "/search" | "/torrents" | "/torrent") {
+                let q = args.trim();
+                (!q.is_empty() && !matches!(q, "help" | "-h" | "--help")).then_some(q)
+            } else if cmd == "/download" {
+                args.trim().strip_prefix("search").and_then(|rest| {
+                    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                        let q = rest.trim();
+                        (!q.is_empty() && !matches!(q, "help" | "-h" | "--help")).then_some(q)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(query) = torrent_search_query {
+            let skey = self.state_key(&j.key)?;
+            let spec = crate::torrent_search::search_for_card(&self.cfg, &skey, query).await?;
+            if spec.hits.is_empty() {
+                self.store
+                    .finish(&j.id, &crate::torrent_search::format_results(query, &[], 0))?;
+            } else {
+                let token = uuid::Uuid::new_v4().simple().to_string();
+                let output = crate::torrent_search::feishu_search_output(&token, &spec);
+                self.store.save_reply_card(
+                    &token,
+                    &j.key,
+                    &json!({"torrent_search": true, "data": spec}),
+                )?;
+                self.store
+                    .finish_output(&j.id, "rich_reply", &serde_json::to_value(output)?)?;
+            }
+        } else if cmd == "/_dl_search" {
+            ensure!(
+                j.id.starts_with("card:torrent-search:"),
+                "请使用种子搜索卡片中的按钮"
+            );
+            let token = words.next().context("搜索卡片缺少标识")?;
+            let op = words.next().context("缺少操作类型")?;
+            let Some(card) = self.store.reply_card(token, "")? else {
+                return self.store.status(&j.id, "done");
+            };
+            ensure!(
+                card.origin_key == j.key && card.message_id == j.message_id,
+                "搜索卡片不属于当前聊天"
+            );
+            let updated = if op == "panel" {
+                crate::download::feishu_panel_card(&self.cfg, token, "tasks", "", None).await?
+            } else {
+                ensure!(op == "download", "不支持的搜索卡片操作");
+                let index: usize = words
+                    .next()
+                    .context("缺少下载序号")?
+                    .parse()
+                    .context("下载序号无效")?;
+                let mut spec: crate::torrent_search::TorrentSearchCardSpec =
+                    serde_json::from_value(card.spec["data"].clone())
+                        .context("搜索卡片数据已失效")?;
+                ensure!((1..=spec.hits.len()).contains(&index), "下载序号超出范围");
+                let idx_key = index.to_string();
+                if let Some(existing_id) = spec.started.get(&idx_key) {
+                    spec.notice = format!("第 {index} 项已在下载中（任务 ID：{existing_id}）");
+                } else {
+                    let hit = spec.hits[index - 1].clone();
+                    let skey = self.state_key(&j.key)?;
+                    let sub_dir = crate::download::infer_sub_dir_from_search_hit(&hit);
+                    let notify = self.download_notify_route(j);
+                    match crate::download::submit_direct_download(
+                        &self.cfg,
+                        &skey,
+                        &hit.magnet,
+                        sub_dir,
+                        notify,
+                    )
+                    .await
+                    {
+                        Ok(task) if task.status == crate::download::TaskStatus::Failed => {
+                            let err = task.error.as_deref().unwrap_or("未知错误");
+                            spec.notice = format!("❌ 提交下载失败：{err}");
+                        }
+                        Ok(task) => {
+                            spec.started.insert(idx_key, task.id.clone());
+                            spec.notice = if task.status == crate::download::TaskStatus::Completed {
+                                format!("✅ 已下载完成：{}（任务 ID：{}）", hit.title, task.id)
+                            } else {
+                                format!(
+                                    "✅ 已开始后台下载：{}（任务 ID：{}，完成后自动通知）",
+                                    hit.title, task.id
+                                )
+                            };
+                        }
+                        Err(e) => {
+                            spec.notice = format!("❌ 提交下载失败：{e}");
+                        }
+                    }
+                    self.store.update_reply_card_spec(
+                        token,
+                        &json!({"torrent_search": true, "data": &spec}),
+                    )?;
+                }
+                crate::torrent_search::render_feishu_card(token, &spec)
+            };
+            self.store
+                .finish_output(&j.id, "download_panel_update", &updated)?;
+        } else if cmd == "/_reply_dl" {
+            ensure!(
+                j.id.starts_with("card:reply-download:"),
+                "请使用卡片中的下载按钮"
+            );
+            let token = words.next().context("卡片缺少标识")?;
+            let action_id = words.next().context("缺少下载按钮标识")?;
+            let Some(card) = self.store.reply_card(token, "")? else {
+                return self.store.status(&j.id, "done");
+            };
+            ensure!(
+                card.origin_key == j.key && card.message_id == j.message_id,
+                "下载卡片不属于当前聊天"
+            );
+            let reply_spec: crate::reply::Reply =
+                serde_json::from_value(card.spec["reply"].clone()).context("下载卡片数据已失效")?;
+            let mut started: std::collections::HashMap<String, String> =
+                serde_json::from_value(card.spec["started"].clone()).unwrap_or_default();
+            let target = reply_spec
+                .all_actions()
+                .into_iter()
+                .find(|a| a.id == action_id && !a.download.is_empty())
+                .cloned()
+                .context("未找到对应的下载操作")?;
+            let notice = if let Some(existing_id) = started.get(action_id) {
+                format!("「{}」已在下载中（任务 ID：{existing_id}）", target.label)
+            } else {
+                let skey = self.state_key(&j.key)?;
+                let sub_dir = (!target.sub_dir.is_empty()).then_some(target.sub_dir.as_str());
+                let notify = self.download_notify_route(j);
+                match crate::download::submit_direct_download(
+                    &self.cfg,
+                    &skey,
+                    &target.download,
+                    sub_dir,
+                    notify,
+                )
+                .await
+                {
+                    Ok(task) if task.status == crate::download::TaskStatus::Failed => {
+                        let err = task.error.as_deref().unwrap_or("未知错误");
+                        format!("❌ 提交下载失败：{err}")
+                    }
+                    Ok(task) => {
+                        started.insert(action_id.to_owned(), task.id.clone());
+                        if task.status == crate::download::TaskStatus::Completed {
+                            format!(
+                                "✅ 已下载完成：{}（任务 ID：{}）",
+                                task.display_title(),
+                                task.id
+                            )
+                        } else {
+                            format!(
+                                "✅ 已开始后台下载：{}（任务 ID：{}，完成后自动通知）",
+                                task.display_title(),
+                                task.id
+                            )
+                        }
+                    }
+                    Err(e) => format!("❌ 提交下载失败：{e}"),
+                }
+            };
+            self.store.update_reply_card_spec(
+                token,
+                &json!({
+                    "reply_download": true,
+                    "reply": &reply_spec,
+                    "started": &started,
+                    "notice": &notice
+                }),
+            )?;
+            let updated = crate::reply::render_reply_download_update(
+                &reply_spec,
+                &self.store,
+                &j.key,
+                token,
+                &started,
+                &notice,
+            )?;
+            self.store
+                .finish_output(&j.id, "download_panel_update", &updated)?;
+        } else if cmd == "/ha" && args.split_whitespace().next() == Some("devices") {
             let query = args["devices".len()..].trim();
             let value =
                 crate::home_assistant::hardware(self.cfg.home_assistant.as_ref(), query).await?;

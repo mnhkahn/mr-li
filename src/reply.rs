@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug)]
 pub struct FormInputError(pub String);
@@ -80,6 +80,12 @@ pub enum Block {
         columns: Vec<String>,
         rows: Vec<Vec<String>>,
     },
+    ActionTable {
+        columns: Vec<String>,
+        rows: Vec<ActionRow>,
+        #[serde(default)]
+        action_column: String,
+    },
     Details {
         title: String,
         text: String,
@@ -89,6 +95,12 @@ pub enum Block {
         #[serde(default)]
         caption: String,
     },
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionRow {
+    pub cells: Vec<String>,
+    pub action: Action,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,6 +117,10 @@ pub struct Action {
     pub prompt: String,
     #[serde(default)]
     pub url: String,
+    #[serde(default)]
+    pub download: String,
+    #[serde(default)]
+    pub sub_dir: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -191,6 +207,46 @@ fn url(s: &str) -> Result<()> {
     );
     Ok(())
 }
+fn validate_sub_dir(s: &str) -> Result<()> {
+    text(s, 1, 200)?;
+    ensure!(
+        !s.chars().any(char::is_control)
+            && !s.starts_with('/')
+            && !s.starts_with('\\')
+            && !s.split(['/', '\\']).any(|seg| seg == ".."),
+        "下载子目录无效"
+    );
+    Ok(())
+}
+fn validate_action(a: &Action, ids: &mut HashSet<String>) -> Result<()> {
+    id(&a.id)?;
+    ensure!(
+        !matches!(a.id.as_str(), "select" | "more"),
+        "操作标识为保留名"
+    );
+    ensure!(ids.insert(a.id.clone()), "操作标识重复");
+    text(&a.label, 1, 80)?;
+    let modes = usize::from(!a.prompt.is_empty())
+        + usize::from(!a.url.is_empty())
+        + usize::from(!a.download.is_empty());
+    ensure!(modes == 1, "按钮必须在回调请求、链接或直达下载中三选一");
+    if !a.prompt.is_empty() {
+        prompt(&a.prompt)?;
+    } else if !a.url.is_empty() {
+        url(&a.url)?;
+    } else {
+        ensure!(
+            crate::torrent_search::parse_index(&a.download).is_some()
+                || crate::download::validate_url(&a.download).is_ok(),
+            "直达下载目标须为有效搜索编号或下载链接"
+        );
+    }
+    if !a.sub_dir.is_empty() {
+        ensure!(!a.download.is_empty(), "sub_dir 仅用于直达下载按钮");
+        validate_sub_dir(&a.sub_dir)?;
+    }
+    Ok(())
+}
 fn choices(options: &[Choice], followup: bool) -> Result<()> {
     ensure!((1..=20).contains(&options.len()), "选项支持1–20项");
     let mut ids = HashSet::new();
@@ -207,8 +263,58 @@ fn choices(options: &[Choice], followup: bool) -> Result<()> {
     Ok(())
 }
 impl Reply {
+    pub fn has_action_table(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| matches!(b, Block::ActionTable { .. }))
+    }
+    pub fn all_actions(&self) -> Vec<&Action> {
+        let mut out: Vec<&Action> = self.actions.iter().collect();
+        for b in &self.blocks {
+            if let Block::ActionTable { rows, .. } = b {
+                out.extend(rows.iter().map(|r| &r.action));
+            }
+        }
+        out
+    }
+    pub fn has_direct_downloads(&self) -> bool {
+        self.all_actions().iter().any(|a| !a.download.is_empty())
+    }
+    pub fn resolve_downloads(&mut self, session_key: &str) -> Result<()> {
+        let resolve = |a: &mut Action| -> Result<()> {
+            if a.download.is_empty() {
+                return Ok(());
+            }
+            if let Some(idx) = crate::torrent_search::parse_index(&a.download) {
+                let hit = crate::torrent_search::resolve_cached_index(session_key, idx)?;
+                a.download = hit.magnet.clone();
+                if a.sub_dir.is_empty()
+                    && let Some(dir) = crate::download::infer_sub_dir_from_search_hit(&hit)
+                {
+                    a.sub_dir = dir.to_owned();
+                }
+            } else {
+                a.download = crate::download::validate_url(&a.download)?;
+            }
+            Ok(())
+        };
+        for a in &mut self.actions {
+            resolve(a)?;
+        }
+        for b in &mut self.blocks {
+            if let Block::ActionTable { rows, .. } = b {
+                for row in rows {
+                    resolve(&mut row.action)?;
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn interactive(&self) -> bool {
-        !self.actions.is_empty() || self.select.is_some() || self.form.is_some()
+        !self.actions.is_empty()
+            || self.select.is_some()
+            || self.form.is_some()
+            || self.has_action_table()
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(self.feishu_reply == 1, "未知回复协议版本");
@@ -226,12 +332,16 @@ impl Reply {
             !matches!(self.layout, Layout::Text | Layout::Markdown) || self.blocks.is_empty(),
             "text/markdown布局不能包含展示块"
         );
-        let action_groups =
-            if self.actions.len() > 3 && self.actions.iter().any(|a| !a.url.is_empty()) {
-                2
-            } else {
-                usize::from(!self.actions.is_empty())
-            };
+        let action_groups = if self.actions.len() > 3
+            && self
+                .actions
+                .iter()
+                .any(|a| !a.url.is_empty() || !a.download.is_empty())
+        {
+            2
+        } else {
+            usize::from(!self.actions.is_empty())
+        };
         ensure!(
             self.layout != Layout::Card
                 || 1 + self.blocks.len()
@@ -242,27 +352,13 @@ impl Reply {
             "卡片视觉区块过多"
         );
         ensure!(
-            self.form.is_none() || (self.actions.is_empty() && self.select.is_none()),
+            self.form.is_none()
+                || (self.actions.is_empty() && self.select.is_none() && !self.has_action_table()),
             "表单应独立提交，不与其他操作混用"
         );
         let mut ids = HashSet::new();
         for a in &self.actions {
-            id(&a.id)?;
-            ensure!(
-                !matches!(a.id.as_str(), "select" | "more"),
-                "操作标识为保留名"
-            );
-            ensure!(ids.insert(&a.id), "操作标识重复");
-            text(&a.label, 1, 80)?;
-            ensure!(
-                a.url.is_empty() != a.prompt.is_empty(),
-                "按钮必须选择回调请求或链接之一"
-            );
-            if a.url.is_empty() {
-                prompt(&a.prompt)?
-            } else {
-                url(&a.url)?
-            }
+            validate_action(a, &mut ids)?;
         }
         if let Some(s) = &self.select {
             text(&s.label, 1, 80)?;
@@ -328,6 +424,28 @@ impl Reply {
                         }
                     }
                 }
+                Block::ActionTable {
+                    columns,
+                    rows,
+                    action_column,
+                } => {
+                    ensure!(self.layout == Layout::Card, "带按钮表格仅用于card");
+                    ensure!(
+                        (1..=5).contains(&columns.len()) && (1..=10).contains(&rows.len()),
+                        "带按钮表格支持1–5列、1–10行"
+                    );
+                    text(action_column, 0, 20)?;
+                    for c in columns {
+                        text(c, 1, 40)?;
+                    }
+                    for row in rows {
+                        ensure!(row.cells.len() == columns.len(), "表格列数不匹配");
+                        for c in &row.cells {
+                            text(c, 0, 200)?;
+                        }
+                        validate_action(&row.action, &mut ids)?;
+                    }
+                }
                 Block::Image { task_id, caption } => {
                     text(task_id, 1, 200)?;
                     text(caption, 0, 200)?;
@@ -388,14 +506,61 @@ fn markdown(s: &str) -> Value {
 fn callback(token: &str, id: &str) -> Value {
     json!([{"type":"callback","value":{"action":"reply_action","token":token,"id":id}}])
 }
-fn button(a: &Action, token: &str, primary: bool) -> Value {
-    let mut b = json!({"tag":"button","text":plain(&a.label),"type":if primary{"primary_filled"}else{"default"}});
-    b["behaviors"] = if a.url.is_empty() {
+fn download_callback(token: &str, id: &str) -> Value {
+    json!([{"type":"callback","value":{"action":"reply_download","token":token,"id":id}}])
+}
+fn button(
+    a: &Action,
+    token: &str,
+    primary: bool,
+    compact: bool,
+    started: &HashMap<String, String>,
+) -> Value {
+    if !a.download.is_empty() && started.contains_key(&a.id) {
+        let mut b =
+            json!({"tag":"button","text":plain("✅ 已开始"),"type":"default","disabled":true});
+        if compact {
+            b["size"] = json!("small");
+            b["width"] = json!("fill");
+        }
+        return b;
+    }
+    let kind = if compact {
+        "primary"
+    } else if primary {
+        "primary_filled"
+    } else {
+        "default"
+    };
+    let mut b = json!({"tag":"button","text":plain(&a.label),"type":kind});
+    if compact {
+        b["size"] = json!("small");
+        b["width"] = json!("fill");
+    }
+    b["behaviors"] = if !a.download.is_empty() {
+        download_callback(token, &a.id)
+    } else if a.url.is_empty() {
         callback(token, &a.id)
     } else {
         json!([{"type":"open_url","default_url":a.url}])
     };
     b
+}
+fn action_table_weights(columns: &[String]) -> Vec<u8> {
+    let first_is_index = columns
+        .first()
+        .map(|s| s.trim())
+        .is_some_and(|s| matches!(s, "#" | "编号" | "序号" | "No" | "NO"));
+    match columns.len() {
+        1 => vec![4],
+        2 => vec![3, 2],
+        3 => vec![3, 1, 1],
+        4 if first_is_index => vec![1, 3, 1, 1],
+        4 => vec![2, 1, 1, 1],
+        5 if first_is_index => vec![1, 2, 1, 1, 1],
+        5 => vec![2, 1, 1, 1, 1],
+        n => vec![1; n],
+    }
 }
 fn options(choices: &[Choice]) -> Value {
     json!(
@@ -478,6 +643,31 @@ pub struct Output {
 }
 /// Produce native payloads before saving an outbox item. No network or sends here.
 pub fn render(r: &Reply, store: &Store, key: &str, token: &str) -> Result<Output> {
+    render_with_state(r, store, key, token, &HashMap::new(), "")
+}
+pub fn render_reply_download_update(
+    r: &Reply,
+    store: &Store,
+    key: &str,
+    token: &str,
+    started: &HashMap<String, String>,
+    notice: &str,
+) -> Result<Value> {
+    let out = render_with_state(r, store, key, token, started, notice)?;
+    out.packets
+        .into_iter()
+        .next()
+        .map(|p| p.content)
+        .context("卡片渲染为空")
+}
+fn render_with_state(
+    r: &Reply,
+    store: &Store,
+    key: &str,
+    token: &str,
+    started: &HashMap<String, String>,
+    notice: &str,
+) -> Result<Output> {
     r.validate()?;
     let mut packets = Vec::new();
     match r.layout {
@@ -525,6 +715,7 @@ pub fn render(r: &Reply, store: &Store, key: &str, token: &str) -> Result<Output
                             rows.push(json!([{"tag":"text","text":row.join(" · ")}]));
                         }
                     }
+                    Block::ActionTable { .. } => bail!("post不支持带按钮表格"),
                     Block::Details { .. } => bail!("post不支持折叠详情"),
                 }
             }
@@ -535,17 +726,99 @@ pub fn render(r: &Reply, store: &Store, key: &str, token: &str) -> Result<Output
             });
         }
         Layout::Card => {
+            let banner_color = if !notice.is_empty() && notice.starts_with('✅') {
+                "green"
+            } else {
+                r.tone.color()
+            };
+            let banner_text = if notice.is_empty() {
+                r.text.clone()
+            } else {
+                format!("{}\n> {notice}", r.text)
+            };
             let mut elements = vec![
-                json!({"tag":"column_set","flex_mode":"none","background_style":format!("{}-50",r.tone.color()),"columns":[{"tag":"column","width":"weighted","weight":1,"elements":[markdown(&r.text)]}]}),
+                json!({"tag":"column_set","flex_mode":"none","background_style":format!("{banner_color}-50"),"columns":[{"tag":"column","width":"weighted","weight":1,"elements":[markdown(&banner_text)]}]}),
             ];
             for block in &r.blocks {
-                elements.push(match block {
-                Block::Markdown{text:s}=>markdown(s),
-                Block::Fields{items}=>json!({"tag":"column_set","flex_mode":"none","columns":items.chunks(4).map(|chunk|json!({"tag":"column","width":"weighted","weight":1,"elements":chunk.iter().map(|f|markdown(&format!("**{}**\n{}",f.label,f.value))).collect::<Vec<_>>()})).collect::<Vec<_>>()}),
-                Block::Details{title,text:s}=>json!({"tag":"collapsible_panel","expanded":false,"header":{"title":plain(title)},"elements":[markdown(s)]}),
-                Block::Image{task_id,caption}=>json!({"tag":"img","img_key":image_key(store,key,task_id)?,"alt":plain(caption),"scale_type":"fit_horizontal","preview":true}),
-                Block::Table{columns,rows}=>json!({"tag":"table","page_size":5,"columns":columns.iter().enumerate().map(|(i,c)|json!({"name":format!("c{i}"),"display_name":c,"data_type":"text"})).collect::<Vec<_>>(),"rows":rows.iter().map(|row|row.iter().enumerate().map(|(i,c)|(format!("c{i}"),json!(c))).collect::<serde_json::Map<String,Value>>()).collect::<Vec<_>>()})
-            });
+                match block {
+                    Block::Markdown { text: s } => elements.push(markdown(s)),
+                    Block::Fields { items } => elements.push(json!({"tag":"column_set","flex_mode":"none","columns":items.chunks(4).map(|chunk|json!({"tag":"column","width":"weighted","weight":1,"elements":chunk.iter().map(|f|markdown(&format!("**{}**\n{}",f.label,f.value))).collect::<Vec<_>>()})).collect::<Vec<_>>()})),
+                    Block::Details { title, text: s } => elements.push(json!({"tag":"collapsible_panel","expanded":false,"header":{"title":plain(title)},"elements":[markdown(s)]})),
+                    Block::Image { task_id, caption } => elements.push(json!({"tag":"img","img_key":image_key(store,key,task_id)?,"alt":plain(caption),"scale_type":"fit_horizontal","preview":true})),
+                    Block::Table { columns, rows } => elements.push(json!({"tag":"table","page_size":5,"columns":columns.iter().enumerate().map(|(i,c)|json!({"name":format!("c{i}"),"display_name":c,"data_type":"text"})).collect::<Vec<_>>(),"rows":rows.iter().map(|row|row.iter().enumerate().map(|(i,c)|(format!("c{i}"),json!(c))).collect::<serde_json::Map<String,Value>>()).collect::<Vec<_>>()})),
+                    Block::ActionTable {
+                        columns,
+                        rows,
+                        action_column,
+                    } => {
+                        let weights = action_table_weights(columns);
+                        let action_title = if action_column.trim().is_empty() {
+                            "操作"
+                        } else {
+                            action_column.trim()
+                        };
+                        let mut header_cols: Vec<Value> = columns
+                            .iter()
+                            .zip(weights.iter())
+                            .map(|(col, &w)| {
+                                json!({
+                                    "tag": "column",
+                                    "width": "weighted",
+                                    "weight": w,
+                                    "vertical_align": "center",
+                                    "elements": [markdown(&format!("**{col}**"))]
+                                })
+                            })
+                            .collect();
+                        header_cols.push(json!({
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "vertical_align": "center",
+                            "elements": [markdown(&format!("**{action_title}**"))]
+                        }));
+                        elements.push(json!({
+                            "tag": "column_set",
+                            "flex_mode": "none",
+                            "background_style": "grey-100",
+                            "horizontal_spacing": "small",
+                            "columns": header_cols
+                        }));
+                        for (idx, row) in rows.iter().enumerate() {
+                            let mut row_cols: Vec<Value> = row
+                                .cells
+                                .iter()
+                                .zip(weights.iter())
+                                .map(|(cell, &w)| {
+                                    json!({
+                                        "tag": "column",
+                                        "width": "weighted",
+                                        "weight": w,
+                                        "vertical_align": "center",
+                                        "elements": [markdown(cell)]
+                                    })
+                                })
+                                .collect();
+                            row_cols.push(json!({
+                                "tag": "column",
+                                "width": "weighted",
+                                "weight": 1,
+                                "vertical_align": "center",
+                                "elements": [button(&row.action, token, false, true, started)]
+                            }));
+                            let mut row_el = json!({
+                                "tag": "column_set",
+                                "flex_mode": "none",
+                                "horizontal_spacing": "small",
+                                "columns": row_cols
+                            });
+                            if idx % 2 == 1 {
+                                row_el["background_style"] = json!("grey-50");
+                            }
+                            elements.push(row_el);
+                        }
+                    }
+                }
             }
             if let Some(s) = &r.select {
                 elements.push(json!({"tag":"select_static","name":"reply_select","width":"fill","placeholder":plain(&s.label),"options":options(&s.options),"behaviors":callback(token,"select")}));
@@ -567,13 +840,16 @@ pub fn render(r: &Reply, store: &Store, key: &str, token: &str) -> Result<Output
                 elements.push(json!({"tag":"button","text":plain("取消"),"type":"default","behaviors":callback(token,"cancel")}));
             }
             if !r.actions.is_empty() {
-                let fold = r.actions.len() > 3 && r.actions.iter().all(|a| a.url.is_empty());
+                let fold = r.actions.len() > 3
+                    && r.actions
+                        .iter()
+                        .all(|a| a.url.is_empty() && a.download.is_empty());
                 let visible = if fold { 2 } else { r.actions.len().min(3) };
                 let mut columns = r.actions[..visible]
                     .iter()
                     .enumerate()
                     .map(|(i, a)| {
-                        let mut b = button(a, token, i == 0);
+                        let mut b = button(a, token, i == 0, false, started);
                         if r.actions.len() == 1 {
                             b["width"] = json!("fill");
                         }
@@ -595,11 +871,45 @@ pub fn render(r: &Reply, store: &Store, key: &str, token: &str) -> Result<Output
                 }
                 elements.push(json!({"tag":"column_set","flex_mode":"none","columns":columns}));
                 if !fold && visible < r.actions.len() {
-                    let columns=r.actions[visible..].iter().map(|a|json!({"tag":"column","width":"weighted","weight":1,"elements":[button(a,token,false)]})).collect::<Vec<_>>();
+                    let columns = r.actions[visible..]
+                        .iter()
+                        .map(|a| {
+                            json!({"tag":"column","width":"weighted","weight":1,"elements":[button(a,token,false,false,started)]})
+                        })
+                        .collect::<Vec<_>>();
                     elements.push(json!({"tag":"column_set","flex_mode":"none","columns":columns}));
                 }
             }
-            let card = json!({"schema":"2.0","config":{"update_multi":true,"enable_forward":false,"width_mode":"default"},"header":{"title":plain(if r.title.is_empty(){"李老师"}else{&r.title}),"template":r.tone.color(),"icon":{"tag":"standard_icon","token":"notice_colorful"}},"body":{"vertical_spacing":"large","elements":elements}});
+            if r.has_direct_downloads() {
+                elements.push(json!({
+                    "tag": "column_set",
+                    "flex_mode": "none",
+                    "columns": [{
+                        "tag": "column",
+                        "width": "weighted",
+                        "weight": 1,
+                        "elements": [{
+                            "tag": "button",
+                            "text": plain("📋 查看下载中心"),
+                            "type": "default",
+                            "size": "small",
+                            "width": "fill",
+                            "behaviors": [{"type": "callback", "value": {"action": "download_panel", "token": token, "op": "tasks"}}]
+                        }]
+                    }]
+                }));
+            }
+            let width_mode = if r.has_action_table() {
+                "fill"
+            } else {
+                "default"
+            };
+            let vertical_spacing = if r.has_action_table() {
+                "small"
+            } else {
+                "large"
+            };
+            let card = json!({"schema":"2.0","config":{"update_multi":true,"enable_forward":false,"width_mode":width_mode},"header":{"title":plain(if r.title.is_empty(){"李老师"}else{&r.title}),"template":banner_color,"icon":{"tag":"standard_icon","token":"notice_colorful"}},"body":{"vertical_spacing":vertical_spacing,"elements":elements}});
             ensure!(card.to_string().len() <= 24000, "卡片内容过长");
             packets.push(Packet {
                 kind: "interactive".into(),
@@ -729,7 +1039,8 @@ pub fn finish(store: &Store, j: &Job, raw: &str) -> Result<()> {
         }
         Some(result) => {
             let rendered: Result<Output> = (|| {
-                let r = result?;
+                let mut r = result?;
+                r.resolve_downloads(&j.key)?;
                 let token = uuid::Uuid::new_v5(
                     &uuid::Uuid::NAMESPACE_OID,
                     format!("reply-card:{}", j.id).as_bytes(),
@@ -738,7 +1049,17 @@ pub fn finish(store: &Store, j: &Job, raw: &str) -> Result<()> {
                 .to_string();
                 let output = render(&r, store, &j.key, &token)?;
                 if r.interactive() {
-                    store.save_reply_card(&token, &j.key, &serde_json::to_value(&r)?)?;
+                    let persisted = if r.has_direct_downloads() {
+                        json!({
+                            "reply_download": true,
+                            "reply": r,
+                            "started": {},
+                            "notice": ""
+                        })
+                    } else {
+                        serde_json::to_value(&r)?
+                    };
+                    store.save_reply_card(&token, &j.key, &persisted)?;
                 }
                 Ok(output)
             })();
@@ -849,7 +1170,13 @@ pub fn parse_action(v: &Value, cfg: &Config, store: &Store) -> Result<Option<Job
     let a = &event["action"];
     let pagination = a["value"]["action"] == "ha_inventory_page";
     let download_panel = a["value"]["action"] == "download_panel";
-    let explicit = pagination || download_panel || a["value"]["action"] == "reply_action";
+    let torrent_search = a["value"]["action"] == "torrent_search";
+    let reply_download = a["value"]["action"] == "reply_download";
+    let explicit = pagination
+        || download_panel
+        || torrent_search
+        || reply_download
+        || a["value"]["action"] == "reply_action";
     let form_submit = !explicit && a["tag"] == "button" && a["form_value"].is_object();
     if !explicit && !form_submit {
         return Ok(None);
@@ -910,7 +1237,12 @@ pub fn parse_action(v: &Value, cfg: &Config, store: &Store) -> Result<Option<Job
     }
     if download_panel {
         ensure!(a["tag"] == "button", "下载面板操作无效");
-        ensure!(card.spec["download_panel"] == true, "下载卡片已失效");
+        ensure!(
+            card.spec["download_panel"] == true
+                || card.spec["torrent_search"] == true
+                || card.spec["reply_download"] == true,
+            "下载卡片已失效"
+        );
         let op = a["value"]["op"].as_str().context("缺少操作类型")?;
         ensure!(
             matches!(
@@ -947,7 +1279,69 @@ pub fn parse_action(v: &Value, cfg: &Config, store: &Store) -> Result<Option<Job
             sent: 0,
         }));
     }
-    let spec: Reply = serde_json::from_value(card.spec)?;
+    if torrent_search {
+        ensure!(a["tag"] == "button", "种子搜索卡片操作无效");
+        ensure!(card.spec["torrent_search"] == true, "种子搜索卡片已失效");
+        let op = a["value"]["op"].as_str().context("缺少操作类型")?;
+        ensure!(matches!(op, "download" | "panel"), "不支持的搜索卡片操作");
+        let event_id = v["header"]["event_id"]
+            .as_str()
+            .context("回调事件缺少标识")?;
+        text(event_id, 1, 200)?;
+        let uuid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, event_id.as_bytes());
+        let cmd_text = if op == "panel" {
+            format!("/_dl_search {} panel", card.token)
+        } else {
+            let index = a["value"]["index"].as_u64().context("缺少下载序号")?;
+            let max_hits = card.spec["data"]["hits"]
+                .as_array()
+                .map(|rows| rows.len() as u64)
+                .unwrap_or(0);
+            ensure!((1..=max_hits).contains(&index), "下载序号超出范围");
+            format!("/_dl_search {} download {index}", card.token)
+        };
+        return Ok(Some(Job {
+            id: format!("card:torrent-search:{uuid}"),
+            key: card.origin_key,
+            message_id: message.into(),
+            text: cmd_text,
+            result: String::new(),
+            sent: 0,
+        }));
+    }
+    if reply_download {
+        ensure!(a["tag"] == "button", "下载按钮操作无效");
+        ensure!(card.spec["reply_download"] == true, "下载卡片已失效");
+        let action_id = a["value"]["id"].as_str().context("缺少操作标识")?;
+        id(action_id)?;
+        let spec: Reply = serde_json::from_value(card.spec["reply"].clone())?;
+        spec.validate()?;
+        ensure!(
+            spec.all_actions()
+                .into_iter()
+                .any(|item| item.id == action_id && !item.download.is_empty()),
+            "未知下载操作"
+        );
+        let event_id = v["header"]["event_id"]
+            .as_str()
+            .context("回调事件缺少标识")?;
+        text(event_id, 1, 200)?;
+        let uuid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, event_id.as_bytes());
+        return Ok(Some(Job {
+            id: format!("card:reply-download:{uuid}"),
+            key: card.origin_key,
+            message_id: message.into(),
+            text: format!("/_reply_dl {} {action_id}", card.token),
+            result: String::new(),
+            sent: 0,
+        }));
+    }
+    let spec: Reply = serde_json::from_value(
+        card.spec
+            .get("reply")
+            .cloned()
+            .unwrap_or_else(|| card.spec.clone()),
+    )?;
     spec.validate()?;
     let (request, cancel) = if form_submit {
         ensure!(!explicit, "回调类型不一致");
@@ -996,9 +1390,9 @@ pub fn parse_action(v: &Value, cfg: &Config, store: &Store) -> Result<Option<Job
                 selected
             };
             let action = spec
-                .actions
-                .iter()
-                .find(|b| b.id == selected && b.url.is_empty())
+                .all_actions()
+                .into_iter()
+                .find(|b| b.id == selected && !b.prompt.is_empty())
                 .context("未知按钮操作")?;
             (
                 format!(
@@ -1038,7 +1432,12 @@ pub async fn acknowledge(bridge: &crate::bridge::Bridge, j: &Job) -> Result<()> 
         return Ok(());
     };
     ensure!(card.used_job == j.id, "卡片操作记录不一致");
-    let r: Reply = serde_json::from_value(card.spec)?;
+    let r: Reply = serde_json::from_value(
+        card.spec
+            .get("reply")
+            .cloned()
+            .unwrap_or_else(|| card.spec.clone()),
+    )?;
     let message = if j.text == "/_reply_cancel" {
         "已取消这次填写。"
     } else {
@@ -1141,6 +1540,8 @@ mod tests {
             label: "打开网站".into(),
             url: "https://cyeam.com".into(),
             prompt: String::new(),
+            download: String::new(),
+            sub_dir: String::new(),
         });
         let out = render(&r, &store, &j.key, "token")?;
         let card = &out.packets[0].content;
@@ -1262,6 +1663,8 @@ mod tests {
             label: format!("操作{i}"),
             prompt: format!("请执行操作{i}。"),
             url: String::new(),
+            download: String::new(),
+            sub_dir: String::new(),
         }));
         let card = render(&r, &store, &job(&cfg).key, "more-token")?
             .packets
@@ -1559,6 +1962,267 @@ mod tests {
         assert!(contains_markdown("看这个 [链接](https://example.com)"));
         assert!(contains_markdown("重点是 **这个**"));
         assert!(!contains_markdown("普通句子，没有特殊语法。"));
+        Ok(())
+    }
+
+    #[test]
+    fn action_table_renders_row_buttons_and_routes_prompt_callbacks() -> Result<()> {
+        let cfg = Config::fixture();
+        let store = Store::open(std::path::Path::new(":memory:"))?;
+        let j = job(&cfg);
+        let r: Reply = serde_json::from_value(json!({
+            "feishu_reply": 1,
+            "layout": "card",
+            "title": "作业快捷操作",
+            "text": "点击右侧按钮立即处理：",
+            "blocks": [{
+                "type": "action_table",
+                "columns": ["科目", "状态"],
+                "action_column": "操作",
+                "rows": [
+                    {
+                        "cells": ["数学口算", "未开始"],
+                        "action": {"id": "remind_math", "label": "提醒", "prompt": "请通过喇叭提醒宝宝做数学口算。"}
+                    },
+                    {
+                        "cells": ["英语阅读", "已完成"],
+                        "action": {"id": "check_eng", "label": "查看", "prompt": "请查看今天的英语阅读作业。"}
+                    }
+                ]
+            }]
+        }))?;
+        let out = render(&r, &store, &j.key, "tbl-tok")?;
+        let card = &out.packets[0].content;
+        assert_eq!(card["config"]["width_mode"], "fill");
+        let els = card["body"]["elements"].as_array().unwrap();
+        // Banner + header row + 2 data rows
+        assert_eq!(els.len(), 4);
+        assert_eq!(els[1]["background_style"], "grey-100");
+        assert_eq!(els[2]["columns"][2]["elements"][0]["tag"], "button");
+        assert_eq!(
+            els[2]["columns"][2]["elements"][0]["behaviors"][0]["value"]["action"],
+            "reply_action"
+        );
+        assert_eq!(
+            els[2]["columns"][2]["elements"][0]["behaviors"][0]["value"]["id"],
+            "remind_math"
+        );
+
+        store.save_reply_card("tbl-tok", &j.key, &serde_json::to_value(&r)?)?;
+        store.attach_reply_card("tbl-tok", "om_tbl")?;
+        let ev = json!({
+            "header": {"event_type": "card.action.trigger", "event_id": "evt_tbl_1"},
+            "event": {
+                "operator": {"open_id": "ou_owner"},
+                "context": {"open_chat_id": "oc_chat", "open_message_id": "om_tbl"},
+                "action": {"tag": "button", "value": {"action": "reply_action", "token": "tbl-tok", "id": "remind_math"}}
+            }
+        });
+        let child = parse_action(&ev, &cfg, &store)?.unwrap();
+        assert!(child.text.contains("请通过喇叭提醒宝宝做数学口算"));
+        Ok(())
+    }
+
+    #[test]
+    fn action_table_direct_download_resolves_index_and_supports_multi_click_updates() -> Result<()>
+    {
+        let cfg = Config::fixture();
+        let store = Store::open(std::path::Path::new(":memory:"))?;
+        let j = job(&cfg);
+        store.insert(&j)?;
+
+        let hits = vec![
+            crate::torrent_search::TorrentHit {
+                title: "WandaVision S01 Complete 1080p".into(),
+                infohash: "74C36821BF9766649EA51D082ED330B99047F5B6".into(),
+                size: 12_000_000_000,
+                seeders: 85,
+                leechers: 6,
+                category: "TV".into(),
+                magnet:
+                    "magnet:?xt=urn:btih:74C36821BF9766649EA51D082ED330B99047F5B6&dn=WandaVision"
+                        .into(),
+            },
+            crate::torrent_search::TorrentHit {
+                title: "WandaVision S01 Complete 2160p".into(),
+                infohash: "604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0".into(),
+                size: 28_000_000_000,
+                seeders: 42,
+                leechers: 3,
+                category: "TV".into(),
+                magnet:
+                    "magnet:?xt=urn:btih:604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0&dn=WandaVision4K"
+                        .into(),
+            },
+        ];
+        crate::torrent_search::cache_results(&j.key, &hits);
+
+        let raw = json!({
+            "feishu_reply": 1,
+            "layout": "card",
+            "title": "旺达幻视 · 种子搜索",
+            "text": "点击右侧按钮直接开始下载：",
+            "blocks": [{
+                "type": "action_table",
+                "columns": ["资源", "大小", "做种"],
+                "action_column": "下载",
+                "rows": [
+                    {
+                        "cells": ["WandaVision S01 1080p", "11.2 GB", "85"],
+                        "action": {"id": "dl_1", "label": "⬇️ 下载", "download": "1"}
+                    },
+                    {
+                        "cells": ["WandaVision S01 2160p", "26.1 GB", "42"],
+                        "action": {"id": "dl_2", "label": "⬇️ 下载", "download": "2", "sub_dir": "tv/WandaVision"}
+                    }
+                ]
+            }]
+        });
+        finish(&store, &j, &raw.to_string())?;
+        assert_eq!(store.output_kind(&j.id)?, "rich_reply");
+        let saved_out: Output = serde_json::from_str(&store.jobs("replying")?.remove(0).result)?;
+        let token = saved_out.packets[0].token.clone();
+        assert!(!token.is_empty());
+        store.attach_reply_card(&token, "om_dl_tbl")?;
+
+        let card_rec = store.reply_card(&token, "")?.unwrap();
+        assert_eq!(card_rec.spec["reply_download"], true);
+        let resolved: Reply = serde_json::from_value(card_rec.spec["reply"].clone())?;
+        let actions = resolved.all_actions();
+        assert!(
+            actions[0]
+                .download
+                .starts_with("magnet:?xt=urn:btih:74C36821")
+        );
+        assert_eq!(actions[0].sub_dir, "tv");
+        assert!(
+            actions[1]
+                .download
+                .starts_with("magnet:?xt=urn:btih:604461F8")
+        );
+        assert_eq!(actions[1].sub_dir, "tv/WandaVision");
+
+        // Clicking row 1 and row 2 both succeed without consuming the card
+        for (evt_id, act_id) in [("evt_rdl_1", "dl_1"), ("evt_rdl_2", "dl_2")] {
+            let ev = json!({
+                "header": {"event_type": "card.action.trigger", "event_id": evt_id},
+                "event": {
+                    "operator": {"open_id": "ou_owner"},
+                    "context": {"open_chat_id": "oc_chat", "open_message_id": "om_dl_tbl"},
+                    "action": {"tag": "button", "value": {"action": "reply_download", "token": token, "id": act_id}}
+                }
+            });
+            let dl_job = parse_action(&ev, &cfg, &store)?.unwrap();
+            assert!(dl_job.id.starts_with("card:reply-download:"));
+            assert_eq!(dl_job.text, format!("/_reply_dl {token} {act_id}"));
+        }
+
+        // Bottom download_panel button also works on the same card
+        let panel_ev = json!({
+            "header": {"event_type": "card.action.trigger", "event_id": "evt_rdl_panel"},
+            "event": {
+                "operator": {"open_id": "ou_owner"},
+                "context": {"open_chat_id": "oc_chat", "open_message_id": "om_dl_tbl"},
+                "action": {"tag": "button", "value": {"action": "download_panel", "token": token, "op": "tasks"}}
+            }
+        });
+        assert_eq!(
+            parse_action(&panel_ev, &cfg, &store)?.unwrap().text,
+            format!("/_dl_panel {token} tasks")
+        );
+
+        // In-place re-render marks dl_1 disabled and keeps dl_2 clickable
+        let mut started = HashMap::new();
+        started.insert("dl_1".into(), "dl-12345678".into());
+        let updated = render_reply_download_update(
+            &resolved,
+            &store,
+            &j.key,
+            &token,
+            &started,
+            "✅ 已开始后台下载：WandaVision S01 1080p",
+        )?;
+        assert_eq!(updated["header"]["template"], "green");
+        let els = updated["body"]["elements"].as_array().unwrap();
+        assert_eq!(els[2]["columns"][3]["elements"][0]["disabled"], true);
+        assert_eq!(
+            els[2]["columns"][3]["elements"][0]["text"]["content"],
+            "✅ 已开始"
+        );
+        assert!(
+            els[3]["columns"][3]["elements"][0]
+                .get("disabled")
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn torrent_search_card_callback_parses_download_and_panel_ops() -> Result<()> {
+        let cfg = Config::fixture();
+        let store = Store::open(std::path::Path::new(":memory:"))?;
+        let key = serde_json::to_string(&[
+            cfg.workspace.to_string_lossy().as_ref(),
+            "ou_owner",
+            "oc_chat",
+            "",
+        ])?;
+        let spec = crate::torrent_search::TorrentSearchCardSpec {
+            query: "WandaVision".into(),
+            total: 12,
+            hits: vec![crate::torrent_search::TorrentHit {
+                title: "WandaVision S01 1080p".into(),
+                infohash: "74C36821BF9766649EA51D082ED330B99047F5B6".into(),
+                size: 12_000_000_000,
+                seeders: 85,
+                leechers: 6,
+                category: "TV".into(),
+                magnet: "magnet:?xt=urn:btih:74C36821BF9766649EA51D082ED330B99047F5B6".into(),
+            }],
+            started: HashMap::new(),
+            notice: String::new(),
+        };
+        store.save_reply_card(
+            "ts-tok",
+            &key,
+            &json!({"torrent_search": true, "data": spec}),
+        )?;
+        store.attach_reply_card("ts-tok", "om_ts_card")?;
+
+        let dl_ev = json!({
+            "header": {"event_type": "card.action.trigger", "event_id": "evt_ts_1"},
+            "event": {
+                "operator": {"open_id": "ou_owner"},
+                "context": {"open_chat_id": "oc_chat", "open_message_id": "om_ts_card"},
+                "action": {"tag": "button", "value": {"action": "torrent_search", "token": "ts-tok", "op": "download", "index": 1}}
+            }
+        });
+        let job = parse_action(&dl_ev, &cfg, &store)?.unwrap();
+        assert!(job.id.starts_with("card:torrent-search:"));
+        assert_eq!(job.text, "/_dl_search ts-tok download 1");
+
+        let panel_ev = json!({
+            "header": {"event_type": "card.action.trigger", "event_id": "evt_ts_2"},
+            "event": {
+                "operator": {"open_id": "ou_owner"},
+                "context": {"open_chat_id": "oc_chat", "open_message_id": "om_ts_card"},
+                "action": {"tag": "button", "value": {"action": "torrent_search", "token": "ts-tok", "op": "panel"}}
+            }
+        });
+        assert_eq!(
+            parse_action(&panel_ev, &cfg, &store)?.unwrap().text,
+            "/_dl_search ts-tok panel"
+        );
+
+        let oob_ev = json!({
+            "header": {"event_type": "card.action.trigger", "event_id": "evt_ts_3"},
+            "event": {
+                "operator": {"open_id": "ou_owner"},
+                "context": {"open_chat_id": "oc_chat", "open_message_id": "om_ts_card"},
+                "action": {"tag": "button", "value": {"action": "torrent_search", "token": "ts-tok", "op": "download", "index": 9}}
+            }
+        });
+        assert!(parse_action(&oob_ev, &cfg, &store).is_err());
         Ok(())
     }
 }

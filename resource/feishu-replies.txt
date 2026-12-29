@@ -12,11 +12,15 @@
 blocks最多5块；卡片连同正文和操作区合计最多5个视觉区块，有交互时展示块一般不超过3块。按需选择：
 {"type":"markdown","text":"简短说明，支持必要的加粗/链接"}
 {"type":"fields","items":[{"label":"平板","value":"在线"},{"label":"通知","value":"等待送达"}]}
-{"type":"table","columns":["任务","状态"],"rows":[["数学","未开始"],["阅读","完成"]]}（≤6列30行；card原生分页，每页5行）
+{"type":"table","columns":["任务","状态"],"rows":[["数学","未开始"],["阅读","完成"]]}（≤6列30行；card原生分页，每页5行，纯展示无行内按钮）
+{"type":"action_table","columns":["资源","大小","做种"],"action_column":"下载","rows":[{"cells":["WandaVision S01 1080p","12.4 GB","85"],"action":{"id":"dl_1","label":"下载","download":"1","sub_dir":"tv"}}]}（仅card；1–5数据列+1–10行，最后一列自动渲染为交互按钮；适合种子下载列表、歌单点播、设备/任务快捷操作）
 {"type":"details","title":"查看详细记录","text":"次要的长说明"}（仅card，默认折叠）
 {"type":"image","task_id":"工具实际返回的任务ID","caption":"图片说明"}
 顶层media为可选的task_id字符串数组（最多4项），用于单独发送真实图片/视频；不能使用本地路径或任意素材key。
-actions最多6个（超过3个时自动收进“更多”菜单），id不能是select或more，id为≤32位字母数字下划线且唯一；每项label≤80字，prompt与url二选一：prompt为1–2000字完整自然语言请求（不得以/开头、不得批准权限、重置会话或切换模型/Agent）；url为真实HTTP(S)链接。点击按钮将作为该家长的新请求交给Agent，不代表动作已执行。用按钮承担明确的下一步操作；不要给每个回答硬加操作。
+actions最多6个（超过3个且均为prompt时自动收进“更多”菜单），id不能是select或more，id为≤32位字母数字下划线且唯一（actions与action_table所有行共用同一命名空间）；每项label≤80字，prompt、url、download三选一：
+- prompt：1–2000字完整自然语言请求（不得以/开头、不得批准权限、重置会话或切换模型/Agent），点击后作为该家长的新请求交给Agent，不代表动作已执行；
+- url：真实HTTP(S)链接；
+- download：直达下载目标（填最近一次teacher_download search结果的编号如"1"，或真实magnet/http(s)下载链接），可配sub_dir（电影填"movies"，剧集填"tv"，普通文件省略）；点击后由服务端直接提交aria2后台下载并原地更新该行按钮为“✅ 已开始”，不经AI二次中转，且同一张卡片可连续点击多行下载。展示种子搜索结果供用户挑选时，优先用card+action_table配合download字段。用按钮承担明确的下一步操作；不要给每个回答硬加操作。
 单选下拉："select":{"label":"选择要查询的任务","options":[{"id":"math","label":"数学","prompt":"请查询数学任务的进度。"},{"id":"english","label":"英语","prompt":"请查询英语任务的进度。"}]}。每个选项必须是完整的新请求，1–20项，不能空prompt。
 补充信息表单："form":{"prompt":"请按我提交的内容在平板首页发送通知。","submit_label":"提交","fields":[{"id":"body","label":"通知内容","kind":"multiline","required":true},{"id":"subject","label":"科目","kind":"single_select","options":[{"id":"math","label":"数学"},{"id":"english","label":"英语"}]},{"id":"tags","label":"练习内容","kind":"multi_select","options":[{"id":"oral","label":"口算"},{"id":"reading","label":"阅读"}]},{"id":"date","label":"日期（北京时间）","kind":"date"},{"id":"time","label":"时间（北京时间）","kind":"time"}]}。
 表单最多8项，kind支持text/multiline/integer/number/single_select/multi_select/boolean/date/time；required默认false；数字可加min/max。options只用于单选/多选，选项仅id、label，不能带prompt。字段id唯一，不以reply_开头。表单不能与actions/select混用；提交后收集的答案会作为新请求发送给你，先结合该表单的prompt理解答案，再调用相应工具，不要臆造已有定时功能。表单自动带取消、重置按钮。

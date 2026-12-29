@@ -603,7 +603,9 @@ fn looks_like_movie_or_video_title(title: &str) -> bool {
     })
 }
 
-fn infer_sub_dir_from_search_hit(hit: &crate::torrent_search::TorrentHit) -> Option<&'static str> {
+pub(crate) fn infer_sub_dir_from_search_hit(
+    hit: &crate::torrent_search::TorrentHit,
+) -> Option<&'static str> {
     match hit.category.trim().to_ascii_lowercase().as_str() {
         "tv" | "tv shows" | "television" => Some("tv"),
         "movies" | "movie" | "anime" | "documentaries" => {
@@ -2615,6 +2617,44 @@ fn split_args(input: &str) -> Result<Vec<String>> {
         args.push(current);
     }
     Ok(args)
+}
+
+pub async fn submit_direct_download(
+    cfg: &Config,
+    session_key: &str,
+    url: &str,
+    sub_dir: Option<&str>,
+    notify: Option<NotifyRoute>,
+) -> Result<DownloadTask> {
+    let url = validate_url(url)?;
+    let (_proxy_url, proxy_label) =
+        resolve_proxy(ProxyMode::Auto, &url, &cfg.download_proxy).await?;
+    let target_dir = match sub_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => resolve_download_dir(cfg, Some(dir))?,
+        None => {
+            let auto_sub = infer_media_sub_dir_for_url(session_key, &url, None);
+            resolve_download_dir(cfg, auto_sub)?
+        }
+    };
+    let conns = cfg.download_connections.clamp(1, 16);
+    let mgr = global_manager(cfg);
+    let (id, mut done_rx) = mgr
+        .submit(
+            url,
+            target_dir,
+            None,
+            ProxyMode::Auto,
+            proxy_label,
+            conns,
+            notify,
+        )
+        .await?;
+    let _ = tokio::time::timeout(QUICK_WAIT, done_rx.wait_for(|done| *done)).await;
+    let task = mgr
+        .enable_completion_notify(&id)
+        .or_else(|| mgr.get(&id))
+        .context("下载任务提交后未找到记录")?;
+    Ok(task)
 }
 
 pub async fn command(

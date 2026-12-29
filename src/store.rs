@@ -129,6 +129,13 @@ impl Store {
         )?;
         Ok(())
     }
+    pub fn update_reply_card_spec(&self, token: &str, spec: &serde_json::Value) -> Result<()> {
+        self.0.lock().unwrap().execute(
+            "UPDATE reply_cards SET spec=?2 WHERE token=?1",
+            params![token, spec.to_string()],
+        )?;
+        Ok(())
+    }
     pub fn attach_reply_card(&self, token: &str, message: &str) -> Result<()> {
         self.0.lock().unwrap().execute("UPDATE reply_cards SET message_id=?2 WHERE token=?1 AND (message_id='' OR message_id=?2)",params![token,message])?;
         Ok(())

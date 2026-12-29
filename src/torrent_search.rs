@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -80,7 +81,7 @@ const MAGNET_TRACKERS: [&str; 4] = [
     "udp://open.demonii.com:1337/announce",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TorrentHit {
     pub title: String,
     pub infohash: String,
@@ -89,6 +90,17 @@ pub struct TorrentHit {
     pub leechers: u64,
     pub category: String,
     pub magnet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TorrentSearchCardSpec {
+    pub query: String,
+    pub total: usize,
+    pub hits: Vec<TorrentHit>,
+    #[serde(default)]
+    pub started: HashMap<String, String>,
+    #[serde(default)]
+    pub notice: String,
 }
 
 fn encode_component(text: &str) -> String {
@@ -263,6 +275,194 @@ pub fn format_results(query: &str, hits: &[TorrentHit], total: usize) -> String 
     lines.join("\n")
 }
 
+fn card_md_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '~' | '>' | '#' | '$' | '|' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn render_feishu_card(token: &str, spec: &TorrentSearchCardSpec) -> Value {
+    let has_started = !spec.started.is_empty();
+    let template_color = if has_started { "green" } else { "blue" };
+    let mut summary = format!(
+        "torrentGalaxy 搜索「{}」：共 {} 条，按做种数排序前 {} 个 · 点击右侧按钮直接开始下载",
+        card_md_escape(&spec.query),
+        spec.total,
+        spec.hits.len()
+    );
+    if !spec.notice.is_empty() {
+        summary.push_str(&format!("\n> {}", card_md_escape(&spec.notice)));
+    }
+
+    let mut elements = vec![
+        json!({
+            "tag": "column_set",
+            "flex_mode": "none",
+            "background_style": format!("{template_color}-50"),
+            "columns": [{
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [{"tag": "markdown", "content": summary}]
+            }]
+        }),
+        json!({
+            "tag": "column_set",
+            "flex_mode": "none",
+            "background_style": "grey-100",
+            "horizontal_spacing": "small",
+            "columns": [
+                {"tag": "column", "width": "weighted", "weight": 4, "vertical_align": "center", "elements": [{"tag": "markdown", "content": "**资源名称**"}]},
+                {"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center", "elements": [{"tag": "markdown", "content": "**大小**"}]},
+                {"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center", "elements": [{"tag": "markdown", "content": "**做种**"}]},
+                {"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center", "elements": [{"tag": "markdown", "content": "**操作**"}]}
+            ]
+        }),
+    ];
+
+    for (i, hit) in spec.hits.iter().enumerate() {
+        let index = i + 1;
+        let idx_key = index.to_string();
+        let cat = category_label(&hit.category);
+        let title_cell = if cat.is_empty() {
+            format!("**{index}.** {}", card_md_escape(&hit.title))
+        } else {
+            format!(
+                "**{index}.** {} · {}",
+                card_md_escape(&hit.title),
+                card_md_escape(cat)
+            )
+        };
+        let btn = if spec.started.contains_key(&idx_key) {
+            json!({
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "✅ 已开始"},
+                "type": "default",
+                "size": "small",
+                "width": "fill",
+                "disabled": true
+            })
+        } else {
+            json!({
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "⬇️ 下载"},
+                "type": "primary",
+                "size": "small",
+                "width": "fill",
+                "behaviors": [{
+                    "type": "callback",
+                    "value": {
+                        "action": "torrent_search",
+                        "token": token,
+                        "op": "download",
+                        "index": index
+                    }
+                }]
+            })
+        };
+        let mut row = json!({
+            "tag": "column_set",
+            "flex_mode": "none",
+            "horizontal_spacing": "small",
+            "columns": [
+                {"tag": "column", "width": "weighted", "weight": 4, "vertical_align": "center", "elements": [{"tag": "markdown", "content": title_cell}]},
+                {"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center", "elements": [{"tag": "markdown", "content": format_bytes(hit.size)}]},
+                {"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center", "elements": [{"tag": "markdown", "content": format!("{}/{}", hit.seeders, hit.leechers)}]},
+                {"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center", "elements": [btn]}
+            ]
+        });
+        if i % 2 == 1 {
+            row["background_style"] = json!("grey-50");
+        }
+        elements.push(row);
+    }
+
+    elements.push(json!({
+        "tag": "column_set",
+        "flex_mode": "none",
+        "columns": [{
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [{
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "📋 查看下载中心"},
+                "type": "default",
+                "size": "small",
+                "width": "fill",
+                "behaviors": [{
+                    "type": "callback",
+                    "value": {
+                        "action": "torrent_search",
+                        "token": token,
+                        "op": "panel"
+                    }
+                }]
+            }]
+        }]
+    }));
+
+    let short_query: String = spec.query.chars().take(40).collect();
+    json!({
+        "schema": "2.0",
+        "config": {
+            "update_multi": true,
+            "enable_forward": false,
+            "width_mode": "fill"
+        },
+        "header": {
+            "title": {"tag": "plain_text", "content": format!("🔍 种子搜索 · {short_query}")},
+            "template": template_color,
+            "icon": {"tag": "standard_icon", "token": "notice_colorful"}
+        },
+        "body": {
+            "vertical_spacing": "small",
+            "elements": elements
+        }
+    })
+}
+
+pub fn feishu_search_output(token: &str, spec: &TorrentSearchCardSpec) -> crate::reply::Output {
+    crate::reply::Output {
+        fallback: format_results(&spec.query, &spec.hits, spec.total),
+        packets: vec![crate::reply::Packet {
+            kind: "interactive".into(),
+            content: render_feishu_card(token, spec),
+            token: token.to_owned(),
+        }],
+    }
+}
+
+pub async fn search_for_card(
+    cfg: &Config,
+    session_key: &str,
+    args: &str,
+) -> Result<TorrentSearchCardSpec> {
+    let query = args.trim();
+    ensure!(
+        !query.is_empty() && query.chars().count() <= MAX_QUERY_CHARS,
+        "搜索关键词无效或过长（最多 {MAX_QUERY_CHARS} 个字符）"
+    );
+    let (hits, total) = search(cfg, query, DEFAULT_LIMIT).await?;
+    cache_results(session_key, &hits);
+    Ok(TorrentSearchCardSpec {
+        query: query.to_owned(),
+        total: total as usize,
+        hits,
+        started: HashMap::new(),
+        notice: String::new(),
+    })
+}
+
 pub async fn command_for(cfg: &Config, session_key: &str, args: &str) -> Result<String> {
     let query = args.trim();
     if query.is_empty() || matches!(query, "help" | "-h" | "--help") {
@@ -379,5 +579,68 @@ mod tests {
         assert_eq!(hits[0].seeders, 22);
 
         server.abort();
+    }
+
+    #[test]
+    fn renders_interactive_search_card_with_download_buttons_and_started_state() {
+        let mut spec = TorrentSearchCardSpec {
+            query: "WandaVision".into(),
+            total: 42,
+            hits: vec![
+                TorrentHit {
+                    title: "WandaVision S01 1080p".into(),
+                    infohash: "74C36821BF9766649EA51D082ED330B99047F5B6".into(),
+                    size: 12_000_000_000,
+                    seeders: 85,
+                    leechers: 6,
+                    category: "TV".into(),
+                    magnet: "magnet:?xt=urn:btih:74C36821BF9766649EA51D082ED330B99047F5B6".into(),
+                },
+                TorrentHit {
+                    title: "WandaVision S01 2160p".into(),
+                    infohash: "604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0".into(),
+                    size: 28_000_000_000,
+                    seeders: 42,
+                    leechers: 3,
+                    category: "TV".into(),
+                    magnet: "magnet:?xt=urn:btih:604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0".into(),
+                },
+            ],
+            started: HashMap::new(),
+            notice: String::new(),
+        };
+
+        let out = feishu_search_output("tok-1", &spec);
+        let card = &out.packets[0].content;
+        assert_eq!(card["schema"], "2.0");
+        assert_eq!(card["config"]["width_mode"], "fill");
+        assert_eq!(card["header"]["template"], "blue");
+        let els = card["body"]["elements"].as_array().unwrap();
+        // summary + header + 2 rows + footer
+        assert_eq!(els.len(), 5);
+        assert_eq!(
+            els[2]["columns"][3]["elements"][0]["behaviors"][0]["value"],
+            json!({"action": "torrent_search", "token": "tok-1", "op": "download", "index": 1})
+        );
+        assert_eq!(
+            els[4]["columns"][0]["elements"][0]["behaviors"][0]["value"],
+            json!({"action": "torrent_search", "token": "tok-1", "op": "panel"})
+        );
+
+        spec.started.insert("1".into(), "dl-abcd1234".into());
+        spec.notice = "✅ 已开始后台下载：WandaVision S01 1080p".into();
+        let updated = render_feishu_card("tok-1", &spec);
+        assert_eq!(updated["header"]["template"], "green");
+        let els = updated["body"]["elements"].as_array().unwrap();
+        assert_eq!(els[2]["columns"][3]["elements"][0]["disabled"], true);
+        assert_eq!(
+            els[2]["columns"][3]["elements"][0]["text"]["content"],
+            "✅ 已开始"
+        );
+        assert!(
+            els[3]["columns"][3]["elements"][0]
+                .get("disabled")
+                .is_none()
+        );
     }
 }

@@ -281,17 +281,38 @@ impl Reply {
         self.all_actions().iter().any(|a| !a.download.is_empty())
     }
     pub fn resolve_downloads(&mut self, session_key: &str) -> Result<()> {
-        let resolve = |a: &mut Action| -> Result<()> {
+        let resolve = |a: &mut Action, row_label: Option<&str>| -> Result<()> {
             if a.download.is_empty() {
                 return Ok(());
             }
             if let Some(idx) = crate::torrent_search::parse_index(&a.download) {
-                let hit = crate::torrent_search::resolve_cached_index(session_key, idx)?;
-                a.download = hit.magnet.clone();
-                if a.sub_dir.is_empty()
-                    && let Some(dir) = crate::download::infer_sub_dir_from_search_hit(&hit)
-                {
-                    a.sub_dir = dir.to_owned();
+                match crate::torrent_search::resolve_cached_index(session_key, idx) {
+                    Ok(hit) => {
+                        a.download = hit.magnet.clone();
+                        if a.sub_dir.is_empty()
+                            && let Some(dir) = crate::download::infer_sub_dir_from_search_hit(&hit)
+                        {
+                            a.sub_dir = dir.to_owned();
+                        }
+                    }
+                    Err(_) => {
+                        // 服务重启或复用历史对话时内存搜索缓存可能已清空：平滑降级为 prompt 回调，避免整张表格被吞掉
+                        let target = row_label
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!("「{s}」"))
+                            .unwrap_or_else(|| format!("第 {idx} 个搜索结果"));
+                        let dir_hint = if a.sub_dir.is_empty() {
+                            String::new()
+                        } else {
+                            format!("，sub_dir 设为 {}", a.sub_dir)
+                        };
+                        a.download.clear();
+                        a.sub_dir.clear();
+                        a.prompt = format!(
+                            "请使用 teacher_download 重新搜索并开始下载 {target}{dir_hint}。"
+                        );
+                    }
                 }
             } else {
                 a.download = crate::download::validate_url(&a.download)?;
@@ -299,12 +320,22 @@ impl Reply {
             Ok(())
         };
         for a in &mut self.actions {
-            resolve(a)?;
+            let label = a.label.clone();
+            resolve(a, Some(&label))?;
         }
         for b in &mut self.blocks {
             if let Block::ActionTable { rows, .. } = b {
                 for row in rows {
-                    resolve(&mut row.action)?;
+                    let hint = row
+                        .cells
+                        .iter()
+                        .find(|c| {
+                            let t = c.trim();
+                            !t.is_empty() && !t.chars().all(|ch| ch.is_ascii_digit() || ch == '#')
+                        })
+                        .or_else(|| row.cells.first())
+                        .cloned();
+                    resolve(&mut row.action, hint.as_deref())?;
                 }
             }
         }
@@ -455,6 +486,28 @@ impl Reply {
         Ok(())
     }
 }
+/// Normalize common model placement slips (e.g. putting `action_table` or `table` at the top level
+/// instead of inside `blocks`) while still rejecting truly unknown fields via `deny_unknown_fields`.
+fn normalize_envelope(mut v: Value) -> Value {
+    let Some(obj) = v.as_object_mut() else {
+        return v;
+    };
+    for key in ["action_table", "table"] {
+        if let Some(mut block) = obj.remove(key) {
+            if let Some(bobj) = block.as_object_mut() {
+                bobj.entry("type".to_owned()).or_insert_with(|| json!(key));
+            }
+            let blocks = obj
+                .entry("blocks".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = blocks.as_array_mut() {
+                arr.push(block);
+            }
+        }
+    }
+    v
+}
+
 /// Only a complete envelope is interpreted, never JSON/code embedded in a normal explanation.
 pub fn parse(raw: &str) -> Option<Result<Reply>> {
     let raw = raw.trim();
@@ -467,16 +520,37 @@ pub fn parse(raw: &str) -> Option<Result<Reply>> {
     if !raw.starts_with('{') || !raw.contains("\"feishu_reply\"") {
         return None;
     }
-    if let Ok(v) = serde_json::from_str::<Value>(raw)
-        && v.get("feishu_reply").is_none()
-    {
-        return None;
-    }
+    let v = match serde_json::from_str::<Value>(raw) {
+        Ok(v) => {
+            if v.get("feishu_reply").is_none() {
+                return None;
+            }
+            normalize_envelope(v)
+        }
+        Err(e) => return Some(Err(e.into())),
+    };
     Some((|| {
-        let r: Reply = serde_json::from_str(raw)?;
+        let r: Reply = serde_json::from_value(v)?;
         r.validate()?;
         Ok(r)
     })())
+}
+fn append_fallback_table_lines(lines: &mut Vec<String>, block: &Value) {
+    let Some(rows) = block["rows"].as_array() else {
+        return;
+    };
+    for (i, row) in rows.iter().enumerate() {
+        let cells: Vec<&str> = if let Some(arr) = row.as_array() {
+            arr.iter().filter_map(Value::as_str).collect()
+        } else if let Some(arr) = row["cells"].as_array() {
+            arr.iter().filter_map(Value::as_str).collect()
+        } else {
+            Vec::new()
+        };
+        if !cells.is_empty() {
+            lines.push(format!("{}. {}", i + 1, cells.join(" · ")));
+        }
+    }
 }
 pub fn fallback(raw: &str) -> String {
     let trimmed = raw
@@ -489,7 +563,21 @@ pub fn fallback(raw: &str) -> String {
         && let Some(s) = v["text"].as_str()
         && text(s, 1, 12000).is_ok()
     {
-        return s.into();
+        let mut extra = Vec::new();
+        if let Some(blocks) = v["blocks"].as_array() {
+            for b in blocks {
+                append_fallback_table_lines(&mut extra, b);
+            }
+        }
+        for key in ["action_table", "table"] {
+            if v[key].is_object() {
+                append_fallback_table_lines(&mut extra, &v[key]);
+            }
+        }
+        if extra.is_empty() {
+            return s.into();
+        }
+        return format!("{s}\n\n{}", extra.join("\n"));
     }
     "这条回复的展示格式出了问题，请再试一次。".into()
 }
@@ -2223,6 +2311,68 @@ mod tests {
             }
         });
         assert!(parse_action(&oob_ev, &cfg, &store).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn top_level_action_table_and_missing_search_cache_degrade_gracefully_without_losing_table()
+    -> Result<()> {
+        let cfg = Config::fixture();
+        let store = Store::open(std::path::Path::new(":memory:"))?;
+        let mut j = job(&cfg);
+        j.key = json!([cfg.workspace, "ou_owner", "oc_cold_cache", ""]).to_string();
+        store.insert(&j)?;
+
+        // 复现模型真实输出：把 action_table 误放在顶层，且引用超出缓存的编号 99
+        let raw = json!({
+            "feishu_reply": 1,
+            "layout": "card",
+            "title": "旺达幻视 下载表格",
+            "text": "以下是 torrentGalaxy 搜索的 WandaVision 资源",
+            "action_table": {
+                "columns": ["资源", "大小", "做种"],
+                "action_column": "下载",
+                "rows": [
+                    {
+                        "cells": ["WandaVision S01 1080p BluRay", "7.62 GB", "350"],
+                        "action": {"id": "dl1", "label": "下载", "download": "99", "sub_dir": "tv"}
+                    }
+                ]
+            }
+        });
+        finish(&store, &j, &raw.to_string())?;
+        assert_eq!(store.output_kind(&j.id)?, "rich_reply");
+        let saved: Output = serde_json::from_str(&store.jobs("replying")?.remove(0).result)?;
+        let token = saved.packets[0].token.clone();
+        assert!(!token.is_empty());
+        // 未命中缓存的编号平滑降级为 prompt 回调，整张卡片与行按钮完整保留
+        let card_el = &saved.packets[0].content["body"]["elements"];
+        assert_eq!(card_el[2]["columns"][3]["elements"][0]["tag"], "button");
+        assert_eq!(
+            card_el[2]["columns"][3]["elements"][0]["behaviors"][0]["value"]["action"],
+            "reply_action"
+        );
+        let rec = store.reply_card(&token, "")?.unwrap();
+        let parsed_spec: Reply = serde_json::from_value(rec.spec)?;
+        assert!(
+            parsed_spec.all_actions()[0]
+                .prompt
+                .contains("WandaVision S01 1080p BluRay")
+        );
+
+        // fallback() 在其他非法场景下也会保留表格行文本，不丢成空壳
+        let bad = json!({
+            "feishu_reply": 1,
+            "layout": "card",
+            "text": "以下是资源",
+            "action_table": {
+                "columns": ["资源"],
+                "rows": [{"cells": ["WandaVision S01"], "action": {"id": "bad id!", "label": "下载", "download": "1"}}]
+            }
+        });
+        let fb = fallback(&bad.to_string());
+        assert!(fb.contains("以下是资源"));
+        assert!(fb.contains("WandaVision S01"));
         Ok(())
     }
 }

@@ -714,6 +714,25 @@ pub fn infer_sub_dir_from_torrent(file_name: &str, bytes: &[u8]) -> Option<&'sta
 }
 
 impl DownloadTask {
+    /// 历史遗留的磁力元数据误判记录（仅几十到几百 KB 或 `.torrent` 文件），不应污染下载列表。
+    fn is_magnet_metadata_ghost(&self) -> bool {
+        if self.status != TaskStatus::Completed {
+            return false;
+        }
+        if let Some(p) = &self.saved_path
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("torrent"))
+        {
+            return true;
+        }
+        if !self.url.trim_start().starts_with("magnet:") {
+            return false;
+        }
+        let max_bytes = self.total_size.max(self.downloaded);
+        max_bytes > 0 && max_bytes < 2 * 1024 * 1024
+    }
+
     fn elapsed(&self) -> Duration {
         let end = self.finished_at.unwrap_or_else(now_ts);
         Duration::from_secs(end.saturating_sub(self.created_at).max(0) as u64)
@@ -1157,7 +1176,12 @@ impl DownloadManager {
 
     pub fn list(&self) -> Vec<DownloadTask> {
         let guard = self.inner.lock().unwrap();
-        let mut all: Vec<DownloadTask> = guard.tasks.values().cloned().collect();
+        let mut all: Vec<DownloadTask> = guard
+            .tasks
+            .values()
+            .filter(|t| !t.is_magnet_metadata_ghost())
+            .cloned()
+            .collect();
         all.sort_by(|a, b| {
             let a_active = !a.status.is_terminal();
             let b_active = !b.status.is_terminal();
@@ -1167,6 +1191,10 @@ impl DownloadManager {
                 .then_with(|| a.id.cmp(&b.id))
         });
         all
+    }
+
+    pub async fn sync_now(&self) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.reconcile_once()).await;
     }
 
     fn resolve_id(&self, raw: &str) -> Result<String> {
@@ -1675,10 +1703,268 @@ impl DownloadManager {
         }
     }
 
+    fn reconcile_live_aria2_entries(&self, live_entries: &[Value]) -> Vec<DownloadTask> {
+        if live_entries.is_empty() {
+            return Vec::new();
+        }
+        let mut to_save = Vec::new();
+        let mut guard = self.inner.lock().unwrap();
+
+        for entry in live_entries {
+            let Some(entry_gid) = entry["gid"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if is_bt_metadata_task(entry, "") {
+                continue;
+            }
+            let entry_status = entry["status"].as_str().unwrap_or("");
+            if !matches!(entry_status, "active" | "waiting" | "paused") {
+                continue;
+            }
+            let entry_hash = entry["infoHash"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let entry_following = entry["following"].as_str().unwrap_or("");
+            let entry_total = parse_u64_field(entry, "totalLength");
+            let entry_completed = parse_u64_field(entry, "completedLength");
+            let entry_speed = parse_u64_field(entry, "downloadSpeed");
+            let entry_seeding_done =
+                !entry_hash.is_empty() && entry_total > 0 && entry_completed >= entry_total;
+
+            // 1. 已由某个活跃任务直接追踪
+            if guard
+                .tasks
+                .values()
+                .any(|t| !t.status.is_terminal() && t.gid.as_deref() == Some(entry_gid))
+            {
+                continue;
+            }
+
+            // 2. 某个活跃任务正停在它的父元数据 GID 上 → 直接切到正文子 GID
+            if !entry_following.is_empty()
+                && let Some(id) = guard
+                    .tasks
+                    .values()
+                    .find(|t| !t.status.is_terminal() && t.gid.as_deref() == Some(entry_following))
+                    .map(|t| t.id.clone())
+                && let Some(t) = guard.tasks.get_mut(&id)
+            {
+                t.gid = Some(entry_gid.to_owned());
+                to_save.push(t.clone());
+                continue;
+            }
+
+            // 3. 历史误判为 Completed 的磁力元数据记录（如 20 KB 已完成），而 aria2 里正文仍在下 → 复活为真实进行中任务
+            let revive_id = guard
+                .tasks
+                .values()
+                .filter(|t| t.status == TaskStatus::Completed)
+                .filter(|t| {
+                    let gid_match =
+                        !entry_following.is_empty() && t.gid.as_deref() == Some(entry_following);
+                    let hash_match = !entry_hash.is_empty()
+                        && extract_magnet_infohash(&t.url).as_deref() == Some(entry_hash.as_str());
+                    if !gid_match && !hash_match {
+                        return false;
+                    }
+                    let old_bytes = t.total_size.max(t.downloaded);
+                    t.is_magnet_metadata_ghost()
+                        || (old_bytes < 10 * 1024 * 1024
+                            && (entry_total > old_bytes.saturating_mul(2)
+                                || entry_completed < entry_total
+                                || entry_total == 0))
+                })
+                .max_by_key(|t| t.created_at)
+                .map(|t| t.id.clone());
+
+            if let Some(id) = revive_id {
+                let revived_snapshot = if let Some(t) = guard.tasks.get_mut(&id) {
+                    t.gid = Some(entry_gid.to_owned());
+                    t.status = match entry_status {
+                        "paused" => TaskStatus::Paused,
+                        "waiting" => TaskStatus::Queued,
+                        _ => TaskStatus::Downloading,
+                    };
+                    t.finished_at = None;
+                    t.error = None;
+                    t.notified = false;
+                    t.notify_on_finish = t.notify_route.is_some();
+                    t.downloaded = entry_completed;
+                    if entry_total > 0 {
+                        t.total_size = entry_total;
+                    }
+                    t.speed = if t.status == TaskStatus::Downloading {
+                        entry_speed
+                    } else {
+                        0
+                    };
+                    let (live_name, live_path) = extract_aria2_name_and_path(entry, t);
+                    if let Some(name) = live_name {
+                        t.display_name = name;
+                    }
+                    if let Some(p) = live_path {
+                        t.saved_path = Some(p);
+                    }
+                    t.file_size = None;
+                    t.progress = t.progress_detail();
+                    Some(t.clone())
+                } else {
+                    None
+                };
+                if let Some(snap) = revived_snapshot {
+                    let (tx, _) = watch::channel(false);
+                    guard.done_txs.insert(id, tx);
+                    to_save.push(snap);
+                }
+                continue;
+            }
+
+            // 4. 若已有已取消/已完成的真实任务对应同 GID 或同 infoHash，不重复收养
+            let already_known = guard.tasks.values().any(|t| {
+                t.gid.as_deref() == Some(entry_gid)
+                    || (!entry_hash.is_empty()
+                        && !t.is_magnet_metadata_ghost()
+                        && matches!(t.status, TaskStatus::Completed | TaskStatus::Cancelled)
+                        && extract_magnet_infohash(&t.url).as_deref() == Some(entry_hash.as_str()))
+            });
+            if already_known || entry_seeding_done {
+                continue;
+            }
+
+            // 5. 收养 aria2 中未被记录的活跃/排队/暂停任务，避免 /download list 和 status 漏报
+            let short_gid: String = entry_gid.chars().take(8).collect();
+            let adopt_id = format!("dl-a2-{short_gid}");
+            if guard.tasks.contains_key(&adopt_id) {
+                continue;
+            }
+            let target_dir = entry["dir"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.data_dir.clone());
+            let url = if !entry_hash.is_empty() {
+                format!("magnet:?xt=urn:btih:{entry_hash}")
+            } else {
+                entry
+                    .pointer("/files/0/uris/0/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            let status = match entry_status {
+                "paused" => TaskStatus::Paused,
+                "waiting" => TaskStatus::Queued,
+                _ => TaskStatus::Downloading,
+            };
+            let mut adopted = DownloadTask {
+                id: adopt_id.clone(),
+                url,
+                target_dir,
+                requested_name: None,
+                saved_path: None,
+                file_size: None,
+                status,
+                progress: String::new(),
+                proxy_label: "直连".into(),
+                connections: 16,
+                created_at: now_ts(),
+                finished_at: None,
+                error: None,
+                gid: Some(entry_gid.to_owned()),
+                downloaded: entry_completed,
+                total_size: entry_total,
+                speed: if status == TaskStatus::Downloading {
+                    entry_speed
+                } else {
+                    0
+                },
+                proxy_mode: ProxyMode::Auto,
+                notify_on_finish: false,
+                notified: false,
+                notify_route: None,
+                torrent_name: String::new(),
+                torrent_path: String::new(),
+                display_name: String::new(),
+            };
+            let (live_name, live_path) = extract_aria2_name_and_path(entry, &adopted);
+            if let Some(name) = live_name {
+                adopted.display_name = name;
+            }
+            if let Some(p) = live_path {
+                adopted.saved_path = Some(p);
+            }
+            adopted.progress = adopted.progress_detail();
+            let (tx, _) = watch::channel(false);
+            guard.done_txs.insert(adopt_id.clone(), tx);
+            guard.tasks.insert(adopt_id.clone(), adopted.clone());
+            guard.order.push_back(adopt_id);
+            to_save.push(adopted);
+        }
+
+        to_save
+    }
+
     async fn reconcile_once(&self) -> Result<()> {
         let Ok(_guard) = self.reconcile_lock.try_lock() else {
             return Ok(());
         };
+        let initial_active: Vec<DownloadTask> = {
+            let guard = self.inner.lock().unwrap();
+            guard
+                .tasks
+                .values()
+                .filter(|t| !t.status.is_terminal())
+                .cloned()
+                .collect()
+        };
+
+        let client = if initial_active.is_empty() {
+            match self.existing_rpc().await {
+                Some(c) => c,
+                None => {
+                    self.prune_history();
+                    return Ok(());
+                }
+            }
+        } else {
+            match self.rpc().await {
+                Ok(c) => c,
+                Err(e) => {
+                    if resolve_aria2_bin(&self.aria2_bin).is_err() {
+                        let msg = format!("无法启动 aria2：{e:#}");
+                        let mut changed = Vec::new();
+                        for t in initial_active {
+                            if let Some(t) = self.update_field(&t.id, |t| {
+                                t.status = TaskStatus::Failed;
+                                t.error = Some(msg.clone());
+                                t.finished_at = Some(now_ts());
+                                t.speed = 0;
+                            }) {
+                                self.signal_done(&t.id);
+                                changed.push(t);
+                            }
+                        }
+                        self.persist_batch(&changed, &[]);
+                    } else {
+                        tracing::warn!(error = %e, "aria2 RPC 守护进程暂不可用，稍后重试");
+                    }
+                    return Ok(());
+                }
+            }
+        };
+
+        let mut live_entries: Vec<Value> = Vec::new();
+        if let Ok(active_list) = client.tell_active().await {
+            live_entries.extend(active_list);
+        }
+        if let Ok(waiting_list) = client.tell_waiting(0, 100).await {
+            live_entries.extend(waiting_list);
+        }
+
+        let mut to_save: Vec<DownloadTask> = self.reconcile_live_aria2_entries(&live_entries);
+        let mut to_notify: Vec<DownloadTask> = Vec::new();
+
         let active: Vec<DownloadTask> = {
             let guard = self.inner.lock().unwrap();
             guard
@@ -1689,37 +1975,12 @@ impl DownloadManager {
                 .collect()
         };
         if active.is_empty() {
+            if !to_save.is_empty() {
+                self.persist_batch(&to_save, &[]);
+            }
             self.prune_history();
             return Ok(());
         }
-
-        let client = match self.rpc().await {
-            Ok(c) => c,
-            Err(e) => {
-                if resolve_aria2_bin(&self.aria2_bin).is_err() {
-                    let msg = format!("无法启动 aria2：{e:#}");
-                    let mut changed = Vec::new();
-                    for t in active {
-                        if let Some(t) = self.update_field(&t.id, |t| {
-                            t.status = TaskStatus::Failed;
-                            t.error = Some(msg.clone());
-                            t.finished_at = Some(now_ts());
-                            t.speed = 0;
-                        }) {
-                            self.signal_done(&t.id);
-                            changed.push(t);
-                        }
-                    }
-                    self.persist_batch(&changed, &[]);
-                } else {
-                    tracing::warn!(error = %e, "aria2 RPC 守护进程暂不可用，稍后重试");
-                }
-                return Ok(());
-            }
-        };
-
-        let mut to_save: Vec<DownloadTask> = Vec::new();
-        let mut to_notify: Vec<DownloadTask> = Vec::new();
 
         for task in active {
             let Some(cur) = self.inner.lock().unwrap().tasks.get(&task.id).cloned() else {
@@ -1790,11 +2051,48 @@ impl DownloadManager {
                         }
                     }
                     Err(e) => {
-                        if let Some(t) = self.update_active(&cur.id, |t| {
-                            t.status = TaskStatus::Failed;
-                            t.error = Some(e.to_string());
-                            t.finished_at = Some(now_ts());
-                        }) {
+                        let err_str = e.to_string();
+                        let mut attached = false;
+                        let mut duplicate_id: Option<String> = None;
+                        if err_str.contains("already registered")
+                            && let Some(hash) = extract_magnet_infohash(&cur.url)
+                            && let Some(existing_gid) =
+                                find_followed_child_gid(&live_entries, "", &hash)
+                        {
+                            let owner = self
+                                .inner
+                                .lock()
+                                .unwrap()
+                                .tasks
+                                .values()
+                                .find(|t| {
+                                    t.id != cur.id
+                                        && !t.status.is_terminal()
+                                        && t.gid.as_deref() == Some(existing_gid.as_str())
+                                })
+                                .map(|t| t.id.clone());
+                            if let Some(other_id) = owner {
+                                duplicate_id = Some(other_id);
+                            } else if let Some(updated) = self.update_active(&cur.id, |t| {
+                                t.gid = Some(existing_gid);
+                                t.proxy_label = proxy_label;
+                            }) {
+                                to_save.push(updated);
+                                attached = true;
+                            }
+                        }
+                        if !attached
+                            && let Some(t) = self.update_active(&cur.id, |t| {
+                                t.status = TaskStatus::Failed;
+                                t.error = Some(match duplicate_id {
+                                    Some(ref oid) => format!(
+                                        "该种子已在下载中（任务 ID：{oid}），可用 /download status {oid} 查看进度"
+                                    ),
+                                    None => err_str,
+                                });
+                                t.finished_at = Some(now_ts());
+                            })
+                        {
                             self.signal_done(&t.id);
                             to_save.push(t.clone());
                             if t.notify_on_finish {
@@ -1830,6 +2128,7 @@ impl DownloadManager {
                 if cur.status == TaskStatus::Paused {
                     let _ = client.pause(&next_gid).await;
                 }
+                let _ = client.remove_result(&gid).await;
                 if let Some(updated) = self.update_active(&cur.id, |t| {
                     t.gid = Some(next_gid);
                 }) {
@@ -1839,20 +2138,80 @@ impl DownloadManager {
             }
 
             let aria_status = st["status"].as_str().unwrap_or("");
-            let total = st["totalLength"]
-                .as_str()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let completed = st["completedLength"]
-                .as_str()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let speed = st["downloadSpeed"]
-                .as_str()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
+            let total = parse_u64_field(&st, "totalLength");
+            let completed = parse_u64_field(&st, "completedLength");
+            let speed = parse_u64_field(&st, "downloadSpeed");
             let info_hash = st["infoHash"].as_str().unwrap_or("");
-            let bt_done = !info_hash.is_empty() && total > 0 && completed >= total;
+            let is_meta = is_bt_metadata_task(&st, &cur.url);
+
+            // 磁力链接在拉取 .torrent 元数据阶段绝不能判定为已完成，必须跟随到正文子 GID
+            if is_meta {
+                if matches!(aria_status, "complete" | "active")
+                    && (aria_status == "complete" || (total > 0 && completed >= total))
+                {
+                    let mut child = find_followed_child_gid(&live_entries, &gid, info_hash);
+                    if child.is_none()
+                        && aria_status == "complete"
+                        && let Ok(stopped) = client.tell_stopped(0, 20).await
+                    {
+                        child = find_followed_child_gid(&stopped, &gid, info_hash);
+                    }
+                    if let Some(child_gid) = child {
+                        if cur.status == TaskStatus::Paused {
+                            let _ = client.pause(&child_gid).await;
+                        }
+                        let _ = client.remove_result(&gid).await;
+                        if let Some(updated) = self.update_active(&cur.id, |t| {
+                            t.gid = Some(child_gid);
+                        }) {
+                            to_save.push(updated);
+                        }
+                        continue;
+                    }
+                    if aria_status == "complete" && now_ts().saturating_sub(cur.created_at) > 120 {
+                        if let Some(t) = self.update_active(&cur.id, |t| {
+                            t.status = TaskStatus::Failed;
+                            t.finished_at = Some(now_ts());
+                            t.speed = 0;
+                            t.error = Some("磁力元数据已拉取，但未生成正文下载任务".into());
+                        }) {
+                            let _ = client.remove_result(&gid).await;
+                            self.signal_done(&cur.id);
+                            to_save.push(t.clone());
+                            if t.notify_on_finish && !t.notified {
+                                to_notify.push(t);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if matches!(aria_status, "active" | "waiting" | "paused" | "complete") {
+                    let meta_status = match aria_status {
+                        "paused" => TaskStatus::Paused,
+                        "waiting" if cur.status == TaskStatus::Paused => TaskStatus::Paused,
+                        "waiting" => TaskStatus::Queued,
+                        _ => TaskStatus::Downloading,
+                    };
+                    if let Some(updated) = self.update_active(&cur.id, |t| {
+                        t.status = meta_status;
+                        t.speed = if meta_status == TaskStatus::Downloading {
+                            speed
+                        } else {
+                            0
+                        };
+                        t.progress = if aria_status == "complete" {
+                            "正在解析种子元数据…".into()
+                        } else {
+                            "正在获取种子元数据…".into()
+                        };
+                    }) {
+                        to_save.push(updated);
+                    }
+                    continue;
+                }
+            }
+
+            let bt_done = !is_meta && !info_hash.is_empty() && total > 0 && completed >= total;
 
             let next_status = match aria_status {
                 "complete" => Some(TaskStatus::Completed),
@@ -1877,7 +2236,11 @@ impl DownloadManager {
                     live_path
                 };
                 let fs_size = match &saved_path {
-                    Some(p) => tokio::fs::metadata(p).await.ok().map(|m| m.len()),
+                    Some(p) => tokio::fs::metadata(p)
+                        .await
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len()),
                     None => None,
                 };
                 let err_msg = st["errorMessage"].as_str().unwrap_or("").to_string();
@@ -1985,6 +2348,87 @@ impl DownloadManager {
 
         Ok(())
     }
+}
+
+fn parse_u64_field(st: &Value, key: &str) -> u64 {
+    st[key]
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| st[key].as_u64())
+        .unwrap_or(0)
+}
+
+fn extract_magnet_infohash(url: &str) -> Option<String> {
+    let query = url.trim().strip_prefix("magnet:?")?;
+    for part in query.split('&') {
+        if let Some(val) = part.strip_prefix("xt=") {
+            let lower = val.to_ascii_lowercase();
+            if let Some(hash) = lower.strip_prefix("urn:btih:") {
+                let trimmed = hash.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_bt_metadata_task(st: &Value, cur_url: &str) -> bool {
+    if st
+        .pointer("/bittorrent/info")
+        .is_some_and(|v| v.is_object())
+    {
+        return false;
+    }
+    let files = st["files"].as_array();
+    let has_real_file = files.is_some_and(|arr| {
+        arr.iter().any(|f| {
+            let p = f["path"].as_str().unwrap_or("").trim();
+            !p.is_empty() && !p.starts_with('[') && !p.contains("[METADATA]")
+        })
+    });
+    if has_real_file {
+        return false;
+    }
+    let has_metadata_path = files.is_some_and(|arr| {
+        arr.iter().any(|f| {
+            let p = f["path"].as_str().unwrap_or("");
+            p.starts_with("[METADATA]") || p.contains("[METADATA]")
+        })
+    });
+    if has_metadata_path {
+        return true;
+    }
+    let has_info_hash = !st["infoHash"].as_str().unwrap_or("").is_empty();
+    has_info_hash || cur_url.trim_start().starts_with("magnet:")
+}
+
+fn find_followed_child_gid(entries: &[Value], parent_gid: &str, info_hash: &str) -> Option<String> {
+    let hash_lower = info_hash.to_ascii_lowercase();
+    for entry in entries {
+        let Some(gid) = entry["gid"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !parent_gid.is_empty() && gid == parent_gid {
+            continue;
+        }
+        if is_bt_metadata_task(entry, "") {
+            continue;
+        }
+        let following = entry["following"].as_str().unwrap_or("");
+        if !parent_gid.is_empty() && following == parent_gid {
+            return Some(gid.to_owned());
+        }
+        if !hash_lower.is_empty()
+            && entry["infoHash"]
+                .as_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case(&hash_lower))
+        {
+            return Some(gid.to_owned());
+        }
+    }
+    None
 }
 
 fn followed_gids(st: &Value) -> Vec<String> {
@@ -2682,6 +3126,7 @@ pub async fn command_for(
         ParsedCommand::Help => Ok(HELP.into()),
         ParsedCommand::Search(_) => unreachable!(),
         ParsedCommand::List => {
+            mgr.sync_now().await;
             let tasks = mgr.list();
             if tasks.is_empty() {
                 return Ok("暂无下载任务。直接发送 /download <链接> 即可下载。".into());
@@ -2710,12 +3155,14 @@ pub async fn command_for(
             Ok(lines.join("\n"))
         }
         ParsedCommand::Status(Some(id)) => {
+            mgr.sync_now().await;
             let task = mgr
                 .get(&id)
                 .with_context(|| format!("未找到下载任务：{id}"))?;
             Ok(task.detail())
         }
         ParsedCommand::Status(None) => {
+            mgr.sync_now().await;
             let tasks = mgr.list();
             let active: Vec<_> = tasks.iter().filter(|t| !t.status.is_terminal()).collect();
             if active.is_empty() {
@@ -3145,7 +3592,10 @@ fn task_to_json(t: &DownloadTask) -> Value {
 
 async fn api_list_tasks() -> Json<Value> {
     let (tasks, max_concurrent) = match try_global_manager() {
-        Some(mgr) => (mgr.list(), mgr.max_concurrent),
+        Some(mgr) => {
+            mgr.sync_now().await;
+            (mgr.list(), mgr.max_concurrent)
+        }
         None => (Vec::new(), DEFAULT_MAX_CONCURRENT),
     };
     let active_count = tasks.iter().filter(|t| !t.status.is_terminal()).count();
@@ -3217,7 +3667,8 @@ async fn read_dir_entries(dir: &Path) -> Vec<DirEntryInfo> {
     if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
         while let Ok(Some(entry)) = rd.next_entry().await {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
+            let lower = name.to_ascii_lowercase();
+            if name.starts_with('.') || lower.ends_with(".aria2") || lower.ends_with(".torrent") {
                 continue;
             }
             let Ok(meta) = entry.metadata().await else {
@@ -3515,6 +3966,7 @@ pub async fn feishu_panel_card(
     } else {
         header_title = "📦 下载中心";
         let mgr = global_manager(cfg);
+        mgr.sync_now().await;
         let tasks = mgr.list();
         let active: Vec<&DownloadTask> = tasks.iter().filter(|t| !t.status.is_terminal()).collect();
         let finished: Vec<&DownloadTask> =
@@ -5379,5 +5831,230 @@ mod tests {
             infer_sub_dir_from_torrent("demo.torrent", &sample_torrent_bytes()),
             None
         );
+    }
+
+    #[test]
+    fn metadata_detection_and_infohash_extraction_distinguish_metadata_from_content() {
+        assert_eq!(
+            extract_magnet_infohash(
+                "magnet:?xt=urn:btih:74C36821BF9766649EA51D082ED330B99047F5B6&dn=WandaVision"
+            )
+            .as_deref(),
+            Some("74c36821bf9766649ea51d082ed330b99047f5b6")
+        );
+
+        let meta_active_100 = json!({
+            "gid": "meta01",
+            "status": "active",
+            "totalLength": "20622",
+            "completedLength": "20622",
+            "infoHash": "74c36821bf9766649ea51d082ed330b99047f5b6",
+            "files": [{"path": "[METADATA]WandaVision S01 1080p"}]
+        });
+        assert!(is_bt_metadata_task(
+            &meta_active_100,
+            "magnet:?xt=urn:btih:74C36821BF9766649EA51D082ED330B99047F5B6"
+        ));
+
+        let real_bt = json!({
+            "gid": "child01",
+            "status": "active",
+            "totalLength": "6500000000",
+            "completedLength": "1200000000",
+            "infoHash": "74c36821bf9766649ea51d082ed330b99047f5b6",
+            "bittorrent": {"info": {"name": "WandaVision.S01.1080p"}},
+            "files": [{"path": "/tmp/tv/WandaVision.S01.1080p/E01.mkv"}]
+        });
+        assert!(!is_bt_metadata_task(&real_bt, ""));
+
+        let http_dl = json!({
+            "gid": "http01",
+            "status": "active",
+            "totalLength": "1048576",
+            "completedLength": "524288",
+            "files": [{"path": ""}]
+        });
+        assert!(!is_bt_metadata_task(&http_dl, "https://example.com/a.zip"));
+    }
+
+    #[test]
+    fn list_filters_legacy_magnet_metadata_ghosts_and_revives_or_adopts_live_aria2() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "mr-li-reconcile-live-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir)?;
+        let mgr = DownloadManager::with_options(
+            4,
+            "aria2c".into(),
+            data_dir.clone(),
+            Some(data_dir.join("downloads.db")),
+            16998,
+            String::new(),
+        );
+
+        let make_task = |id: &str, url: &str, size: u64, status: TaskStatus| DownloadTask {
+            id: id.into(),
+            url: url.into(),
+            target_dir: root.join("downloads/tv"),
+            requested_name: None,
+            saved_path: None,
+            file_size: Some(size),
+            status,
+            progress: "100%".into(),
+            proxy_label: "直连".into(),
+            connections: 16,
+            created_at: now_ts(),
+            finished_at: (status.is_terminal()).then(now_ts),
+            error: None,
+            gid: Some(format!("old-{id}")),
+            downloaded: size,
+            total_size: size,
+            speed: 0,
+            proxy_mode: ProxyMode::Auto,
+            notify_on_finish: false,
+            notified: true,
+            notify_route: Some(NotifyRoute {
+                kind: "feishu".into(),
+                target: "oc_test".into(),
+            }),
+            torrent_name: String::new(),
+            torrent_path: String::new(),
+            display_name: id.into(),
+        };
+
+        {
+            let mut guard = mgr.inner.lock().unwrap();
+            // 1. 历史误判为已完成的旺达幻视（20 KB 元数据）
+            guard.tasks.insert(
+                "dl-wanda".into(),
+                make_task(
+                    "dl-wanda",
+                    "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&dn=WandaVision",
+                    20_622,
+                    TaskStatus::Completed,
+                ),
+            );
+            // 2. 另一个已经不存在活跃子任务的元数据误判残骸（应从列表过滤）
+            guard.tasks.insert(
+                "dl-ghost".into(),
+                make_task(
+                    "dl-ghost",
+                    "magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB&dn=OldGhost",
+                    19_510,
+                    TaskStatus::Completed,
+                ),
+            );
+            // 3. 真实已完成的大文件磁力下载（应保留）
+            guard.tasks.insert(
+                "dl-real".into(),
+                make_task(
+                    "dl-real",
+                    "magnet:?xt=urn:btih:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC&dn=ShangChi",
+                    2_600_000_000,
+                    TaskStatus::Completed,
+                ),
+            );
+            // 4. 真实小文件 HTTP 下载（50 KB，非磁力，应保留）
+            guard.tasks.insert(
+                "dl-http".into(),
+                make_task(
+                    "dl-http",
+                    "https://example.com/report.pdf",
+                    50_000,
+                    TaskStatus::Completed,
+                ),
+            );
+        }
+
+        // 在复活前，list() 应自动过滤掉两个 20 KB 元数据幽灵，只保留真实记录
+        let before_ids: Vec<String> = mgr.list().into_iter().map(|t| t.id).collect();
+        assert!(!before_ids.contains(&"dl-ghost".to_owned()));
+        assert!(!before_ids.contains(&"dl-wanda".to_owned()));
+        assert!(before_ids.contains(&"dl-real".to_owned()));
+        assert!(before_ids.contains(&"dl-http".to_owned()));
+
+        // 当 aria2 正在下载旺达幻视正文 + 另一个未入库的孤儿任务时：
+        let live_entries = vec![
+            json!({
+                "gid": "live-wanda-gid",
+                "status": "active",
+                "totalLength": "6500000000",
+                "completedLength": "4200000000",
+                "downloadSpeed": "3145728",
+                "infoHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "dir": root.join("downloads/tv").to_string_lossy(),
+                "bittorrent": {"info": {"name": "WandaVision.S01.1080p"}},
+                "files": [{"path": root.join("downloads/tv/WandaVision.S01.1080p/E01.mkv").to_string_lossy(), "length": "6500000000"}]
+            }),
+            json!({
+                "gid": "orphan99887766",
+                "status": "active",
+                "totalLength": "3200000000",
+                "completedLength": "800000000",
+                "downloadSpeed": "1048576",
+                "infoHash": "dddddddddddddddddddddddddddddddddddddddd",
+                "dir": root.join("downloads/movies").to_string_lossy(),
+                "bittorrent": {"info": {"name": "Dune.Part.Two.1080p"}},
+                "files": [{"path": root.join("downloads/movies/Dune.Part.Two.1080p.mkv").to_string_lossy(), "length": "3200000000"}]
+            }),
+            // 元数据任务不应被收养
+            json!({
+                "gid": "meta-only-gid",
+                "status": "active",
+                "totalLength": "18000",
+                "completedLength": "18000",
+                "infoHash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "files": [{"path": "[METADATA]SomeMovie"}]
+            }),
+        ];
+
+        let changed = mgr.reconcile_live_aria2_entries(&live_entries);
+        assert_eq!(changed.len(), 2);
+
+        let after = mgr.list();
+        let wanda = after.iter().find(|t| t.id == "dl-wanda").unwrap();
+        assert_eq!(wanda.status, TaskStatus::Downloading);
+        assert_eq!(wanda.gid.as_deref(), Some("live-wanda-gid"));
+        assert_eq!(wanda.total_size, 6_500_000_000);
+        assert_eq!(wanda.downloaded, 4_200_000_000);
+        assert_eq!(wanda.speed, 3_145_728);
+        assert!(wanda.notify_on_finish);
+
+        let adopted = after.iter().find(|t| t.id == "dl-a2-orphan99").unwrap();
+        assert_eq!(adopted.status, TaskStatus::Downloading);
+        assert_eq!(adopted.display_name, "Dune.Part.Two.1080p");
+
+        // 历史幽灵仍被过滤，元数据任务未被收养
+        assert!(!after.iter().any(|t| t.id == "dl-ghost"));
+        assert!(
+            !after
+                .iter()
+                .any(|t| t.gid.as_deref() == Some("meta-only-gid"))
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_dir_entries_hides_aria2_and_torrent_files() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "mr-li-dir-filter-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        tokio::fs::create_dir_all(dir.join("WandaVision")).await?;
+        tokio::fs::write(dir.join("movie.mkv"), b"video").await?;
+        tokio::fs::write(dir.join("movie.mkv.aria2"), b"ctrl").await?;
+        tokio::fs::write(dir.join("abc123.torrent"), b"meta").await?;
+        tokio::fs::write(dir.join(".hidden"), b"dot").await?;
+
+        let entries = read_dir_entries(&dir).await;
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["WandaVision", "movie.mkv"]);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        Ok(())
     }
 }

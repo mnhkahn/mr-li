@@ -33,6 +33,23 @@ pub struct Aria2Rpc {
     token_param: String,
 }
 
+const STATUS_KEYS: [&str; 14] = [
+    "gid",
+    "status",
+    "totalLength",
+    "completedLength",
+    "downloadSpeed",
+    "uploadSpeed",
+    "errorCode",
+    "errorMessage",
+    "dir",
+    "files",
+    "bittorrent",
+    "infoHash",
+    "followedBy",
+    "following",
+];
+
 impl Aria2Rpc {
     pub fn new(port: u16, secret: &str) -> Result<Self> {
         let client = Client::builder()
@@ -107,29 +124,27 @@ impl Aria2Rpc {
     }
 
     pub async fn tell_status(&self, gid: &str) -> Result<Value> {
-        self.call(
-            "aria2.tellStatus",
-            json!([
-                gid,
-                [
-                    "gid",
-                    "status",
-                    "totalLength",
-                    "completedLength",
-                    "downloadSpeed",
-                    "uploadSpeed",
-                    "errorCode",
-                    "errorMessage",
-                    "dir",
-                    "files",
-                    "bittorrent",
-                    "infoHash",
-                    "followedBy",
-                    "following"
-                ]
-            ]),
-        )
-        .await
+        self.call("aria2.tellStatus", json!([gid, STATUS_KEYS]))
+            .await
+    }
+
+    pub async fn tell_active(&self) -> Result<Vec<Value>> {
+        let v = self.call("aria2.tellActive", json!([STATUS_KEYS])).await?;
+        Ok(v.as_array().cloned().unwrap_or_default())
+    }
+
+    pub async fn tell_waiting(&self, offset: i64, num: i64) -> Result<Vec<Value>> {
+        let v = self
+            .call("aria2.tellWaiting", json!([offset, num, STATUS_KEYS]))
+            .await?;
+        Ok(v.as_array().cloned().unwrap_or_default())
+    }
+
+    pub async fn tell_stopped(&self, offset: i64, num: i64) -> Result<Vec<Value>> {
+        let v = self
+            .call("aria2.tellStopped", json!([offset, num, STATUS_KEYS]))
+            .await?;
+        Ok(v.as_array().cloned().unwrap_or_default())
     }
 
     pub async fn pause(&self, gid: &str) -> Result<()> {

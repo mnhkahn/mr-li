@@ -323,8 +323,14 @@ async fn main() -> Result<()> {
     fs2::FileExt::try_lock_exclusive(&lock).context("已有一个李老师进程使用此数据目录")?;
     let store = Arc::new(store::Store::open(&cfg.data_dir.join("mr-li.sqlite3"))?);
     let feishu = Arc::new(feishu::Feishu::new(cfg.clone())?);
-    if let Err(e) = oc.health().await {
-        tracing::warn!(error=%e,"OpenCode 暂不可用；其他 Agent 仍可通过 /model 选择");
+    // OpenCode 探测放到后台，避免 OpenCode 暂不可用或超时时阻塞 bridge 启动和心跳写入。
+    {
+        let oc = oc.clone();
+        tokio::spawn(async move {
+            if let Err(e) = oc.health().await {
+                tracing::warn!(error=%e,"OpenCode 暂不可用；其他 Agent 仍可通过 /model 选择");
+            }
+        });
     }
     let agents = Arc::new(agent::AgentHub::new(cfg.clone())?);
     match agents.hub.skills().sync(None) {
@@ -340,16 +346,6 @@ async fn main() -> Result<()> {
         }
     }
     store.use_v2_sessions()?;
-    let mut feishu_identified = match feishu.identify().await {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "飞书初始化失败（可能触发限流或额度耗尽），先降级运行本地语音与智能家居服务，后台定期重试"
-            );
-            false
-        }
-    };
     let tablet = tablet::Gateway::open(cfg.clone())?;
     let bridge = Arc::new(bridge::Bridge {
         tablet: Some(tablet.clone()),
@@ -360,17 +356,33 @@ async fn main() -> Result<()> {
     });
     let builtin = builtin::Server::bind(bridge.clone()).await?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    // 飞书初始化放到后台循环执行，避免网络抖动或限流时阻塞本地语音、Web 中控与心跳启动。
     let feishu_loop = async {
+        let mut feishu_identified = false;
+        let mut first_attempt = true;
         loop {
             if !feishu_identified {
-                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                let was_first = first_attempt;
+                first_attempt = false;
+                if !was_first {
+                    tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                }
                 match feishu.identify().await {
                     Ok(()) => {
-                        tracing::info!("飞书连接已恢复");
+                        if !was_first {
+                            tracing::info!("飞书连接已恢复");
+                        }
                         feishu_identified = true;
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, "飞书仍不可用，5 分钟后继续重试");
+                        if was_first {
+                            tracing::warn!(
+                                error = %e,
+                                "飞书初始化失败（可能触发限流或额度耗尽），先降级运行本地语音与智能家居服务，后台定期重试"
+                            );
+                        } else {
+                            tracing::warn!(error = %e, "飞书仍不可用，5 分钟后继续重试");
+                        }
                         continue;
                     }
                 }

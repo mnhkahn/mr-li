@@ -1730,6 +1730,7 @@ fn render_index_html(custom_title: Option<&str>) -> String {
                 .replace('<', "&lt;")
                 .replace('>', "&gt;");
             KINDLE_HTML
+                .replace("__PAGE_UI_VERSION__", &UI_VERSION.to_string())
                 .replace(
                     "<title>Home Dashboard</title>",
                     &format!("<title>{escaped} · Kindle</title>"),
@@ -1739,7 +1740,7 @@ fn render_index_html(custom_title: Option<&str>) -> String {
                     &format!("<div class=\"top-title\">{escaped}</div>"),
                 )
         }
-        None => KINDLE_HTML.to_string(),
+        None => KINDLE_HTML.replace("__PAGE_UI_VERSION__", &UI_VERSION.to_string()),
     }
 }
 
@@ -2204,7 +2205,7 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
   var lastState = null;
   var pollTimer = null;
   var pollIntervalMs = 900000; // 15 min fallback
-  var PAGE_UI_VERSION = 19;
+  var PAGE_UI_VERSION = __PAGE_UI_VERSION__;
   var lastSyncAt = 0;
   var lastWallpaperVer = '';
 
@@ -3199,6 +3200,7 @@ mod tests {
         assert!(body.contains("weather-icon"));
         assert!(body.contains("is-pressed"));
         assert!(body.contains("slogan-line"));
+        assert!(body.contains(&format!("var PAGE_UI_VERSION = {UI_VERSION};")));
         assert!(body.contains("dl-block"));
         assert!(body.contains("dl-track"));
         assert!(body.contains("dl-inv"));
@@ -3337,5 +3339,226 @@ mod tests {
         let row = download_row(long, crate::download::TaskStatus::Downloading, 0, 0, 0);
         assert_eq!(row.title.chars().count(), 36);
         assert!(row.title.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn kindle_html_es5_and_api_state_contract() {
+        let state = Arc::new(KindleState::new_with_profile(
+            None,
+            crate::profile::Profile::default(),
+        ));
+        let html_resp = index_html(State(state.clone())).await.into_response();
+        let html_bytes = axum::body::to_bytes(html_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(html_bytes.to_vec()).unwrap();
+        let Json(api) = api_state(State(state)).await;
+
+        assert!(!html.contains("__PAGE_UI_VERSION__"));
+        assert_eq!(api.ui_version, UI_VERSION);
+        assert!(
+            html.contains(&format!("var PAGE_UI_VERSION = {};", api.ui_version)),
+            "PAGE_UI_VERSION in HTML must match api_state().ui_version to avoid reload loops"
+        );
+
+        let script_start = html.find("<script>").expect("missing <script>") + "<script>".len();
+        let script_end = html[script_start..]
+            .find("</script>")
+            .expect("missing </script>")
+            + script_start;
+        let js = &html[script_start..script_end];
+        for (needle, label) in [
+            ("let ", "ES6 let"),
+            ("const ", "ES6 const"),
+            ("=>", "ES6 arrow function"),
+            ("`", "ES6 template literal"),
+        ] {
+            assert!(
+                !js.contains(needle),
+                "Kindle PW3 WebKit only supports ES5, found {label} ({needle:?})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn kindle_frontend_runtime_renders_slots_and_inverted_downloads_without_reload_loop() {
+        let node_ok = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !node_ok {
+            return;
+        }
+
+        let state = Arc::new(KindleState::new_with_profile(
+            None,
+            crate::profile::Profile::default(),
+        ));
+        let html_resp = index_html(State(state.clone())).await.into_response();
+        let html_bytes = axum::body::to_bytes(html_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(html_bytes.to_vec()).unwrap();
+        let script_start = html.find("<script>").unwrap() + "<script>".len();
+        let script_end = html[script_start..].find("</script>").unwrap() + script_start;
+        let page_js = &html[script_start..script_end];
+
+        let Json(initial_state) = api_state(State(state)).await;
+        let mut two_shows = initial_state.clone();
+        two_shows.downloads = vec![
+            download_row(
+                "Moon Knight (2022) Season 1 S01 1080p",
+                crate::download::TaskStatus::Downloading,
+                500,
+                1000,
+                3 * 1024 * 1024,
+            ),
+            download_row(
+                "WandaVision.S01.1080p.BluRay",
+                crate::download::TaskStatus::Downloading,
+                1000,
+                1000,
+                512 * 1024,
+            ),
+        ];
+        let mut bumped_ver = initial_state.clone();
+        bumped_ver.ui_version = UI_VERSION + 1;
+
+        let harness = format!(
+            r#"
+const assert = require('assert');
+const responses = [
+  {initial_json},
+  {two_shows_json},
+  {bumped_json},
+];
+let respIdx = 0;
+let reloadCalls = 0;
+
+function makeEl(id, cls, clientWidth) {{
+  return {{
+    id: id || '',
+    className: cls || '',
+    textContent: id === 'ha-status' ? '连接中...' : '',
+    _innerHTML: '',
+    clientWidth: clientWidth || 0,
+    style: {{ display: id === 'dl-block' ? 'none' : '' }},
+    _children: [],
+    setAttribute: function () {{}},
+    get innerHTML() {{ return this._innerHTML; }},
+    set innerHTML(v) {{
+      this._innerHTML = String(v);
+      this._children = [];
+      if (this.id === 'dl-list') {{
+        const tracks = this._innerHTML.split('<div class="dl-track">').slice(1);
+        for (let i = 0; i < tracks.length; i++) {{
+          const base = makeEl('', 'dl-layer dl-base', 0);
+          const inv = makeEl('', 'dl-layer dl-inv', 0);
+          const track = makeEl('', 'dl-track', 320);
+          track._children = [base, inv];
+          this._children.push(track, base, inv);
+        }}
+      }}
+    }},
+    getElementsByTagName: function () {{ return this._children; }},
+    parentNode: {{ removeChild: function () {{}} }},
+    appendChild: function () {{}},
+  }};
+}}
+
+const elements = {{}};
+const ids = [
+  'stage', 'date-main', 'date-sub', 'date-note', 'ha-status',
+  'weather-city', 'weather-temp', 'weather-cond', 'weather-range', 'weather-detail', 'weather-icon',
+  'indoor-note', 'slogan-line', 'env-table',
+  'dl-block', 'dl-title', 'dl-list',
+  'kindle-batt-text', 'batt-fill', 'feedback', 'flash-overlay',
+  'slot-cell-0', 'slot-cell-1', 'slot-cell-2',
+  'slot-cell-3', 'slot-cell-4', 'slot-cell-5',
+  'slot-cell-6', 'slot-cell-7', 'slot-cell-8',
+];
+for (const id of ids) {{
+  elements[id] = makeEl(id, '', id === 'dl-list' ? 324 : 0);
+}}
+
+global.window = {{
+  innerWidth: 1448,
+  innerHeight: 1072,
+  location: {{ reload: function () {{ reloadCalls += 1; }} }},
+  addEventListener: function () {{}},
+}};
+global.document = {{
+  hidden: false,
+  documentElement: {{ clientWidth: 1448, clientHeight: 1072 }},
+  head: {{ appendChild: function () {{}} }},
+  getElementById: function (id) {{ return elements[id] || null; }},
+  createElement: function (tag) {{ return makeEl(tag, '', 0); }},
+  addEventListener: function () {{}},
+}};
+global.Image = function () {{ return {{ src: '' }}; }};
+global.setTimeout = function () {{ return 1; }};
+global.clearTimeout = function () {{}};
+global.XMLHttpRequest = function () {{
+  this.open = function () {{}};
+  this.setRequestHeader = function () {{}};
+  this.send = function () {{
+    this.readyState = 4;
+    this.status = 200;
+    this.responseText = JSON.stringify(responses[respIdx++]);
+    if (this.onreadystatechange) this.onreadystatechange();
+  }};
+}};
+
+{page_js}
+
+// 1. Initial boot must NOT reload and must move past "连接中..."
+assert.strictEqual(reloadCalls, 0, 'initial load with matching ui_version must not reload');
+assert.notStrictEqual(elements['ha-status'].textContent, '连接中...');
+assert.ok(elements['slot-cell-6'].innerHTML.includes('开窗帘'), 'slot 6 should be 开窗帘');
+assert.ok(elements['slot-cell-7'].innerHTML.includes('关窗帘'), 'slot 7 should be 关窗帘');
+assert.ok(elements['slot-cell-8'].innerHTML.includes('摄像头'), 'slot 8 should be 摄像头');
+assert.strictEqual(elements['dl-block'].style.display, 'none');
+
+// 2. Refresh with 2 active shows renders both with 50% and 100% inverted layers
+global.window.manualRefresh(null);
+assert.strictEqual(reloadCalls, 0);
+assert.strictEqual(elements['dl-block'].style.display, 'block');
+assert.strictEqual(elements['dl-title'].textContent, '正在下载 (2)');
+const dlHtml = elements['dl-list'].innerHTML;
+assert.ok(dlHtml.includes('Moon Knight'), 'missing show 1');
+assert.ok(dlHtml.includes('WandaVision'), 'missing show 2');
+assert.ok(dlHtml.includes('width:50%'), 'missing 50% fill');
+assert.ok(dlHtml.includes('width:100%'), 'missing 100% fill');
+assert.ok(dlHtml.includes('dl-layer dl-inv'), 'missing inverted white-text layer');
+const invLayers = elements['dl-list']._children.filter(c => c.className === 'dl-layer dl-inv');
+assert.strictEqual(invLayers.length, 2);
+assert.strictEqual(invLayers[0].style.width, '320px');
+assert.strictEqual(invLayers[1].style.width, '320px');
+
+// 3. Mismatched ui_version triggers reload once
+global.window.manualRefresh(null);
+assert.strictEqual(reloadCalls, 1, 'mismatched ui_version should trigger reload');
+"#,
+            initial_json = serde_json::to_string(&initial_state).unwrap(),
+            two_shows_json = serde_json::to_string(&two_shows).unwrap(),
+            bumped_json = serde_json::to_string(&bumped_ver).unwrap(),
+        );
+
+        let script_path = std::env::temp_dir().join(format!(
+            "mr-li-kindle-js-test-{}.js",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&script_path, harness).unwrap();
+        let output = std::process::Command::new("node")
+            .arg(&script_path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&script_path);
+        assert!(
+            output.status.success(),
+            "Kindle frontend JS runtime test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

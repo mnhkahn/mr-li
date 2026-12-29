@@ -38,7 +38,7 @@ const CALENDAR_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const POLL_INTERVAL_SECS: u64 = 15 * 60; // 15 minutes short-poll, diff-only updates
 const DOWNLOAD_POLL_INTERVAL_SECS: u64 = 60; // tighter cadence only while downloads are active
 const QUIET_END_HOUR: u32 = 8; // Overnight quiet hours: 00:00-08:00 Beijing time
-const UI_VERSION: u32 = 19;
+const UI_VERSION: u32 = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WeatherSnapshot {
@@ -72,6 +72,8 @@ pub struct SensorRow {
 pub struct DownloadRow {
     pub title: String,
     pub progress: String,
+    pub size_text: String,
+    pub percent: u8,
     pub speed: String,
 }
 
@@ -433,7 +435,7 @@ impl KindleState {
         let date_main = format!("{}月{}日", now.month(), now.day());
         let date_sub = format!("{}年 · {}", now.year(), weekday);
         let date_key = format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day());
-        let downloads = current_download_rows();
+        let downloads = current_download_rows().await;
         let poll_interval_secs = if downloads.is_empty() {
             POLL_INTERVAL_SECS
         } else {
@@ -1181,8 +1183,8 @@ fn resolve_ha_dashboard(states: &[Value], ov: &EntityOverrides) -> ResolvedHa {
         momentary_slot("tencent_video", "腾讯视频", tencent_st),
         toggle_slot("fan", "电扇", "运行中", fan_st),
         momentary_slot("curtain_open", "开窗帘", curtain_st),
-        toggle_slot("camera", "摄像头", "已开启", camera_st),
         momentary_slot("curtain_close", "关窗帘", curtain_st),
+        toggle_slot("camera", "摄像头", "已开启", camera_st),
     ];
 
     // Show the lamp's current effect on the mode button
@@ -1383,21 +1385,21 @@ fn default_placeholder_slots() -> Vec<TileSlot> {
             entity_id: None,
         },
         TileSlot {
-            id: "camera".into(),
-            title: "摄像头".into(),
-            status_text: "已关闭".into(),
-            active: false,
-            momentary: false,
-            placeholder: true,
-            clickable: true,
-            entity_id: None,
-        },
-        TileSlot {
             id: "curtain_close".into(),
             title: "关窗帘".into(),
             status_text: "".into(),
             active: false,
             momentary: true,
+            placeholder: true,
+            clickable: true,
+            entity_id: None,
+        },
+        TileSlot {
+            id: "camera".into(),
+            title: "摄像头".into(),
+            status_text: "已关闭".into(),
+            active: false,
+            momentary: false,
             placeholder: true,
             clickable: true,
             entity_id: None,
@@ -1508,7 +1510,8 @@ fn next_poll_secs_for(hour: u32, minute: u32, second: u32, interval_secs: u64) -
     interval_secs
 }
 
-/// Builds one compact e-ink row for an in-flight download task.
+/// Builds one compact e-ink row for an in-flight download task,
+/// unified with Lark/Web whole-task progress (`percent` + `downloaded / total_size` + `speed`).
 fn download_row(
     title: &str,
     status: crate::download::TaskStatus,
@@ -1516,12 +1519,27 @@ fn download_row(
     total_size: u64,
     speed: u64,
 ) -> DownloadRow {
-    let title: String = title.trim().chars().take(20).collect();
-    let progress = if total_size > 0 {
-        let pct = (downloaded as f64 * 100.0 / total_size as f64).min(100.0);
-        format!("{pct:.1}%")
+    let trimmed = title.trim();
+    let title: String = if trimmed.chars().count() > 36 {
+        let mut s: String = trimmed.chars().take(35).collect();
+        s.push('…');
+        s
     } else {
-        crate::download::format_bytes(downloaded)
+        trimmed.to_owned()
+    };
+    let (progress, size_text, percent) = if total_size > 0 {
+        let pct = (downloaded as f64 * 100.0 / total_size as f64).clamp(0.0, 100.0);
+        (
+            format!("{pct:.1}%"),
+            format!(
+                "{} / {}",
+                crate::download::format_bytes(downloaded),
+                crate::download::format_bytes(total_size)
+            ),
+            pct.round() as u8,
+        )
+    } else {
+        (crate::download::format_bytes(downloaded), String::new(), 0)
     };
     let speed = if status == crate::download::TaskStatus::Downloading {
         format!("{}/s", crate::download::format_bytes(speed))
@@ -1531,21 +1549,23 @@ fn download_row(
     DownloadRow {
         title,
         progress,
+        size_text,
+        percent,
         speed,
     }
 }
 
-/// Live snapshot of non-terminal download tasks (aria2 state is synced every 2s
-/// by the download supervisor while anything is active).
-fn current_download_rows() -> Vec<DownloadRow> {
+/// Live snapshot of all non-terminal download tasks, synced with aria2 so Kindle
+/// and Lark always display the exact same whole-task list and progress.
+async fn current_download_rows() -> Vec<DownloadRow> {
     let Some(manager) = crate::download::try_global_manager() else {
         return Vec::new();
     };
+    manager.sync_now().await;
     manager
         .list()
         .into_iter()
         .filter(|t| !t.status.is_terminal())
-        .take(3)
         .map(|t| {
             download_row(
                 &t.display_title(),
@@ -1889,20 +1909,62 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     padding-top: 8px;
   }
   .dl-title {
-    font-size: 22px;
-    font-weight: 800;
-    margin-bottom: 4px;
-  }
-  .dl-row {
     font-size: 20px;
-    font-weight: 600;
-    line-height: 1.5;
-    white-space: nowrap;
+    font-weight: 800;
+    margin-bottom: 6px;
+  }
+  .dl-track {
+    position: relative;
+    border: 2px solid #000000;
+    background: #ffffff;
+    margin-bottom: 6px;
     overflow: hidden;
   }
-  .dl-row .dl-stat {
-    float: right;
+  .dl-layer {
+    padding: 4px 8px;
+    box-sizing: border-box;
+    -webkit-box-sizing: border-box;
+  }
+  .dl-base {
+    position: relative;
+    color: #000000;
+  }
+  .dl-fill {
+    position: absolute;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    overflow: hidden;
+    background: #000000;
+  }
+  .dl-inv {
+    position: absolute;
+    top: 0;
+    left: 0;
+    color: #ffffff;
+  }
+  table.dl-row-tbl {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+  }
+  .dl-name {
+    font-size: 17px;
+    font-weight: 700;
+    line-height: 1.35;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: left;
+  }
+  .dl-stat {
+    width: 48%;
+    font-size: 15px;
     font-weight: 800;
+    line-height: 1.35;
+    white-space: nowrap;
+    text-align: right;
+    padding-left: 6px;
   }
 
   /* Right Control Panel */
@@ -2080,10 +2142,8 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
       <div class="indoor-note" id="indoor-note">待接入 HA 传感器</div>
       <div class="slogan-line" id="slogan-line"></div>
       <div class="dl-block" id="dl-block" style="display:none">
-        <div class="dl-title">正在下载</div>
-        <div class="dl-row" id="dl-row-0"></div>
-        <div class="dl-row" id="dl-row-1"></div>
-        <div class="dl-row" id="dl-row-2"></div>
+        <div class="dl-title" id="dl-title">正在下载</div>
+        <div id="dl-list"></div>
       </div>
     </td>
     <td class="right-pane">
@@ -2410,9 +2470,29 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
 
   var dlKey = null;
 
+  function syncDownloadLayerWidths() {
+    var listEl = byId('dl-list');
+    if (!listEl) return;
+    var tracks = listEl.getElementsByTagName('div');
+    for (var i = 0; i < tracks.length; i++) {
+      var el = tracks[i];
+      if (el.className !== 'dl-track') continue;
+      var w = el.clientWidth;
+      if (w <= 0) continue;
+      var children = el.getElementsByTagName('div');
+      for (var j = 0; j < children.length; j++) {
+        var c = children[j];
+        if (c.className === 'dl-layer dl-base' || c.className === 'dl-layer dl-inv') {
+          c.style.width = w + 'px';
+        }
+      }
+    }
+  }
+
   function renderDownloads(rows) {
     var block = byId('dl-block');
-    if (!block) return;
+    var listEl = byId('dl-list');
+    if (!block || !listEl) return;
     var list = rows || [];
     var key = JSON.stringify(list);
     if (key === dlKey) return;
@@ -2421,29 +2501,38 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
       if (block.style.display !== 'none') {
         block.style.display = 'none';
       }
+      if (listEl.innerHTML !== '') {
+        listEl.innerHTML = '';
+      }
       return;
     }
     if (block.style.display !== 'block') {
       block.style.display = 'block';
     }
-    for (var i = 0; i < 3; i++) {
-      var el = byId('dl-row-' + i);
-      if (!el) continue;
+    setTextIfChanged('dl-title', list.length > 1 ? ('正在下载 (' + list.length + ')') : '正在下载');
+    var innerW = listEl.clientWidth > 4 ? (listEl.clientWidth - 4) : 0;
+    var wAttr = innerW > 0 ? (' style="width:' + innerW + 'px"') : '';
+    var html = '';
+    for (var i = 0; i < list.length; i++) {
       var row = list[i];
-      if (!row) {
-        if (el.style.display !== 'none') {
-          el.style.display = 'none';
-        }
-        continue;
-      }
-      if (el.style.display !== 'block') {
-        el.style.display = 'block';
-      }
-      var html = '<span class="dl-name">' + escapeHtml(row.title) + '</span>' +
-        '<span class="dl-stat">' + escapeHtml(row.progress + ' · ' + row.speed) + '</span>';
-      if (el.innerHTML !== html) {
-        el.innerHTML = html;
-      }
+      var statText = row.progress + ' · ' + row.speed;
+      var pct = typeof row.percent === 'number' ? row.percent : 0;
+      if (pct < 0) pct = 0;
+      if (pct > 100) pct = 100;
+      var rowTbl = '<table class="dl-row-tbl"><tr>' +
+        '<td class="dl-name">' + escapeHtml(row.title) + '</td>' +
+        '<td class="dl-stat">' + escapeHtml(statText) + '</td>' +
+      '</tr></table>';
+      html += '<div class="dl-track">' +
+        '<div class="dl-layer dl-base"' + wAttr + '>' + rowTbl + '</div>' +
+        '<div class="dl-fill" style="width:' + pct + '%">' +
+          '<div class="dl-layer dl-inv"' + wAttr + '>' + rowTbl + '</div>' +
+        '</div>' +
+      '</div>';
+    }
+    if (listEl.innerHTML !== html) {
+      listEl.innerHTML = html;
+      syncDownloadLayerWidths();
     }
   }
 
@@ -2825,6 +2914,10 @@ mod tests {
                     .momentary
             );
             assert!(!slots.iter().find(|s| s.id == "camera").unwrap().momentary);
+            // Bottom row: curtains adjacent on the left, camera at bottom-right
+            assert_eq!(slots[6].id, "curtain_open");
+            assert_eq!(slots[7].id, "curtain_close");
+            assert_eq!(slots[8].id, "camera");
         }
         state.apply_placeholder_action("purifier").unwrap();
         state.apply_placeholder_action("fan").unwrap();
@@ -3107,6 +3200,8 @@ mod tests {
         assert!(body.contains("is-pressed"));
         assert!(body.contains("slogan-line"));
         assert!(body.contains("dl-block"));
+        assert!(body.contains("dl-track"));
+        assert!(body.contains("dl-inv"));
         assert!(body.contains("正在下载"));
         assert!(body.contains("renderDownloads"));
         assert!(!body.contains(".tile.is-active"));
@@ -3208,6 +3303,8 @@ mod tests {
         );
         assert_eq!(row.title, "流浪地球2.4K.mkv");
         assert_eq!(row.progress, "50.0%");
+        assert_eq!(row.size_text, "512 B / 1.00 KB");
+        assert_eq!(row.percent, 50);
         assert_eq!(
             row.speed,
             format!("{}/s", crate::download::format_bytes(2 * 1024 * 1024))
@@ -3222,19 +3319,23 @@ mod tests {
             0,
         );
         assert_eq!(row.progress, crate::download::format_bytes(5 * 1024 * 1024));
+        assert_eq!(row.size_text, "");
+        assert_eq!(row.percent, 0);
         assert!(row.speed.ends_with("/s"));
 
         // Paused / queued tasks show the status label instead of speed
         let row = download_row("demo", crate::download::TaskStatus::Paused, 10, 100, 999);
         assert_eq!(row.speed, "已暂停");
         assert_eq!(row.progress, "10.0%");
+        assert_eq!(row.percent, 10);
         let row = download_row("demo", crate::download::TaskStatus::Queued, 0, 0, 0);
         assert_eq!(row.speed, "排队中");
         assert_eq!(row.progress, "0 B");
 
-        // Long titles are truncated to a fixed char budget
-        let long = "这是一个特别特别长的电影名字超过了二十个字符需要被截断显示.mkv";
+        // Long titles are truncated to a fixed char budget with ellipsis
+        let long = "WandaVision.S01.1080p.BluRay.DDP.7.1.x265-edge2020-extra-suffix.mkv";
         let row = download_row(long, crate::download::TaskStatus::Downloading, 0, 0, 0);
-        assert_eq!(row.title.chars().count(), 20);
+        assert_eq!(row.title.chars().count(), 36);
+        assert!(row.title.ends_with('…'));
     }
 }

@@ -30,6 +30,7 @@ mod router;
 mod service;
 mod speech;
 mod store;
+mod subtitles;
 mod system;
 mod tablet;
 mod torrent_search;
@@ -118,7 +119,17 @@ async fn main() -> Result<()> {
     if mode == "cinema" || mode == "jellyfin" {
         let settings = jellyfin::Settings::load()?;
         let args = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
-        println!("{}", jellyfin::command(settings.as_ref(), &args).await?);
+        let dl_dir = config::Config::load(true)
+            .map(|c| c.download_dir)
+            .unwrap_or_else(|_| {
+                std::env::var("MR_LI_DOWNLOAD_DIR")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|_| std::path::PathBuf::from("downloads"))
+            });
+        println!(
+            "{}",
+            jellyfin::command_with_download_dir(settings.as_ref(), Some(&dl_dir), &args).await?
+        );
         return Ok(());
     }
     if mode == "agent-worker" {

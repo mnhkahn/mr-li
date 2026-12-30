@@ -1006,7 +1006,12 @@ impl Bridge {
                 crate::torrent_search::command_for(&self.cfg, &skey, args).await
             }
             "/cinema" | "/jellyfin" => {
-                crate::jellyfin::command(self.cfg.jellyfin.as_ref(), args).await
+                crate::jellyfin::command_with_download_dir(
+                    self.cfg.jellyfin.as_ref(),
+                    Some(&self.cfg.download_dir),
+                    args,
+                )
+                .await
             }
             "/music" => self.music_command(args).await,
             "/ha" => {

@@ -39,8 +39,9 @@ pub const HELP: &str = "/download <链接...> [选项] 高并发下载文件（�
   /download pause <任务ID|all>    暂停下载\n\
   /download resume <任务ID|all>   继续下载（失败/已取消任务重试也用它）\n\
   /download cancel <任务ID|all>   取消并移除任务\n\
-搜索：\n\
+搜索与字幕：\n\
   /download search <关键词>       在 torrentGalaxy 搜索种子磁力链接（按做种数排序）\n\
+  /download subs [子目录]         用迅雷字幕自动补齐存量影片/剧集的中文字幕（下载完成后也会自动补齐）\n\
 也可以直接在飞书发送 .torrent 种子文件（含图文消息中的种子），自动开始下载种子内容。";
 
 pub const DEFAULT_MAX_CONCURRENT: usize = 8;
@@ -2312,7 +2313,30 @@ impl DownloadManager {
         // 节流写入：批量事务落库本轮所有变更
         self.persist_batch(&to_save, &[]);
 
+        let completed_paths: Vec<PathBuf> = to_save
+            .iter()
+            .filter(|t| t.status == TaskStatus::Completed)
+            .filter_map(|t| t.saved_path.clone())
+            .collect();
         let any_completed = to_save.iter().any(|t| t.status == TaskStatus::Completed);
+        let subtitle_note = if !completed_paths.is_empty() {
+            match tokio::time::timeout(
+                Duration::from_secs(45),
+                crate::subtitles::ensure_subtitles_for_paths(&completed_paths),
+            )
+            .await
+            {
+                Ok(summary) => summary.short_note(),
+                Err(_) => {
+                    tracing::warn!(
+                        "下载完成后自动补齐中文字幕超时（>45s），后续可运行 /download subs 补齐"
+                    );
+                    Some("中文字幕：自动匹配超时，可发送 /download subs 手动补齐".to_owned())
+                }
+            }
+        } else {
+            None
+        };
         let jellyfin_note = if any_completed {
             crate::jellyfin::notify_library_refresh().await
         } else {
@@ -2329,6 +2353,12 @@ impl DownloadManager {
                 },
                 task.detail()
             );
+            if task.status == TaskStatus::Completed
+                && let Some(note) = &subtitle_note
+            {
+                text.push('\n');
+                text.push_str(note);
+            }
             if task.status == TaskStatus::Completed
                 && let Some(note) = &jellyfin_note
             {
@@ -2611,6 +2641,25 @@ pub async fn maintain(
         })
     }));
     global_manager(&cfg);
+    // 启动后后台轻量巡检一次下载目录，自动为已有影片/剧集补齐缺失的迅雷中文字幕。
+    let backfill_dir = cfg.download_dir.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if !backfill_dir.exists() {
+            return;
+        }
+        let summary = crate::subtitles::ensure_subtitles_for_path(&backfill_dir).await;
+        if summary.downloaded > 0 {
+            tracing::info!(
+                scanned = summary.scanned,
+                downloaded = summary.downloaded,
+                already_present = summary.already_present,
+                not_found = summary.not_found,
+                "启动巡检已自动补齐迅雷中文字幕"
+            );
+            let _ = crate::jellyfin::notify_library_refresh().await;
+        }
+    });
     std::future::pending::<()>().await
 }
 
@@ -2862,21 +2911,16 @@ pub async fn resolve_proxy(
     }
 }
 
-pub fn resolve_download_dir(cfg: &Config, sub_dir: Option<&str>) -> Result<PathBuf> {
-    let base = if cfg.download_dir.is_absolute() {
-        cfg.download_dir.clone()
-    } else {
-        cfg.workspace.join(&cfg.download_dir)
-    };
+pub fn resolve_safe_subpath(base: &Path, sub_dir: Option<&str>) -> Result<PathBuf> {
     let Some(sub) = sub_dir.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(base);
+        return Ok(base.to_path_buf());
     };
     ensure!(sub.len() <= 240, "子目录路径过长（最多 240 字符）");
     ensure!(
         !sub.starts_with('/') && !sub.starts_with('\\') && !sub.contains('\0'),
         "子目录必须是相对路径"
     );
-    let mut target = base;
+    let mut target = base.to_path_buf();
     let mut depth = 0usize;
     for comp in Path::new(sub).components() {
         match comp {
@@ -2894,11 +2938,37 @@ pub fn resolve_download_dir(cfg: &Config, sub_dir: Option<&str>) -> Result<PathB
     Ok(target)
 }
 
+pub fn resolve_download_dir(cfg: &Config, sub_dir: Option<&str>) -> Result<PathBuf> {
+    let base = if cfg.download_dir.is_absolute() {
+        cfg.download_dir.clone()
+    } else {
+        cfg.workspace.join(&cfg.download_dir)
+    };
+    resolve_safe_subpath(&base, sub_dir)
+}
+
+pub async fn backfill_subtitles_for_dir(base_dir: &Path, sub_dir: Option<&str>) -> Result<String> {
+    let target = resolve_safe_subpath(base_dir, sub_dir)?;
+    ensure!(target.exists(), "未找到目标路径：{}", target.display());
+    let label = sub_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("全部下载目录");
+    let summary = crate::subtitles::ensure_subtitles_for_path(&target).await;
+    let refreshed = if summary.downloaded > 0 {
+        crate::jellyfin::notify_library_refresh().await.is_some()
+    } else {
+        false
+    };
+    Ok(summary.detailed_report(label, refreshed))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParsedCommand {
     Help,
     Search(String),
     Preview(usize),
+    Subtitles(Option<String>),
     List,
     Status(Option<String>),
     Pause(String),
@@ -2932,6 +3002,11 @@ pub fn parse_command_for(session_key: &str, raw: &str) -> Result<ParsedCommand> 
     }
     match tokens[0].as_str() {
         "help" | "-h" | "--help" => return Ok(ParsedCommand::Help),
+        "subs" | "sub" | "subtitle" | "subtitles" => {
+            let rest = trimmed[tokens[0].len()..].trim();
+            let target = (!rest.is_empty()).then(|| rest.to_owned());
+            return Ok(ParsedCommand::Subtitles(target));
+        }
         "list" | "ls" => return Ok(ParsedCommand::List),
         "status" | "ps" => return Ok(ParsedCommand::Status(tokens.get(1).cloned())),
         "pause" => {
@@ -3130,10 +3205,15 @@ pub async fn command_for(
         let detail = crate::torrent_search::fetch_detail(cfg, &hit).await?;
         return Ok(crate::torrent_search::format_detail_text(&detail, 0, false));
     }
+    if let ParsedCommand::Subtitles(sub_dir) = &parsed {
+        return backfill_subtitles_for_dir(&cfg.download_dir, sub_dir.as_deref()).await;
+    }
     let mgr = global_manager(cfg);
     match parsed {
         ParsedCommand::Help => Ok(HELP.into()),
-        ParsedCommand::Search(_) | ParsedCommand::Preview(_) => unreachable!(),
+        ParsedCommand::Search(_) | ParsedCommand::Preview(_) | ParsedCommand::Subtitles(_) => {
+            unreachable!()
+        }
         ParsedCommand::List => {
             mgr.sync_now().await;
             let tasks = mgr.list();
@@ -5187,6 +5267,11 @@ mod tests {
     fn parse_command_supports_urls_flags_and_subcommands() -> Result<()> {
         assert_eq!(parse_command("")?, ParsedCommand::Help);
         assert_eq!(parse_command("help")?, ParsedCommand::Help);
+        assert_eq!(parse_command("subs")?, ParsedCommand::Subtitles(None));
+        assert_eq!(
+            parse_command("subs tv/WandaVision")?,
+            ParsedCommand::Subtitles(Some("tv/WandaVision".into()))
+        );
         assert_eq!(parse_command("list")?, ParsedCommand::List);
         assert_eq!(parse_command("status")?, ParsedCommand::Status(None));
         assert_eq!(

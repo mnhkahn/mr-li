@@ -8,10 +8,11 @@ use std::{collections::HashMap, env, sync::OnceLock, time::Duration};
 pub const DEFAULT_URL: &str = "http://127.0.0.1:8096";
 pub const DEFAULT_PORT: u16 = 8096;
 
-pub const HELP: &str = "/cinema [status|refresh|recent [数量]] 家庭影院（Jellyfin）\n\
+pub const HELP: &str = "/cinema [status|refresh|recent [数量]|subs [子目录]] 家庭影院（Jellyfin）\n\
   /cinema status         查看 Jellyfin 服务状态、局域网入口与媒体数量\n\
   /cinema refresh        立即触发 Jellyfin 扫描并刷新媒体库\n\
-  /cinema recent [数量]  查看最近入库的电影/剧集（默认 10 条，最多 20 条）";
+  /cinema recent [数量]  查看最近入库的电影/剧集（默认 10 条，最多 20 条）\n\
+  /cinema subs [子目录]  用迅雷接口扫描并自动补齐缺失的中文字幕（如 /cinema subs 或 /cinema subs tv）";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -273,11 +274,30 @@ async fn recent_view(settings: &Settings, limit: usize) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
+#[cfg(test)]
 pub async fn command(settings: Option<&Settings>, args: &str) -> Result<String> {
-    let mut parts = args.split_whitespace();
+    command_with_download_dir(settings, None, args).await
+}
+
+pub async fn command_with_download_dir(
+    settings: Option<&Settings>,
+    download_dir: Option<&std::path::Path>,
+    args: &str,
+) -> Result<String> {
+    let trimmed = args.trim();
+    let mut parts = trimmed.split_whitespace();
     let sub = parts.next().unwrap_or("status");
     if matches!(sub, "help" | "-h" | "--help") {
         return Ok(HELP.to_owned());
+    }
+    if matches!(sub, "subs" | "sub" | "subtitle" | "subtitles") {
+        let rest = trimmed[sub.len()..].trim();
+        let target_sub = (!rest.is_empty()).then_some(rest);
+        let fallback_dir = std::env::var("MR_LI_DOWNLOAD_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("downloads"));
+        let root = download_dir.unwrap_or(fallback_dir.as_path());
+        return crate::download::backfill_subtitles_for_dir(root, target_sub).await;
     }
     let Some(settings) = settings else {
         return Ok(

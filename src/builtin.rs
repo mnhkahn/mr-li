@@ -75,7 +75,7 @@ pub fn tools() -> Value {
         {"name":"teacher_posture","description":"单次坐姿检测并发送标注图，或开启/停止当前聊天的定时坐姿监测。定时监测跟随平板作业计时，默认每60秒采样、每10分钟汇总；interval_seconds支持30–3600。","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["check","start","stop"]},"interval_seconds":{"type":"integer","minimum":30,"maximum":3600}},"required":["action"]}},
         {"name":"teacher_notice","description":"给学习平板首页发送文字通知，或取消当前用户在当前聊天尚未送达的通知。保存/排队不代表送达；用teacher_query notices查询确认。","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["send","cancel"]},"text":{"type":"string","minLength":1,"maxLength":2000},"device_id":{"type":"string"},"notice_id":{"type":"string"}},"required":["action"]}},
         {"name":"teacher_proxy","description":"查询Mac mini代理节点、按国家/地区筛选、测试延迟或按用户要求切换。status/countries/list为查询；test无country测当前节点，有country批量测3次并排名（all为全部）；auto按country测速并切换最低延迟节点，未指定国家时比较全部节点。延迟不是下载带宽，国家按节点名称识别。set需要node唯一名称或关键字。仅在用户要求切换时使用set/auto。","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","list","countries","test","set","auto"]},"country":{"type":"string","minLength":1,"maxLength":80},"node":{"type":"string","minLength":1,"maxLength":200}},"required":["action"]}},
-        {"name":"teacher_download","description":"后台文件下载、种子链接搜索、画质截图预览与下载进度查询（常驻 aria2 引擎，默认16线程，任务重启自动恢复）。外网链接默认自动走本地 Clash/Mihomo 代理，内网/国内自动直连；proxy 可强制 on/off。start 提交链接开始下载（支持 http/https/ftp/sftp/magnet，或直接传最近一次 search 结果的编号如 1、2），大文件后台下载并完成后自动通知；下载电影请传 sub_dir=\"movies\"，下载电视剧/剧集请传 sub_dir=\"tv\"（省略 sub_dir 时系统也会按种子分类与片名自动分流到 movies/ 或 tv/，普通非影视文件留在根目录）。status 查下载进度/速度（不填 task_id 列出所有进行中下载），list 列下载任务。用户问“下载好了吗/下载进度/下载速度/播报下载进度/还剩多少/有没有在下东西”时必须先调用本工具 status 或 list，不要用 teacher_query status/tasks 代替（后者只是 Agent 命令和语音队列状态，/download 命令 done 只代表已提交不代表下完）。search 用 query 关键词在 torrentGalaxy 搜索种子磁力链接（按做种数排序，返回编号、标题、大小、做种数和磁力链接），用户想找电影/剧集资源、搜种子或要磁力链接时用 search；搜到后用户选定（如“就第一个吧”）直接把对应编号（如 1）或磁力链接传给 start 下载。preview 查看最近搜索结果某一项的画质截图与实测编码参数（分辨率/HDR/音轨/字幕），url 填搜索结果编号如 \"1\"，在飞书会自动发送带实拍截图与一键下载按钮的预览卡片。pause 暂停；resume 继续暂停任务或重试失败/已取消任务；cancel 取消任务。","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","status","list","search","preview","pause","resume","cancel"]},"query":{"type":"string","minLength":1,"maxLength":150,"description":"search 时的搜索关键词（支持中英文标题或 IMDb 编号）"},"url":{"type":"string","minLength":1,"maxLength":4096,"description":"start 时必填（下载链接或最近搜索结果的编号如 1）；preview 时必填（最近搜索结果的编号如 1）"},"proxy":{"type":"string","enum":["auto","on","off"],"description":"代理策略：auto（默认，外网自动走Clash）、on（强制Clash）、off（强制直连）"},"file_name":{"type":"string","minLength":1,"maxLength":200,"description":"可选，自定义保存文件名（仅单链接有效）"},"sub_dir":{"type":"string","minLength":1,"maxLength":200,"description":"可选，保存到下载目录下的相对子目录：电影填 movies（如 movies 或 movies/片名 (年份)），电视剧/剧集填 tv（如 tv 或 tv/剧名 (年份)），普通文件留空；省略时系统也会自动分流电影到 movies/、剧集到 tv/"},"connections":{"type":"integer","minimum":1,"maximum":16,"description":"可选，单文件并发连接数（1-16，默认16）"},"task_id":{"type":"string","minLength":1,"maxLength":80,"description":"任务ID（支持前缀或 all）；status 可选；pause/resume 省略时为 all；cancel 必填"}},"required":["action"]}},
+        {"name":"teacher_download","description":"后台文件下载、种子链接搜索、画质截图预览、迅雷中文字幕补齐与下载进度查询（常驻 aria2 引擎，默认16线程，任务重启自动恢复；影片/剧集下载完成后会自动调用迅雷接口补齐中文字幕并刷新 Jellyfin）。外网链接默认自动走本地 Clash/Mihomo 代理，内网/国内自动直连；proxy 可强制 on/off。start 提交链接开始下载（支持 http/https/ftp/sftp/magnet，或直接传最近一次 search 结果的编号如 1、2），大文件后台下载并完成后自动通知；下载电影请传 sub_dir=\"movies\"，下载电视剧/剧集请传 sub_dir=\"tv\"（省略 sub_dir 时系统也会按种子分类与片名自动分流到 movies/ 或 tv/，普通非影视文件留在根目录）。status 查下载进度/速度（不填 task_id 列出所有进行中下载），list 列下载任务。用户问“下载好了吗/下载进度/下载速度/播报下载进度/还剩多少/有没有在下东西”时必须先调用本工具 status 或 list，不要用 teacher_query status/tasks 代替（后者只是 Agent 命令和语音队列状态，/download 命令 done 只代表已提交不代表下完）。search 用 query 关键词在 torrentGalaxy 搜索种子磁力链接（按做种数排序，返回编号、标题、大小、做种数和磁力链接），用户想找电影/剧集资源、搜种子或要磁力链接时用 search；搜到后用户选定（如“就第一个吧”）直接把对应编号（如 1）或磁力链接传给 start 下载。preview 查看最近搜索结果某一项的画质截图与实测编码参数（分辨率/HDR/音轨/字幕），url 填搜索结果编号如 \"1\"，在飞书会自动发送带实拍截图与一键下载按钮的预览卡片。subtitles 扫描下载目录（可传 sub_dir 如 \"tv\" 或 \"movies\"）并用迅雷接口补齐缺失的中文字幕。pause 暂停；resume 继续暂停任务或重试失败/已取消任务；cancel 取消任务。","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","status","list","search","preview","subtitles","pause","resume","cancel"]},"query":{"type":"string","minLength":1,"maxLength":150,"description":"search 时的搜索关键词（支持中英文标题或 IMDb 编号）"},"url":{"type":"string","minLength":1,"maxLength":4096,"description":"start 时必填（下载链接或最近搜索结果的编号如 1）；preview 时必填（最近搜索结果的编号如 1）"},"proxy":{"type":"string","enum":["auto","on","off"],"description":"代理策略：auto（默认，外网自动走Clash）、on（强制Clash）、off（强制直连）"},"file_name":{"type":"string","minLength":1,"maxLength":200,"description":"可选，自定义保存文件名（仅单链接有效）"},"sub_dir":{"type":"string","minLength":1,"maxLength":200,"description":"可选，保存到下载目录下的相对子目录：电影填 movies（如 movies 或 movies/片名 (年份)），电视剧/剧集填 tv（如 tv 或 tv/剧名 (年份)），普通文件留空；省略时系统也会自动分流电影到 movies/、剧集到 tv/"},"connections":{"type":"integer","minimum":1,"maximum":16,"description":"可选，单文件并发连接数（1-16，默认16）"},"task_id":{"type":"string","minLength":1,"maxLength":80,"description":"任务ID（支持前缀或 all）；status 可选；pause/resume 省略时为 all；cancel 必填"}},"required":["action"]}},
         {"name":"teacher_music","description":"控制 Mac mini 音乐 App。play 开始或恢复播放，也可传歌曲名（命令行播放模式）或资料库歌曲 ID（音乐 App 模式）；artist 按歌手名随机播放资料库中的一首歌；random 随机播放资料库中的一首歌；playlist 按名称顺序播放本地歌单；album 按曲序播放本地专辑；playlists 列出本地歌单；pause 暂停；next 下一首；prev 上一首；status 查看当前歌曲和播放状态；search 在线搜歌，find 搜索资料库；list 列出资料库歌曲，可传页码；open 用 Apple Music 歌曲链接打开歌曲页。parameter 按操作传歌曲 ID、关键词、页码或链接。打开歌曲页后需要在 App 点播放。","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["play","artist","random","playlist","playlists","album","pause","next","prev","status","search","find","list","open"]},"parameter":{"type":"string","minLength":1,"maxLength":1024}},"required":["action"]}},
         {"name":"teacher_memory","description":"保存、更新或忘记一条长期记忆。只在当前用户明确要求时操作；同标签保存会更新已有内容。删除前调用 teacher_query memory 核对标签。","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["save","forget"]},"label":{"type":"string","minLength":1,"maxLength":100},"value":{"type":"string","minLength":1,"maxLength":2000,"description":"保存或更新时必填"}},"required":["action","label"]}},
         {"name":"teacher_query","description":"只读查询当前会话 Agent 任务、命令状态、设备入口、定时任务、通知送达、语音播报收件箱、已保存的长期记忆、技能或MCP连接。task需要task_id。注意：status 只含 Agent 执行与语音播报队列（不含下载进度），tasks 里的 /download 状态 done 仅代表已提交；查询文件下载进度/速度请用 teacher_download status。","inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["tasks","task","status","channel","cron","posture","notices","inbox","memory","skills","mcp","help"]},"task_id":{"type":"string"}},"required":["kind"]},"annotations":{"readOnlyHint":true}}
@@ -229,6 +229,18 @@ async fn command(bridge: &Bridge, name: &str, args: &Value) -> Result<String> {
                 let idx = crate::torrent_search::parse_index(raw)
                     .context("preview 编号无效，请传入 1–10 之间的搜索结果序号")?;
                 format!("/download preview {idx}")
+            }
+            "subtitles" => {
+                let dir = args["sub_dir"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(dir) = dir {
+                    ensure!(!dir.chars().any(char::is_control), "子目录不能包含控制字符");
+                    format!("/download subs {dir}")
+                } else {
+                    "/download subs".into()
+                }
             }
             "status" => match args["task_id"]
                 .as_str()
@@ -903,6 +915,16 @@ mod tests {
                 "teacher_download",
                 json!({"action":"search","query":"Pirates Caribbean 2017"}),
                 "/download search Pirates Caribbean 2017",
+            ),
+            (
+                "teacher_download",
+                json!({"action":"subtitles"}),
+                "/download subs",
+            ),
+            (
+                "teacher_download",
+                json!({"action":"subtitles","sub_dir":"tv"}),
+                "/download subs tv",
             ),
             (
                 "teacher_download",

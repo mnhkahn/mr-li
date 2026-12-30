@@ -479,6 +479,42 @@ impl Bridge {
         )
         .await
     }
+    async fn upload_torrent_preview_images(
+        &self,
+        detail: &crate::torrent_search::TorrentDetail,
+    ) -> (Vec<String>, bool) {
+        let (urls, is_cover_fallback) = if !detail.screenshots.is_empty() {
+            (detail.screenshots.clone(), false)
+        } else if !detail.thumbnail.is_empty() {
+            (vec![detail.thumbnail.clone()], true)
+        } else {
+            return (Vec::new(), false);
+        };
+        let futs = urls.into_iter().enumerate().map(|(i, url)| async move {
+            match crate::torrent_search::download_screenshot_bytes(&self.cfg, &url).await {
+                Ok((bytes, ext)) => {
+                    let fname = format!("screen_{}.{ext}", i + 1);
+                    match self.feishu.upload_image_bytes(&bytes, &fname).await {
+                        Ok(key) => Some(key),
+                        Err(e) => {
+                            tracing::warn!(url = %url, error = %e, "上传种子画质截图到飞书失败");
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(url = %url, error = %e, "下载种子画质截图失败");
+                    None
+                }
+            }
+        });
+        let keys: Vec<String> = futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        (keys, is_cover_fallback)
+    }
     fn download_notify_route(&self, j: &Job) -> Option<crate::download::NotifyRoute> {
         if crate::voice::is_job(j) {
             None
@@ -841,7 +877,7 @@ impl Bridge {
         let memory = crate::memory::prompt(&self.store, &skey)?;
         let token = self.store.builtin_context(&j.id)?;
         let prompt = format!(
-            "{}\n\n[李老师内置工具上下文]\n本次请求的 request_token 为 {token}。调用 teacher_* 工具时传入它，不向用户展示。不要复用历史 token；它只在本次任务执行期间有效。用户要求说话、拍照录像、坐姿检测、平板通知、代理查询/测速/切换、下载链接、文件或询问下载进度/速度时优先用对应 teacher_* 工具；下载提交、下载进度/速度查询与种子链接搜索使用 teacher_download（start 提交下载，电影传 sub_dir=movies、电视剧/剧集传 sub_dir=tv，普通文件留空；status/list 查真实下载进度与速度，不要用 teacher_query 的 status/tasks 代替；search 按关键词搜 torrentGalaxy 磁力链接供用户挑选（飞书回复展示搜索结果时，优先用 feishu_reply card 的 action_table 并在每行 action 填 download 编号与 sub_dir，方便家长直接点击按钮开始后台下载），用户选定后 start 的 url 可直接传编号如 1 或磁力链接）；用户要求追踪写作业的人或调整学习摄像头构图时使用 teacher_reframe；需要用户补充信息或做选择时，用 teacher_ask_user_question 播报问题并等待一次语音回答；以返回的 answer 为准。代理使用 teacher_proxy，切换必须来自用户要求。播放、暂停、切歌、查询播放状态、搜歌或列出资料库歌曲时使用 teacher_music。用户请你唱歌或随便放一首时用 random；按歌手播放一首时用 artist 并传歌手名。用户明确点了一首歌时用 play 并传歌曲名，本地资料库支持直接点播。用户要求播放某个歌单时用 playlist 并传歌单名；列出本地歌单用 playlists。用户点播专辑时用 album 并传专辑名。用户要求发送图片时先保存到工作目录，再调用teacher_image发送原生图片；用户要求发送文件时，先将成果保存到工作目录，再调用 teacher_file 发送真实文件；本地路径或Markdown链接不能代替附件。file_delivery=pending只表示已上传等待发送，不得宣称已送达，也不要在最终富回复中重复附上同一文件；用teacher_query查询原任务。同一副作用重试沿用相同 operation_id。工具超时后先查询任务，不要换 operation_id 重做。权限批准、会话重置和 Agent/模型切换仍由用户操作。",
+            "{}\n\n[李老师内置工具上下文]\n本次请求的 request_token 为 {token}。调用 teacher_* 工具时传入它，不向用户展示。不要复用历史 token；它只在本次任务执行期间有效。用户要求说话、拍照录像、坐姿检测、平板通知、代理查询/测速/切换、下载链接、文件或询问下载进度/速度时优先用对应 teacher_* 工具；下载提交、下载进度/速度查询与种子链接搜索使用 teacher_download（start 提交下载，电影传 sub_dir=movies、电视剧/剧集传 sub_dir=tv，普通文件留空；status/list 查真实下载进度与速度，不要用 teacher_query 的 status/tasks 代替；search 按关键词搜 torrentGalaxy 磁力链接供用户挑选（飞书回复展示搜索结果时，优先用 feishu_reply card 的 action_table 并在每行 action 填 download 编号与 sub_dir，方便家长直接点击按钮开始后台下载），用户要求查看画质截图/编码参数/辨别是否枪版时调用 preview（url 填搜索编号如 1，飞书会自动发出带实拍截图与下载按钮的预览卡），用户选定后 start 的 url 可直接传编号如 1 或磁力链接）；用户要求追踪写作业的人或调整学习摄像头构图时使用 teacher_reframe；需要用户补充信息或做选择时，用 teacher_ask_user_question 播报问题并等待一次语音回答；以返回的 answer 为准。代理使用 teacher_proxy，切换必须来自用户要求。播放、暂停、切歌、查询播放状态、搜歌或列出资料库歌曲时使用 teacher_music。用户请你唱歌或随便放一首时用 random；按歌手播放一首时用 artist 并传歌手名。用户明确点了一首歌时用 play 并传歌曲名，本地资料库支持直接点播。用户要求播放某个歌单时用 playlist 并传歌单名；列出本地歌单用 playlists。用户点播专辑时用 album 并传专辑名。用户要求发送图片时先保存到工作目录，再调用teacher_image发送原生图片；用户要求发送文件时，先将成果保存到工作目录，再调用 teacher_file 发送真实文件；本地路径或Markdown链接不能代替附件。file_delivery=pending只表示已上传等待发送，不得宣称已送达，也不要在最终富回复中重复附上同一文件；用teacher_query查询原任务。同一副作用重试沿用相同 operation_id。工具超时后先查询任务，不要换 operation_id 重做。权限批准、会话重置和 Agent/模型切换仍由用户操作。",
             j.text
         );
         let prompt = format!("{prompt}\n\n{memory}");
@@ -1283,7 +1319,19 @@ impl Bridge {
         let mut words = j.text.split_whitespace();
         let cmd = words.next().unwrap_or("");
         let args = j.text[cmd.len()..].trim_start();
-        let torrent_search_query = if !crate::wechat::is_wechat(j) && !crate::voice::is_job(j) {
+        let torrent_preview_index = if !crate::wechat::is_wechat(j) && !crate::voice::is_job(j) {
+            if matches!(cmd, "/search" | "/torrents" | "/torrent" | "/download") {
+                crate::torrent_search::parse_preview_arg(args)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let torrent_search_query = if torrent_preview_index.is_none()
+            && !crate::wechat::is_wechat(j)
+            && !crate::voice::is_job(j)
+        {
             if matches!(cmd, "/search" | "/torrents" | "/torrent") {
                 let q = args.trim();
                 (!q.is_empty() && !matches!(q, "help" | "-h" | "--help")).then_some(q)
@@ -1302,7 +1350,34 @@ impl Bridge {
         } else {
             None
         };
-        if let Some(query) = torrent_search_query {
+        if let Some(preview_idx) = torrent_preview_index {
+            let skey = self.state_key(&j.key)?;
+            let hit = crate::torrent_search::resolve_cached_index(&skey, preview_idx)?;
+            let detail = crate::torrent_search::fetch_detail(&self.cfg, &hit).await?;
+            let (img_keys, is_cover_fallback) = self.upload_torrent_preview_images(&detail).await;
+            let token = uuid::Uuid::new_v4().simple().to_string();
+            let single_spec = crate::torrent_search::TorrentSearchCardSpec {
+                query: detail.title.clone(),
+                total: 1,
+                hits: vec![hit],
+                started: std::collections::HashMap::new(),
+                notice: String::new(),
+            };
+            let output = crate::torrent_search::feishu_preview_output(
+                &token,
+                &detail,
+                1,
+                &img_keys,
+                is_cover_fallback,
+            );
+            self.store.save_reply_card(
+                &token,
+                &j.key,
+                &json!({"torrent_search": true, "data": single_spec}),
+            )?;
+            self.store
+                .finish_output(&j.id, "rich_reply", &serde_json::to_value(output)?)?;
+        } else if let Some(query) = torrent_search_query {
             let skey = self.state_key(&j.key)?;
             let spec = crate::torrent_search::search_for_card(&self.cfg, &skey, query).await?;
             if spec.hits.is_empty() {
@@ -1335,6 +1410,47 @@ impl Bridge {
             );
             let updated = if op == "panel" {
                 crate::download::feishu_panel_card(&self.cfg, token, "tasks", "", None).await?
+            } else if op == "back" {
+                let spec: crate::torrent_search::TorrentSearchCardSpec =
+                    serde_json::from_value(card.spec["data"].clone())
+                        .context("搜索卡片数据已失效")?;
+                crate::torrent_search::render_feishu_card(token, &spec)
+            } else if op == "preview" {
+                let index: usize = words
+                    .next()
+                    .context("缺少预览序号")?
+                    .parse()
+                    .context("预览序号无效")?;
+                let mut spec: crate::torrent_search::TorrentSearchCardSpec =
+                    serde_json::from_value(card.spec["data"].clone())
+                        .context("搜索卡片数据已失效")?;
+                ensure!((1..=spec.hits.len()).contains(&index), "预览序号超出范围");
+                let hit = spec.hits[index - 1].clone();
+                let started_id = spec.started.get(&index.to_string()).cloned();
+                match crate::torrent_search::fetch_detail(&self.cfg, &hit).await {
+                    Ok(detail) => {
+                        let (img_keys, is_cover_fallback) =
+                            self.upload_torrent_preview_images(&detail).await;
+                        crate::torrent_search::render_feishu_preview_card(
+                            token,
+                            &detail,
+                            index,
+                            started_id.as_deref(),
+                            &img_keys,
+                            is_cover_fallback,
+                            true,
+                            "",
+                        )
+                    }
+                    Err(e) => {
+                        spec.notice = format!("❌ 获取画质截图失败：{e}");
+                        self.store.update_reply_card_spec(
+                            token,
+                            &json!({"torrent_search": true, "data": &spec}),
+                        )?;
+                        crate::torrent_search::render_feishu_card(token, &spec)
+                    }
+                }
             } else {
                 ensure!(op == "download", "不支持的搜索卡片操作");
                 let index: usize = words

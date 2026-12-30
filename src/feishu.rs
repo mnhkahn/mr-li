@@ -513,6 +513,53 @@ impl Feishu {
             .context("飞书上传未返回媒体标识")?
             .to_owned())
     }
+    pub async fn upload_image_bytes(&self, bytes: &[u8], file_name: &str) -> Result<String> {
+        ensure!(
+            !bytes.is_empty() && bytes.len() < 10 * 1024 * 1024,
+            "图片必须非空且小于10MB"
+        );
+        let mime = image_mime(&bytes[..bytes.len().min(16)])
+            .context("不支持的图片格式，请使用PNG、JPEG、GIF或WebP")?;
+        let part = reqwest::multipart::Part::bytes(bytes.to_vec())
+            .file_name(file_name.to_owned())
+            .mime_str(mime)?;
+        let response = self
+            .http
+            .post(format!(
+                "{}/open-apis/im/v1/images",
+                self.cfg.feishu_base_url
+            ))
+            .bearer_auth(self.token().await?)
+            .multipart(
+                reqwest::multipart::Form::new()
+                    .text("image_type", "message")
+                    .part("image", part),
+            )
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("飞书图片上传网络请求失败"))?;
+        ensure!(
+            response.status().is_success(),
+            "飞书图片上传 HTTP {}",
+            response.status().as_u16()
+        );
+        let value: Value = response.json().await.context("飞书图片上传响应格式错误")?;
+        let code = value["code"].as_i64();
+        if matches!(code, Some(99991663 | 99991668)) {
+            self.token.lock().await.0.clear();
+        }
+        ensure!(
+            code == Some(0),
+            "飞书图片上传错误码 {:?}（请确认应用已开通 im:resource 或 im:resource:upload 权限）",
+            code
+        );
+        Ok(value["data"]["image_key"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("飞书上传未返回图片标识")?
+            .into())
+    }
     pub async fn upload_image(&self, file: &crate::files::Prepared) -> Result<String> {
         ensure!(file.size < 10 * 1024 * 1024, "图片必须小于10MB");
         use tokio::io::AsyncReadExt;

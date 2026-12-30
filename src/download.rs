@@ -2898,6 +2898,7 @@ pub fn resolve_download_dir(cfg: &Config, sub_dir: Option<&str>) -> Result<PathB
 pub enum ParsedCommand {
     Help,
     Search(String),
+    Preview(usize),
     List,
     Status(Option<String>),
     Pause(String),
@@ -2925,6 +2926,9 @@ pub fn parse_command_for(session_key: &str, raw: &str) -> Result<ParsedCommand> 
     if tokens[0] == "search" || tokens[0] == "so" {
         let rest = trimmed[tokens[0].len()..].trim();
         return Ok(ParsedCommand::Search(rest.to_owned()));
+    }
+    if let Some(idx) = crate::torrent_search::parse_preview_arg(trimmed) {
+        return Ok(ParsedCommand::Preview(idx));
     }
     match tokens[0].as_str() {
         "help" | "-h" | "--help" => return Ok(ParsedCommand::Help),
@@ -3121,10 +3125,15 @@ pub async fn command_for(
     if let ParsedCommand::Search(q) = &parsed {
         return crate::torrent_search::command_for(cfg, session_key, q).await;
     }
+    if let ParsedCommand::Preview(idx) = &parsed {
+        let hit = crate::torrent_search::resolve_cached_index(session_key, *idx)?;
+        let detail = crate::torrent_search::fetch_detail(cfg, &hit).await?;
+        return Ok(crate::torrent_search::format_detail_text(&detail, 0, false));
+    }
     let mgr = global_manager(cfg);
     match parsed {
         ParsedCommand::Help => Ok(HELP.into()),
-        ParsedCommand::Search(_) => unreachable!(),
+        ParsedCommand::Search(_) | ParsedCommand::Preview(_) => unreachable!(),
         ParsedCommand::List => {
             mgr.sync_now().await;
             let tasks = mgr.list();
@@ -5575,21 +5584,25 @@ mod tests {
             key,
             &[
                 crate::torrent_search::TorrentHit {
+                    pk: "pkA".into(),
                     title: "Movie A".into(),
                     infohash: "74C36821BF9766649EA51D082ED330B99047F5B6".into(),
                     size: 1_000_000,
                     seeders: 10,
                     leechers: 2,
                     category: "Movies".into(),
+                    thumbnail: String::new(),
                     magnet: "magnet:?xt=urn:btih:74C36821BF9766649EA51D082ED330B99047F5B6".into(),
                 },
                 crate::torrent_search::TorrentHit {
+                    pk: "pkB".into(),
                     title: "Movie B".into(),
                     infohash: "604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0".into(),
                     size: 2_000_000,
                     seeders: 20,
                     leechers: 1,
                     category: "Movies".into(),
+                    thumbnail: String::new(),
                     magnet: "magnet:?xt=urn:btih:604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0".into(),
                 },
             ],
@@ -5736,30 +5749,36 @@ mod tests {
             key,
             &[
                 crate::torrent_search::TorrentHit {
+                    pk: "pk1".into(),
                     title: "Servant of the People".into(),
                     infohash: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
                     size: 10_000_000,
                     seeders: 10,
                     leechers: 1,
                     category: "TV".into(),
+                    thumbnail: String::new(),
                     magnet: "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
                 },
                 crate::torrent_search::TorrentHit {
+                    pk: "pk2".into(),
                     title: "Superman 2025".into(),
                     infohash: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into(),
                     size: 2_000_000,
                     seeders: 50,
                     leechers: 2,
                     category: "Movies".into(),
+                    thumbnail: String::new(),
                     magnet: "magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into(),
                 },
                 crate::torrent_search::TorrentHit {
+                    pk: "pk3".into(),
                     title: "Some App v1.0".into(),
                     infohash: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".into(),
                     size: 500_000,
                     seeders: 5,
                     leechers: 0,
                     category: "Apps".into(),
+                    thumbnail: String::new(),
                     magnet: "magnet:?xt=urn:btih:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".into(),
                 },
             ],

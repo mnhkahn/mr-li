@@ -1371,22 +1371,25 @@ pub fn parse_action(v: &Value, cfg: &Config, store: &Store) -> Result<Option<Job
         ensure!(a["tag"] == "button", "种子搜索卡片操作无效");
         ensure!(card.spec["torrent_search"] == true, "种子搜索卡片已失效");
         let op = a["value"]["op"].as_str().context("缺少操作类型")?;
-        ensure!(matches!(op, "download" | "panel"), "不支持的搜索卡片操作");
+        ensure!(
+            matches!(op, "download" | "preview" | "back" | "panel"),
+            "不支持的搜索卡片操作"
+        );
         let event_id = v["header"]["event_id"]
             .as_str()
             .context("回调事件缺少标识")?;
         text(event_id, 1, 200)?;
         let uuid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, event_id.as_bytes());
-        let cmd_text = if op == "panel" {
-            format!("/_dl_search {} panel", card.token)
+        let cmd_text = if matches!(op, "panel" | "back") {
+            format!("/_dl_search {} {op}", card.token)
         } else {
-            let index = a["value"]["index"].as_u64().context("缺少下载序号")?;
+            let index = a["value"]["index"].as_u64().context("缺少序号")?;
             let max_hits = card.spec["data"]["hits"]
                 .as_array()
                 .map(|rows| rows.len() as u64)
                 .unwrap_or(0);
-            ensure!((1..=max_hits).contains(&index), "下载序号超出范围");
-            format!("/_dl_search {} download {index}", card.token)
+            ensure!((1..=max_hits).contains(&index), "序号超出范围");
+            format!("/_dl_search {} {op} {index}", card.token)
         };
         return Ok(Some(Job {
             id: format!("card:torrent-search:{uuid}"),
@@ -2121,23 +2124,27 @@ mod tests {
 
         let hits = vec![
             crate::torrent_search::TorrentHit {
+                pk: "74a727".into(),
                 title: "WandaVision S01 Complete 1080p".into(),
                 infohash: "74C36821BF9766649EA51D082ED330B99047F5B6".into(),
                 size: 12_000_000_000,
                 seeders: 85,
                 leechers: 6,
                 category: "TV".into(),
+                thumbnail: String::new(),
                 magnet:
                     "magnet:?xt=urn:btih:74C36821BF9766649EA51D082ED330B99047F5B6&dn=WandaVision"
                         .into(),
             },
             crate::torrent_search::TorrentHit {
+                pk: "7d6941".into(),
                 title: "WandaVision S01 Complete 2160p".into(),
                 infohash: "604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0".into(),
                 size: 28_000_000_000,
                 seeders: 42,
                 leechers: 3,
                 category: "TV".into(),
+                thumbnail: String::new(),
                 magnet:
                     "magnet:?xt=urn:btih:604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0&dn=WandaVision4K"
                         .into(),
@@ -2259,12 +2266,14 @@ mod tests {
             query: "WandaVision".into(),
             total: 12,
             hits: vec![crate::torrent_search::TorrentHit {
+                pk: "74a727".into(),
                 title: "WandaVision S01 1080p".into(),
                 infohash: "74C36821BF9766649EA51D082ED330B99047F5B6".into(),
                 size: 12_000_000_000,
                 seeders: 85,
                 leechers: 6,
                 category: "TV".into(),
+                thumbnail: String::new(),
                 magnet: "magnet:?xt=urn:btih:74C36821BF9766649EA51D082ED330B99047F5B6".into(),
             }],
             started: HashMap::new(),
@@ -2300,6 +2309,32 @@ mod tests {
         assert_eq!(
             parse_action(&panel_ev, &cfg, &store)?.unwrap().text,
             "/_dl_search ts-tok panel"
+        );
+
+        let preview_ev = json!({
+            "header": {"event_type": "card.action.trigger", "event_id": "evt_ts_prev"},
+            "event": {
+                "operator": {"open_id": "ou_owner"},
+                "context": {"open_chat_id": "oc_chat", "open_message_id": "om_ts_card"},
+                "action": {"tag": "button", "value": {"action": "torrent_search", "token": "ts-tok", "op": "preview", "index": 1}}
+            }
+        });
+        assert_eq!(
+            parse_action(&preview_ev, &cfg, &store)?.unwrap().text,
+            "/_dl_search ts-tok preview 1"
+        );
+
+        let back_ev = json!({
+            "header": {"event_type": "card.action.trigger", "event_id": "evt_ts_back"},
+            "event": {
+                "operator": {"open_id": "ou_owner"},
+                "context": {"open_chat_id": "oc_chat", "open_message_id": "om_ts_card"},
+                "action": {"tag": "button", "value": {"action": "torrent_search", "token": "ts-tok", "op": "back"}}
+            }
+        });
+        assert_eq!(
+            parse_action(&back_ev, &cfg, &store)?.unwrap().text,
+            "/_dl_search ts-tok back"
         );
 
         let oob_ev = json!({

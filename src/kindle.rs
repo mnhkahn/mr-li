@@ -36,9 +36,8 @@ const WEATHER_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const SLOGAN_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const CALENDAR_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const POLL_INTERVAL_SECS: u64 = 15 * 60; // 15 minutes short-poll, diff-only updates
-const DOWNLOAD_POLL_INTERVAL_SECS: u64 = 60; // tighter cadence only while downloads are active
 const QUIET_END_HOUR: u32 = 8; // Overnight quiet hours: 00:00-08:00 Beijing time
-const UI_VERSION: u32 = 20;
+const UI_VERSION: u32 = 21;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WeatherSnapshot {
@@ -436,11 +435,8 @@ impl KindleState {
         let date_sub = format!("{}年 · {}", now.year(), weekday);
         let date_key = format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day());
         let downloads = current_download_rows().await;
-        let poll_interval_secs = if downloads.is_empty() {
-            POLL_INTERVAL_SECS
-        } else {
-            DOWNLOAD_POLL_INTERVAL_SECS
-        };
+        // Keep the standard 15-minute cadence even while downloads are active so Kindle Wi-Fi/E-Ink stay low-power.
+        let poll_interval_secs = POLL_INTERVAL_SECS;
         let next_poll_secs =
             next_poll_secs_for(now.hour(), now.minute(), now.second(), poll_interval_secs);
         let date_note = self.current_date_note(now.year(), &date_key).await;
@@ -2490,12 +2486,23 @@ const KINDLE_HTML: &str = r#"<!DOCTYPE html>
     }
   }
 
+  function downloadDiffKey(list) {
+    var parts = [];
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i];
+      var isSpeed = r.speed && r.speed.indexOf('/s') !== -1;
+      var pctKey = r.size_text ? String(r.percent) : String(r.progress || '');
+      parts.push((r.title || '') + '|' + pctKey + '|' + (isSpeed ? 'dl' : (r.speed || '')));
+    }
+    return parts.join('\n');
+  }
+
   function renderDownloads(rows) {
     var block = byId('dl-block');
     var listEl = byId('dl-list');
     if (!block || !listEl) return;
     var list = rows || [];
-    var key = JSON.stringify(list);
+    var key = downloadDiffKey(list);
     if (key === dlKey) return;
     dlKey = key;
     if (!list.length) {
@@ -3281,17 +3288,12 @@ mod tests {
         assert_eq!(next_poll_secs_for(7, 59, 0, POLL_INTERVAL_SECS), 65);
     }
 
-    #[test]
-    fn active_downloads_tighten_poll_interval_still_respecting_quiet_hours() {
-        assert_eq!(
-            next_poll_secs_for(14, 30, 0, DOWNLOAD_POLL_INTERVAL_SECS),
-            DOWNLOAD_POLL_INTERVAL_SECS
-        );
-        // Even at 1-minute cadence the pre-quiet-hours boundary jumps to 08:00:05
-        assert_eq!(
-            next_poll_secs_for(23, 59, 30, DOWNLOAD_POLL_INTERVAL_SECS),
-            30 + 8 * 3600 + 5
-        );
+    #[tokio::test]
+    async fn downloads_keep_standard_15min_poll_interval() {
+        let state = Arc::new(KindleState::new(None));
+        let Json(api) = api_state(State(state)).await;
+        assert_eq!(api.poll_interval_secs, POLL_INTERVAL_SECS);
+        assert_eq!(POLL_INTERVAL_SECS, 15 * 60);
     }
 
     #[test]

@@ -12,7 +12,7 @@ pub const HELP: &str = "/cinema [status|refresh|recent [数量]|subs [子目录]
   /cinema status         查看 Jellyfin 服务状态、局域网入口与媒体数量\n\
   /cinema refresh        立即触发 Jellyfin 扫描并刷新媒体库\n\
   /cinema recent [数量]  查看最近入库的电影/剧集（默认 10 条，最多 20 条）\n\
-  /cinema subs [子目录]  用迅雷接口扫描并自动补齐缺失的中文字幕（如 /cinema subs 或 /cinema subs tv）";
+  /cinema subs [--force] [子目录]  用迅雷接口补齐并修复缺失/乱码/错版中文字幕（如 /cinema subs 或 /cinema subs --force movies）";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -292,12 +292,13 @@ pub async fn command_with_download_dir(
     }
     if matches!(sub, "subs" | "sub" | "subtitle" | "subtitles") {
         let rest = trimmed[sub.len()..].trim();
-        let target_sub = (!rest.is_empty()).then_some(rest);
+        let (force, target_sub) = crate::download::parse_subs_args(rest);
         let fallback_dir = std::env::var("MR_LI_DOWNLOAD_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::path::PathBuf::from("downloads"));
         let root = download_dir.unwrap_or(fallback_dir.as_path());
-        return crate::download::backfill_subtitles_for_dir(root, target_sub).await;
+        return crate::download::backfill_subtitles_for_dir(root, target_sub.as_deref(), force)
+            .await;
     }
     let Some(settings) = settings else {
         return Ok(

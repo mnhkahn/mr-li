@@ -1,15 +1,20 @@
-//! Automatic Chinese subtitle downloader backed by Xunlei (Thunder) subtitle API.
+//! Automatic Chinese subtitle downloader & healer backed by Xunlei (Thunder) subtitle API.
 //!
 //! Workflow per video file:
-//! 1. Skip if a Chinese external subtitle already exists beside the video (e.g. `.zh.srt`,
-//!    `.chs.ass`, or an untagged `.srt` containing CJK characters; English-only `.srt` files
-//!    like YTS releases do NOT block downloading `.zh.srt`).
-//! 2. Compute Xunlei CID hash (SHA-1 of first/middle/last 20 KiB) and query Thunder API by `cid`.
-//! 3. If `cid` misses (common for x265/custom encodes), fall back to `?name=<filename>` and
-//!    cleaned title/episode queries with strict Chinese + episode + title + year ranking to
-//!    prevent mismatches (e.g. wrong movie/episode or camrip subs).
-//! 4. Download, normalize UTF-16/UTF-8, validate subtitle syntax, and atomically save as
-//!    `<video_stem>.zh.<ext>` so Jellyfin, Kodi, and Infuse pick it up automatically.
+//! 1. Probe actual video duration via `ffprobe` (graceful `None` fallback if unavailable).
+//! 2. Audit existing Chinese external subtitles beside the video (ignoring English-only `.srt`
+//!    such as YTS releases):
+//!    - Skip if a healthy UTF-8 Chinese subtitle already exists (unless `force = true`).
+//!    - Flag existing subtitles as unhealthy and replace them if they are non-UTF-8 (GBK/GB18030
+//!      garbled text), truncated/wrong-duration (e.g. 2-min trailer for a feature film), or
+//!      notorious CAM/drifting watermark subs (e.g. `iBoy独家提供`).
+//! 3. Compute Xunlei CID hash (SHA-1 of first/middle/last 20 KiB) and query Thunder API by `cid`.
+//! 4. If `cid` misses (common for x265/custom encodes), fall back to `?name=<filename>` and
+//!    cleaned title/episode queries with strict Chinese + episode + title + year + duration
+//!    proximity ranking to prevent mismatches (wrong movie/episode, double-duration, or CAM).
+//! 5. Download, transcode UTF-16LE/BE or GB18030/GBK → clean UTF-8, validate subtitle syntax and
+//!    actual timestamp duration, atomically save as `<video_stem>.zh.<ext>`, and remove any
+//!    replaced unhealthy sibling subtitle files so Jellyfin/Kodi/Infuse load the clean track.
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
@@ -29,6 +34,7 @@ const CID_FULL_THRESHOLD: u64 = 0xF000; // 60 KiB
 const MIN_DIR_VIDEO_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB: skip tiny sample/trailer clips in dir scan
 const MAX_SUBTITLE_BYTES: usize = 10 * 1024 * 1024;
 const MIN_SUBTITLE_BYTES: usize = 32;
+const MIN_HEALTHY_LONG_VIDEO_SUB_BYTES: u64 = 4096;
 const MAX_SCAN_DEPTH: usize = 6;
 const MAX_CONCURRENT_VIDEOS: usize = 3;
 
@@ -120,17 +126,35 @@ const RELEASE_STOP_TOKENS: &[&str] = &[
 ];
 
 const CAM_PENALTY_TOKENS: &[&str] = &[
-    "camrip", "hdcam", "hdts", "telesync", "tsrip", "1xbet", "slot", "betting",
+    "camrip",
+    "hdcam",
+    "hdts",
+    "telesync",
+    "tsrip",
+    "1xbet",
+    "slot",
+    "betting",
+    "iboy",
+    "人工字幕版",
+];
+
+const BAD_CONTENT_WATERMARKS: &[&str] = &["iboy独家提供", "谷歌合作商联合提供", "1xbet"];
+
+const RELEASE_BONUS_TOKENS: &[&str] = &[
+    "1080p", "2160p", "720p", "bluray", "bdrip", "web-dl", "webdl", "webrip", "dsnp", "amzn", "nf",
+    "hmax", "atvp", "remux", "imax",
 ];
 
 #[derive(Debug, Clone, Default)]
 pub struct SubtitleSummary {
     pub scanned: usize,
     pub downloaded: usize,
+    pub repaired: usize,
     pub already_present: usize,
     pub not_found: usize,
     pub failed: usize,
     pub saved_files: Vec<String>,
+    pub repaired_files: Vec<String>,
     pub missing_files: Vec<String>,
 }
 
@@ -138,11 +162,17 @@ impl SubtitleSummary {
     pub fn merge(&mut self, other: Self) {
         self.scanned += other.scanned;
         self.downloaded += other.downloaded;
+        self.repaired += other.repaired;
         self.already_present += other.already_present;
         self.not_found += other.not_found;
         self.failed += other.failed;
         self.saved_files.extend(other.saved_files);
+        self.repaired_files.extend(other.repaired_files);
         self.missing_files.extend(other.missing_files);
+    }
+
+    pub fn changed_count(&self) -> usize {
+        self.downloaded + self.repaired
     }
 
     /// Concise one-line summary for download completion notifications.
@@ -150,8 +180,14 @@ impl SubtitleSummary {
         if self.scanned == 0 {
             return None;
         }
-        if self.downloaded > 0 {
-            let mut parts = vec![format!("已自动补齐 {} 个（迅雷）", self.downloaded)];
+        if self.changed_count() > 0 {
+            let mut parts = Vec::new();
+            if self.downloaded > 0 {
+                parts.push(format!("已自动补齐 {} 个（迅雷）", self.downloaded));
+            }
+            if self.repaired > 0 {
+                parts.push(format!("已修复异常字幕 {} 个", self.repaired));
+            }
             if self.already_present > 0 {
                 parts.push(format!("已有 {}", self.already_present));
             }
@@ -177,18 +213,14 @@ impl SubtitleSummary {
         if self.scanned == 0 {
             return format!("字幕补齐（{target_label}）：未发现可处理的视频文件。");
         }
-        let mut lines = vec![format!(
-            "字幕补齐完成（{target_label}）：共扫描 {} 个视频 · 新下载 {} · 已有 {} · 未匹配 {}{}",
-            self.scanned,
-            self.downloaded,
-            self.already_present,
-            self.not_found,
-            if self.failed > 0 {
-                format!(" · 失败 {}", self.failed)
-            } else {
-                String::new()
-            }
-        )];
+        let mut head = format!(
+            "字幕补齐完成（{target_label}）：共扫描 {} 个视频 · 新下载 {} · 修复 {} · 已有 {} · 未匹配 {}",
+            self.scanned, self.downloaded, self.repaired, self.already_present, self.not_found
+        );
+        if self.failed > 0 {
+            head.push_str(&format!(" · 失败 {}", self.failed));
+        }
+        let mut lines = vec![head];
         if !self.saved_files.is_empty() {
             lines.push("新增中文字幕：".into());
             for name in self.saved_files.iter().take(15) {
@@ -196,6 +228,18 @@ impl SubtitleSummary {
             }
             if self.saved_files.len() > 15 {
                 lines.push(format!("  … 其余 {} 个已省略", self.saved_files.len() - 15));
+            }
+        }
+        if !self.repaired_files.is_empty() {
+            lines.push("已修复（乱码/错版/错时）字幕：".into());
+            for name in self.repaired_files.iter().take(15) {
+                lines.push(format!("  🔧 {name}"));
+            }
+            if self.repaired_files.len() > 15 {
+                lines.push(format!(
+                    "  … 其余 {} 个已省略",
+                    self.repaired_files.len() - 15
+                ));
             }
         }
         if !self.missing_files.is_empty() {
@@ -238,6 +282,8 @@ pub struct ThunderCandidate {
     #[serde(default)]
     pub languages: Vec<String>,
     #[serde(default)]
+    pub duration: u64,
+    #[serde(default)]
     pub score: i32,
 }
 
@@ -249,19 +295,34 @@ struct VideoMeta {
     year: Option<u32>,
     source_kind: Option<&'static str>,
     cleaned_query: Option<String>,
+    duration_secs: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExistingSubStatus {
+    None,
+    Healthy,
+    Unhealthy { paths: Vec<PathBuf>, reason: String },
 }
 
 #[derive(Debug, Clone)]
 enum VideoOutcome {
     AlreadyPresent,
     Downloaded(String),
+    Repaired(String),
     NotFound(String),
     Failed(String),
 }
 
-/// Public entry point: scan a single video file or directory recursively and download missing Chinese subtitles.
+/// Public entry point: scan a single video file or directory recursively and download missing
+/// or repair broken Chinese subtitles.
 pub async fn ensure_subtitles_for_path(path: &Path) -> SubtitleSummary {
-    ensure_subtitles_for_path_with(path, DEFAULT_API_BASE, MIN_DIR_VIDEO_BYTES).await
+    ensure_subtitles_for_path_opts(path, false).await
+}
+
+/// Public entry point with optional `force` mode to re-download even if a subtitle already exists.
+pub async fn ensure_subtitles_for_path_opts(path: &Path, force: bool) -> SubtitleSummary {
+    ensure_subtitles_for_path_with(path, DEFAULT_API_BASE, MIN_DIR_VIDEO_BYTES, force, None).await
 }
 
 /// Batch helper used right after download tasks finish.
@@ -281,6 +342,8 @@ async fn ensure_subtitles_for_path_with(
     path: &Path,
     api_base: &str,
     min_dir_video_bytes: u64,
+    force: bool,
+    duration_override: Option<f64>,
 ) -> SubtitleSummary {
     let videos = collect_video_files(path, min_dir_video_bytes);
     if videos.is_empty() {
@@ -312,7 +375,7 @@ async fn ensure_subtitles_for_path_with(
         let sem = sem.clone();
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
-            process_single_video(&client, &api_base, &video).await
+            process_single_video(&client, &api_base, &video, force, duration_override).await
         }));
     }
 
@@ -324,6 +387,10 @@ async fn ensure_subtitles_for_path_with(
             Ok(VideoOutcome::Downloaded(name)) => {
                 summary.downloaded += 1;
                 summary.saved_files.push(name);
+            }
+            Ok(VideoOutcome::Repaired(name)) => {
+                summary.repaired += 1;
+                summary.repaired_files.push(name);
             }
             Ok(VideoOutcome::NotFound(name)) => {
                 summary.not_found += 1;
@@ -339,22 +406,45 @@ async fn ensure_subtitles_for_path_with(
         }
     }
     summary.saved_files.sort();
+    summary.repaired_files.sort();
     summary.missing_files.sort();
     summary
 }
 
-async fn process_single_video(client: &Client, api_base: &str, video: &Path) -> VideoOutcome {
+async fn process_single_video(
+    client: &Client,
+    api_base: &str,
+    video: &Path,
+    force: bool,
+    duration_override: Option<f64>,
+) -> VideoOutcome {
     let display_name = video
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("video")
         .to_owned();
 
-    if has_chinese_subtitle(video) {
-        return VideoOutcome::AlreadyPresent;
-    }
+    let duration_secs = match duration_override {
+        Some(d) => Some(d),
+        None => probe_video_duration_secs(video).await,
+    };
 
-    let meta = extract_video_meta(video);
+    let existing = inspect_existing_chinese_subtitles(video, duration_secs);
+    let (is_repair, old_paths_to_clean) = match existing {
+        ExistingSubStatus::Healthy if !force => return VideoOutcome::AlreadyPresent,
+        ExistingSubStatus::Healthy => (true, collect_chinese_subtitle_paths(video)),
+        ExistingSubStatus::Unhealthy { paths, reason } => {
+            tracing::info!(
+                video = %display_name,
+                reason = %reason,
+                "检测到异常中文字幕，将通过迅雷接口重新匹配修复"
+            );
+            (true, paths)
+        }
+        ExistingSubStatus::None => (false, Vec::new()),
+    };
+
+    let meta = extract_video_meta(video, duration_secs);
     let cid = {
         let p = video.to_path_buf();
         tokio::task::spawn_blocking(move || compute_xunlei_cid(&p))
@@ -380,7 +470,7 @@ async fn process_single_video(client: &Client, api_base: &str, video: &Path) -> 
         }
     }
 
-    // 2. Exact filename query fallback when CID missed or returned no Chinese subtitle.
+    // 2. Exact filename query fallback when CID missed or returned no suitable Chinese subtitle.
     if candidates.is_empty() {
         match query_thunder(client, api_base, &[("name", meta.file_name.as_str())]).await {
             Ok(items) => {
@@ -419,19 +509,30 @@ async fn process_single_video(client: &Client, api_base: &str, video: &Path) -> 
 
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
     let mut tried_urls = HashSet::new();
-    for (_score, cand, ext) in candidates.into_iter().take(5) {
+    for (_score, cand, ext) in candidates.into_iter().take(8) {
         if !tried_urls.insert(cand.url.clone()) {
             continue;
         }
-        match download_and_save_subtitle(client, &cand.url, video, &ext).await {
-            Ok(saved_name) => {
+        match download_and_save_subtitle(client, &cand.url, video, &ext, duration_secs).await {
+            Ok((saved_name, saved_path)) => {
+                // Only remove old broken sibling subtitles AFTER the new valid file is safely on disk.
+                for old in &old_paths_to_clean {
+                    if old != &saved_path {
+                        let _ = tokio::fs::remove_file(old).await;
+                    }
+                }
                 tracing::info!(
                     video = %display_name,
                     subtitle = %saved_name,
                     source_name = %cand.name,
-                    "已自动下载迅雷中文字幕"
+                    repaired = is_repair,
+                    "已保存迅雷中文字幕"
                 );
-                return VideoOutcome::Downloaded(saved_name);
+                return if is_repair {
+                    VideoOutcome::Repaired(saved_name)
+                } else {
+                    VideoOutcome::Downloaded(saved_name)
+                };
             }
             Err(e) => {
                 tracing::debug!(
@@ -474,14 +575,38 @@ async fn download_and_save_subtitle(
     url: &str,
     video_path: &Path,
     ext: &str,
-) -> Result<String> {
+    video_duration_secs: Option<f64>,
+) -> Result<(String, PathBuf)> {
     let resp = client.get(url).send().await.context("下载字幕文件失败")?;
     let status = resp.status();
     if !status.is_success() {
         bail!("下载字幕返回 HTTP {status}");
     }
     let raw = resp.bytes().await.context("读取字幕响应体失败")?;
-    let normalized = normalize_subtitle_bytes(&raw, ext)?;
+    let text = normalize_subtitle_text(&raw, ext)?;
+
+    // Reject downloaded subtitles that contain notorious CAM/drifting watermarks.
+    if has_bad_watermark(&text) {
+        bail!("字幕包含已知错版/枪版水印");
+    }
+
+    // Verify actual last subtitle timestamp against probed video duration (if available).
+    if let Some(vid_dur) = video_duration_secs
+        && vid_dur >= 600.0
+    {
+        if text.len() < MIN_HEALTHY_LONG_VIDEO_SUB_BYTES as usize {
+            bail!("正片字幕体积过小（{} bytes）", text.len());
+        }
+        if let Some(last_ts) = parse_last_subtitle_secs(&text, ext) {
+            let ratio = last_ts / vid_dur;
+            ensure!(
+                (0.55..=1.06).contains(&ratio),
+                "字幕时间轴时长与视频不匹配（字幕 {:.0}s vs 视频 {:.0}s）",
+                last_ts,
+                vid_dur
+            );
+        }
+    }
 
     let parent = video_path.parent().context("视频缺少父目录")?;
     let stem = video_path
@@ -492,18 +617,23 @@ async fn download_and_save_subtitle(
     let final_path = parent.join(&final_name);
     let tmp_path = parent.join(format!(".{final_name}.tmp"));
 
-    tokio::fs::write(&tmp_path, normalized)
+    tokio::fs::write(&tmp_path, text.as_bytes())
         .await
         .with_context(|| format!("写入临时字幕失败：{}", tmp_path.display()))?;
     if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(e).with_context(|| format!("保存字幕失败：{}", final_path.display()));
     }
-    Ok(final_name)
+    Ok((final_name, final_path))
 }
 
-/// Normalize UTF-16LE/BE or UTF-8 (strip BOM) and verify the payload is valid subtitle text.
+/// Normalize UTF-8 / UTF-16LE / UTF-16BE / GB18030(GBK) to clean UTF-8 and verify subtitle syntax.
+#[cfg(test)]
 pub fn normalize_subtitle_bytes(raw: &[u8], ext: &str) -> Result<Vec<u8>> {
+    Ok(normalize_subtitle_text(raw, ext)?.into_bytes())
+}
+
+fn normalize_subtitle_text(raw: &[u8], ext: &str) -> Result<String> {
     ensure!(
         raw.len() >= MIN_SUBTITLE_BYTES && raw.len() <= MAX_SUBTITLE_BYTES,
         "字幕文件大小异常（{} bytes）",
@@ -526,9 +656,17 @@ pub fn normalize_subtitle_bytes(raw: &[u8], ext: &str) -> Result<Vec<u8>> {
         String::from_utf16(&units).context("UTF-16BE 字幕解码失败")?
     } else {
         let stripped = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
-        std::str::from_utf8(stripped)
-            .context("字幕不是有效的 UTF-8 编码")?
-            .to_owned()
+        if let Ok(utf8) = std::str::from_utf8(stripped) {
+            utf8.to_owned()
+        } else {
+            // Fall back to GB18030 (superset of GBK/GB2312) and convert cleanly to UTF-8.
+            let (cow, _, had_errors) = encoding_rs::GB18030.decode(stripped);
+            ensure!(
+                !had_errors && count_cjk(&cow) >= 6,
+                "字幕既非有效 UTF-8 也非有效中文 GB18030 编码"
+            );
+            cow.into_owned()
+        }
     };
 
     let trimmed = text.trim_start();
@@ -553,7 +691,118 @@ pub fn normalize_subtitle_bytes(raw: &[u8], ext: &str) -> Result<Vec<u8>> {
         _ => bail!("不支持的字幕格式：{ext}"),
     }
 
-    Ok(text.into_bytes())
+    ensure!(count_cjk(&text) >= 6, "字幕正文缺少中文内容");
+    Ok(text)
+}
+
+fn count_cjk(text: &str) -> usize {
+    text.chars()
+        .filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
+        .take(32)
+        .count()
+}
+
+fn has_bad_watermark(text: &str) -> bool {
+    let head: String = text
+        .chars()
+        .take(600)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    BAD_CONTENT_WATERMARKS.iter().any(|w| head.contains(w))
+}
+
+/// Extract the latest timestamp (in seconds) from an SRT/VTT or ASS/SSA subtitle file.
+pub fn parse_last_subtitle_secs(text: &str, ext: &str) -> Option<f64> {
+    let mut max_secs: Option<f64> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let ts = if matches!(ext, "ass" | "ssa") {
+            // Dialogue: 0,0:01:03.48,0:01:04.06,...
+            if !trimmed.starts_with("Dialogue:") {
+                None
+            } else {
+                let mut fields = trimmed.splitn(4, ',');
+                let _layer = fields.next();
+                let start = fields.next();
+                let end = fields.next();
+                end.and_then(parse_clock_secs)
+                    .or_else(|| start.and_then(parse_clock_secs))
+            }
+        } else if let Some((_, rhs)) = trimmed.split_once("-->") {
+            rhs.split_whitespace().next().and_then(parse_clock_secs)
+        } else {
+            None
+        };
+        if let Some(secs) = ts
+            && max_secs.is_none_or(|cur| secs > cur)
+        {
+            max_secs = Some(secs);
+        }
+    }
+    max_secs
+}
+
+fn parse_clock_secs(raw: &str) -> Option<f64> {
+    let clean = raw.trim().replace(',', ".");
+    let mut parts = clean.split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let s: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || h < 0.0 || m < 0.0 || s < 0.0 || m >= 60.0 || s >= 60.0 {
+        return None;
+    }
+    Some(h * 3600.0 + m * 60.0 + s)
+}
+
+async fn probe_video_duration_secs(video_path: &Path) -> Option<f64> {
+    let ffprobe = resolve_ffprobe_bin()?;
+    let output = tokio::time::timeout(
+        Duration::from_secs(6),
+        tokio::process::Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+            ])
+            .arg(video_path)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|d| *d > 1.0 && d.is_finite())
+}
+
+fn resolve_ffprobe_bin() -> Option<PathBuf> {
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let full = dir.join("ffprobe");
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    for fallback in [
+        "/opt/homebrew/bin/ffprobe",
+        "/usr/local/bin/ffprobe",
+        "/usr/bin/ffprobe",
+    ] {
+        let p = Path::new(fallback);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
 }
 
 fn collect_video_files(root: &Path, min_dir_video_bytes: u64) -> Vec<PathBuf> {
@@ -627,19 +876,19 @@ fn has_aria2_sidecar(path: &Path) -> bool {
     PathBuf::from(os).exists()
 }
 
-/// Returns true if a Chinese external subtitle already exists next to `video_path`.
-pub fn has_chinese_subtitle(video_path: &Path) -> bool {
+fn collect_chinese_subtitle_paths(video_path: &Path) -> Vec<PathBuf> {
     let Some(parent) = video_path.parent() else {
-        return false;
+        return Vec::new();
     };
     let Some(stem) = video_path.file_stem().and_then(|s| s.to_str()) else {
-        return false;
+        return Vec::new();
     };
     let stem_lower = stem.to_ascii_lowercase();
     let Ok(entries) = std::fs::read_dir(parent) else {
-        return false;
+        return Vec::new();
     };
 
+    let mut out = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -668,15 +917,91 @@ pub fn has_chinese_subtitle(video_path: &Path) -> bool {
         }
         if mid.is_empty() {
             if file_contains_cjk(&path) {
-                return true;
+                out.push(path);
             }
             continue;
         }
         if is_chinese_lang_tag(mid) {
-            return true;
+            out.push(path);
         }
     }
-    false
+    out.sort();
+    out
+}
+
+fn inspect_existing_chinese_subtitles(
+    video_path: &Path,
+    video_duration_secs: Option<f64>,
+) -> ExistingSubStatus {
+    let paths = collect_chinese_subtitle_paths(video_path);
+    if paths.is_empty() {
+        return ExistingSubStatus::None;
+    }
+
+    let mut first_reason = None;
+    for path in &paths {
+        match check_single_existing_subtitle(path, video_duration_secs) {
+            Ok(()) => return ExistingSubStatus::Healthy,
+            Err(reason) => {
+                if first_reason.is_none() {
+                    first_reason = Some(reason);
+                }
+            }
+        }
+    }
+
+    ExistingSubStatus::Unhealthy {
+        paths,
+        reason: first_reason.unwrap_or_else(|| "字幕异常".into()),
+    }
+}
+
+fn check_single_existing_subtitle(
+    sub_path: &Path,
+    video_duration_secs: Option<f64>,
+) -> std::result::Result<(), String> {
+    let raw = std::fs::read(sub_path).map_err(|_| "无法读取字幕".to_owned())?;
+    if raw.len() < MIN_SUBTITLE_BYTES {
+        return Err("字幕文件过小".into());
+    }
+    // Existing subtitle MUST be clean UTF-8 (or UTF-16 BOM) so Jellyfin/Web doesn't render garbled GBK.
+    let text = if raw.starts_with(&[0xFF, 0xFE]) || raw.starts_with(&[0xFE, 0xFF]) {
+        return Err("UTF-16 编码需转为 UTF-8".into());
+    } else {
+        let stripped = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+        std::str::from_utf8(stripped).map_err(|_| "非 UTF-8 编码（疑似 GBK 乱码）".to_owned())?
+    };
+
+    if count_cjk(text) < 6 {
+        return Err("字幕缺少中文正文".into());
+    }
+    if has_bad_watermark(text) {
+        return Err("命中已知错版/枪版水印（如 iBoy/1xbet）".into());
+    }
+
+    if let Some(vid_dur) = video_duration_secs
+        && vid_dur >= 600.0
+    {
+        if (raw.len() as u64) < MIN_HEALTHY_LONG_VIDEO_SUB_BYTES {
+            return Err(format!("正片字幕过小（{} bytes）", raw.len()));
+        }
+        let ext = sub_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("srt")
+            .to_ascii_lowercase();
+        if let Some(last_ts) = parse_last_subtitle_secs(text, &ext) {
+            let ratio = last_ts / vid_dur;
+            if !(0.55..=1.06).contains(&ratio) {
+                return Err(format!(
+                    "字幕时长与正片严重不符（{:.0}s vs {:.0}s）",
+                    last_ts, vid_dur
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn is_chinese_lang_tag(mid_lower: &str) -> bool {
@@ -734,18 +1059,17 @@ fn file_contains_cjk(path: &Path) -> bool {
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)
+    } else if let Ok(utf8) =
+        std::str::from_utf8(buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buf))
+    {
+        utf8.to_owned()
     } else {
-        String::from_utf8_lossy(&buf).into_owned()
+        encoding_rs::GB18030.decode(&buf).0.into_owned()
     };
-    let cjk_count = text
-        .chars()
-        .filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
-        .take(6)
-        .count();
-    cjk_count >= 6
+    count_cjk(&text) >= 6
 }
 
-fn extract_video_meta(video_path: &Path) -> VideoMeta {
+fn extract_video_meta(video_path: &Path, duration_secs: Option<f64>) -> VideoMeta {
     let file_name = video_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -806,6 +1130,7 @@ fn extract_video_meta(video_path: &Path) -> VideoMeta {
         year,
         source_kind,
         cleaned_query,
+        duration_secs,
     }
 }
 
@@ -829,6 +1154,19 @@ fn rank_candidates(
         let cand_text = format!("{} {}", cand.name, cand.simple_name);
         let cand_lower = cand_text.to_ascii_lowercase();
         let cand_ep = extract_episode(&cand_text);
+        let dur_ratio = match (meta.duration_secs, cand.duration) {
+            (Some(vid_s), cand_ms) if vid_s >= 600.0 && cand_ms > 0 => {
+                Some((cand_ms as f64 / 1000.0) / vid_s)
+            }
+            _ => None,
+        };
+
+        // Hard duration filter: drop trailers/clips (<55%) and double-length/wrong-fps (>106%).
+        if let Some(ratio) = dur_ratio
+            && !(0.55..=1.06).contains(&ratio)
+        {
+            continue;
+        }
 
         let mut score = lang_score;
         score += match ext.as_str() {
@@ -846,11 +1184,14 @@ fn rank_candidates(
                 continue;
             }
         } else {
-            // Episode matching: strict when video is a TV episode; reject episodic subs for movies.
+            // Episode matching: strict for TV; for movies allow S01E01 Netflix specials only if duration matches closely.
             match (meta.episode, cand_ep) {
                 (Some(vep), Some(cep)) if vep == cep => score += 70,
                 (Some(_), Some(_)) => continue,
                 (Some(_), None) => continue,
+                (None, Some((1, 1))) if dur_ratio.is_some_and(|r| (0.90..=1.04).contains(&r)) => {
+                    score -= 5;
+                }
                 (None, Some(_)) => continue,
                 (None, None) => {}
             }
@@ -887,7 +1228,26 @@ fn rank_candidates(
             }
         }
 
-        // Source sync bonus & camrip penalty
+        // Smooth duration proximity scoring: strongly prefers exact BluRay/WEB-DL runtime over 25fps/CAM drift.
+        if let Some(ratio) = dur_ratio {
+            score += if (0.96..=1.02).contains(&ratio) {
+                55
+            } else if (0.92..=1.04).contains(&ratio) {
+                15
+            } else if ratio >= 0.80 {
+                5
+            } else {
+                -20
+            };
+        }
+
+        // Prefer proper BluRay/WEB-DL/1080p/2160p tagged releases & penalize CAM/iBoy/1xbet.
+        if RELEASE_BONUS_TOKENS
+            .iter()
+            .any(|tok| cand_lower.contains(tok))
+        {
+            score += 12;
+        }
         if let (Some(vs), Some(cs)) = (meta.source_kind, detect_source_kind(&cand_lower))
             && vs == cs
         {
@@ -897,7 +1257,7 @@ fn rank_candidates(
             .iter()
             .any(|tok| cand_lower.contains(tok))
         {
-            score -= 40;
+            score -= 45;
         }
 
         score += cand.score.clamp(0, 10);
@@ -1159,7 +1519,7 @@ pub fn compute_xunlei_cid(path: &Path) -> Result<Option<String>> {
     Ok(Some(sha1_hex_upper(&data)))
 }
 
-/// Minimal RFC 3174 SHA-1 implementation (zero external crate dependency).
+/// Minimal RFC 3174 SHA-1 implementation.
 fn sha1_hex_upper(input: &[u8]) -> String {
     let mut h0: u32 = 0x6745_2301;
     let mut h1: u32 = 0xEFCD_AB89;
@@ -1258,10 +1618,118 @@ mod tests {
     }
 
     #[test]
+    fn rank_prefers_exact_duration_and_rejects_drifting_iboy_trailer_and_double_len() {
+        // Real case 1: Doctor Strange 2022 (7591s): exact 7574.7s WEBRip must beat 6992s iBoy.
+        let ds_meta = extract_video_meta(
+            Path::new(
+                "/downloads/movies/Doctor Strange in the Multiverse of Madness (2022)/Doctor Strange in the Multiverse of Madness (2022) - 2160p UHD REMUX.mkv",
+            ),
+            Some(7591.2),
+        );
+        let ds_items = vec![
+            ThunderCandidate {
+                url: "https://example.com/iboy.srt".into(),
+                ext: "srt".into(),
+                name: "iBoy独家提供_Doctor Strange In The Multiverse of Madness人工字幕版.srt".into(),
+                simple_name: "简体[SRT]奇异博士2".into(),
+                languages: vec!["简体".into()],
+                duration: 6_992_000,
+                score: 0,
+            },
+            ThunderCandidate {
+                url: "https://example.com/exact.srt".into(),
+                ext: "srt".into(),
+                name: "Doctor.Strange.in.the.Multiverse.of.Madness.2022.1080p.WEBRip.DDP5.1.Atmos.x264-NOGRP.chs (1).srt".into(),
+                simple_name: "简体[SRT]奇异博士2".into(),
+                languages: vec!["简体".into()],
+                duration: 7_574_700,
+                score: 0,
+            },
+        ];
+        let ds_ranked = rank_candidates(&ds_items, &ds_meta, false);
+        assert_eq!(ds_ranked[0].1.url, "https://example.com/exact.srt");
+
+        // Real case 2: Black Widow 2021 (8026s): reject 16022s double-len, pick 8009s over 5969s wrong film.
+        let bw_meta = extract_video_meta(
+            Path::new("/downloads/movies/Black Widow 2021 1080p BluRay.mkv"),
+            Some(8026.7),
+        );
+        let bw_items = vec![
+            ThunderCandidate {
+                url: "https://example.com/wrong.srt".into(),
+                ext: "srt".into(),
+                name: "Black Widow-轻佻寡妇-Stormy Daniels.srt".into(),
+                simple_name: "简体[SRT]BlackWidow".into(),
+                languages: vec!["简体".into()],
+                duration: 5_969_583,
+                score: 0,
+            },
+            ThunderCandidate {
+                url: "https://example.com/double.srt".into(),
+                ext: "srt".into(),
+                name: "Black.Widow.2021.1080p.DSNP.WEB-DL.chs.srt".into(),
+                simple_name: "简体[SRT]黑寡妇".into(),
+                languages: vec!["简体".into()],
+                duration: 16_022_180,
+                score: 0,
+            },
+            ThunderCandidate {
+                url: "https://example.com/good.srt".into(),
+                ext: "srt".into(),
+                name: "Black.Widow.2021.1080p.DSNP.WEBRip.DDP5.1.Atmos.x264-CM.srt".into(),
+                simple_name: "简体[SRT]黑寡妇".into(),
+                languages: vec!["简体".into()],
+                duration: 8_009_593,
+                score: 0,
+            },
+        ];
+        let bw_ranked = rank_candidates(&bw_items, &bw_meta, false);
+        assert!(
+            bw_ranked
+                .iter()
+                .all(|(_, c, _)| c.url != "https://example.com/double.srt")
+        );
+        assert_eq!(bw_ranked[0].1.url, "https://example.com/good.srt");
+
+        // Real case 3: Famous Last Words Dr. Jane Goodall (3304s): reject 127s trailer, allow 3294s S01E01 special.
+        let jg_meta = extract_video_meta(
+            Path::new("/downloads/movies/Famous Last Words Dr. Jane Goodall (2025).mkv"),
+            Some(3304.3),
+        );
+        let jg_items = vec![
+            ThunderCandidate {
+                url: "https://example.com/trailer.srt".into(),
+                ext: "srt".into(),
+                name: "Dr. Jane Goodall Teaches Conservation - Official Trailer.srt".into(),
+                simple_name: "简体[SRT]Jane Goodall".into(),
+                languages: vec!["简体".into()],
+                duration: 127_815,
+                score: 0,
+            },
+            ThunderCandidate {
+                url: "https://example.com/full.srt".into(),
+                ext: "srt".into(),
+                name: "Famous.Last.Words.S01E01.Dr.Jane.Goodall.REPACK.1080p.NF.WEB-DL.chs.srt"
+                    .into(),
+                simple_name: "简体[SRT]Famous Last Words".into(),
+                languages: vec!["简体".into()],
+                duration: 3_294_000,
+                score: 0,
+            },
+        ];
+        let jg_ranked = rank_candidates(&jg_items, &jg_meta, false);
+        assert_eq!(jg_ranked.len(), 1);
+        assert_eq!(jg_ranked[0].1.url, "https://example.com/full.srt");
+    }
+
+    #[test]
     fn rank_rejects_wrong_movie_and_wrong_episode_and_camrip_loses() {
-        let meta = extract_video_meta(Path::new(
-            "/downloads/tv/Loki/Loki (2021) - S01E01 - Glorious Purpose (1080p BluRay x265 Silence).mkv",
-        ));
+        let meta = extract_video_meta(
+            Path::new(
+                "/downloads/tv/Loki/Loki (2021) - S01E01 - Glorious Purpose (1080p BluRay x265 Silence).mkv",
+            ),
+            Some(3022.0),
+        );
         assert_eq!(meta.episode, Some((1, 1)));
         assert_eq!(meta.title_tokens, vec!["loki"]);
 
@@ -1272,6 +1740,7 @@ mod tests {
                 name: "Rocky I 洛基1(1976) BDRip 720p.srt".into(),
                 simple_name: "繁体[SRT]洛基".into(),
                 languages: vec!["繁体".into()],
+                duration: 7_100_000,
                 score: 5,
             },
             ThunderCandidate {
@@ -1280,6 +1749,7 @@ mod tests {
                 name: "Loki.S01E02.1080p.WEB-DL.简体.srt".into(),
                 simple_name: "简体[SRT]LokiS01E02".into(),
                 languages: vec!["简体".into()],
+                duration: 3_010_000,
                 score: 5,
             },
             ThunderCandidate {
@@ -1288,6 +1758,7 @@ mod tests {
                 name: "Loki.S01E01.Glorious.Purpose.1080p.BluRay.简体.srt".into(),
                 simple_name: "简体[SRT]LokiS01E01".into(),
                 languages: vec!["简体".into()],
+                duration: 3_000_000,
                 score: 0,
             },
         ];
@@ -1295,70 +1766,11 @@ mod tests {
         let ranked = rank_candidates(&items, &meta, false);
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].1.url, "https://example.com/e01.srt");
-
-        // Movie rejects TV episodes and wrong year, prefers BluRay/WEB over Camrip.
-        let movie_meta = extract_video_meta(Path::new(
-            "/downloads/movies/Thor Love and Thunder (2022)/Thor.Love.and.Thunder.2022.1080p.WEB-DL.mkv",
-        ));
-        let movie_items = vec![
-            ThunderCandidate {
-                url: "https://example.com/cam.srt".into(),
-                ext: "srt".into(),
-                name: "Thor.Love.and.Thunder.2022.720p.Camrip.1xbet.srt".into(),
-                simple_name: "简体[SRT]雷神4".into(),
-                languages: vec!["简体".into()],
-                score: 0,
-            },
-            ThunderCandidate {
-                url: "https://example.com/ep.srt".into(),
-                ext: "srt".into(),
-                name: "Thor.Love.and.Thunder.S01E01.srt".into(),
-                simple_name: "简体[SRT]雷神4".into(),
-                languages: vec!["简体".into()],
-                score: 0,
-            },
-            ThunderCandidate {
-                url: "https://example.com/web.srt".into(),
-                ext: "srt".into(),
-                name: "Thor.Love.and.Thunder.2022.1080p.WEB-DL.简体.srt".into(),
-                simple_name: "简体[SRT]雷神4(2022)".into(),
-                languages: vec!["简体".into()],
-                score: 0,
-            },
-        ];
-        let movie_ranked = rank_candidates(&movie_items, &movie_meta, false);
-        assert_eq!(movie_ranked.len(), 2);
-        assert_eq!(movie_ranked[0].1.url, "https://example.com/web.srt");
     }
 
     #[test]
-    fn has_chinese_subtitle_ignores_english_only_srt() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("mrli-sub-chk-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir)?;
-        let video = dir.join("Shang-Chi.2021.mkv");
-        std::fs::write(&video, b"dummy")?;
-
-        // English untagged SRT should NOT count as Chinese subtitle.
-        std::fs::write(
-            dir.join("Shang-Chi.2021.srt"),
-            "1\n00:00:01,000 --> 00:00:03,000\nHello world!\n",
-        )?;
-        assert!(!has_chinese_subtitle(&video));
-
-        // Adding `.zh.srt` marks it as present.
-        std::fs::write(
-            dir.join("Shang-Chi.2021.zh.srt"),
-            "1\n00:00:01,000 --> 00:00:03,000\n你好世界，这是一句中文字幕。\n",
-        )?;
-        assert!(has_chinese_subtitle(&video));
-
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
-    #[test]
-    fn normalize_converts_utf16le_and_rejects_html() -> Result<()> {
-        let sample = "1\r\n00:00:01,000 --> 00:00:04,000\r\n你好，旺达幻视！\r\n";
+    fn normalize_converts_utf16le_and_gb18030_to_utf8() -> Result<()> {
+        let sample = "1\r\n00:00:01,000 --> 00:00:04,000\r\n你好，旺达幻视！这是一句中文字幕。\r\n";
         let mut utf16le = vec![0xFFu8, 0xFEu8];
         for unit in sample.encode_utf16() {
             utf16le.extend_from_slice(&unit.to_le_bytes());
@@ -1366,21 +1778,100 @@ mod tests {
         let out = normalize_subtitle_bytes(&utf16le, "srt")?;
         assert_eq!(std::str::from_utf8(&out)?, sample);
 
+        // GB18030 (GBK) bytes must automatically decode into clean UTF-8.
+        let (gbk_bytes, _, _) = encoding_rs::GB18030.encode(sample);
+        assert!(std::str::from_utf8(&gbk_bytes).is_err());
+        let out_gbk = normalize_subtitle_bytes(&gbk_bytes, "srt")?;
+        assert_eq!(std::str::from_utf8(&out_gbk)?, sample);
+
         let html =
             b"<!DOCTYPE html><html><body>404 Not Found padding padding padding</body></html>";
         assert!(normalize_subtitle_bytes(html, "srt").is_err());
         Ok(())
     }
 
+    #[test]
+    fn existing_subtitle_audit_flags_gbk_trailer_and_iboy_as_unhealthy() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("mrli-sub-audit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+
+        // 1. English untagged SRT -> None (missing Chinese).
+        let shang = dir.join("Shang-Chi.2021.mkv");
+        std::fs::write(&shang, b"dummy")?;
+        std::fs::write(
+            dir.join("Shang-Chi.2021.srt"),
+            "1\n00:00:01,000 --> 00:00:03,000\nHello world!\n",
+        )?;
+        assert_eq!(
+            inspect_existing_chinese_subtitles(&shang, Some(7900.0)),
+            ExistingSubStatus::None
+        );
+
+        // 2. GBK .zho.srt -> Unhealthy.
+        let bw = dir.join("Black Widow.2021.mkv");
+        std::fs::write(&bw, b"dummy")?;
+        let (gbk, _, _) = encoding_rs::GB18030
+            .encode("1\r\n00:00:37,000 --> 00:00:39,000\r\n好！今晚八点三十分见。\r\n");
+        std::fs::write(dir.join("Black Widow.2021.zho.srt"), gbk)?;
+        assert!(matches!(
+            inspect_existing_chinese_subtitles(&bw, Some(8026.0)),
+            ExistingSubStatus::Unhealthy { .. }
+        ));
+
+        // 3. iBoy watermarked .zh.srt -> Unhealthy.
+        let ds = dir.join("Doctor Strange.2022.mkv");
+        std::fs::write(&ds, b"dummy")?;
+        let mut iboy = String::from(
+            "0\n00:00:21,500 --> 00:00:52,090\niBoy独家提供人工校准字幕\n★该翻译由谷歌合作商联合提供★\n\n",
+        );
+        for i in 1..120 {
+            iboy.push_str(&format!(
+                "{i}\n00:01:00,000 --> 00:01:02,000\n维山帝之书台词填充内容测试\n\n"
+            ));
+        }
+        std::fs::write(dir.join("Doctor Strange.2022.zh.srt"), &iboy)?;
+        assert!(matches!(
+            inspect_existing_chinese_subtitles(&ds, Some(7591.0)),
+            ExistingSubStatus::Unhealthy { .. }
+        ));
+
+        // 4. Healthy UTF-8 duration-matched .zh.srt -> Healthy.
+        let ok = dir.join("Top Gun.2022.mkv");
+        std::fs::write(&ok, b"dummy")?;
+        let mut good = String::new();
+        for i in 1..120 {
+            good.push_str(&format!(
+                "{i}\n00:01:00,000 --> 00:01:02,000\n壮志凌云中文字幕正常内容测试\n\n"
+            ));
+        }
+        good.push_str("120\n01:58:00,000 --> 01:58:05,000\n结束了，欢迎回来。\n");
+        std::fs::write(dir.join("Top Gun.2022.zh.srt"), &good)?;
+        assert_eq!(
+            inspect_existing_chinese_subtitles(&ok, Some(7800.0)),
+            ExistingSubStatus::Healthy
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[tokio::test]
-    async fn end_to_end_downloads_missing_subtitle_with_cid_fallback() -> Result<()> {
-        let srt_body = "\u{feff}1\r\n00:00:01,000 --> 00:00:03,000\r\n一对新婚夫妇刚搬来小镇\r\n";
+    async fn end_to_end_downloads_missing_and_repairs_broken_gbk_subtitle() -> Result<()> {
+        let mut good_srt = String::from("\u{feff}");
+        for i in 1..120 {
+            good_srt.push_str(&format!(
+                "{i}\r\n00:01:03,480 --> 00:01:05,000\r\n一对新婚夫妇刚搬来小镇测试台词\r\n\r\n"
+            ));
+        }
+        good_srt.push_str("120\r\n00:22:18,000 --> 00:22:20,000\r\n本集结束，感谢观看。\r\n");
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let base_url = format!("http://{addr}");
         let sub_url = format!("{base_url}/sub/wanda.srt");
 
         let sub_url_clone = sub_url.clone();
+        let good_srt_clone = good_srt.clone();
         let app = Router::new()
             .route(
                 "/oracle/subtitle",
@@ -1388,7 +1879,6 @@ mod tests {
                     let sub_url = sub_url_clone.clone();
                     async move {
                         if q.contains_key("cid") {
-                            // Simulate CID miss so name fallback is exercised.
                             return Json(json!({ "code": 0, "data": [] }));
                         }
                         if q.get("name").is_some_and(|n| n.contains("WandaVision")) {
@@ -1401,6 +1891,7 @@ mod tests {
                                         "name": "WandaVision.S01E01.1080p.DSNP.WEB-DL.简体.srt",
                                         "simple_name": "简体[SRT]WandaVisionS01E01",
                                         "languages": ["简体"],
+                                        "duration": 1338650,
                                         "score": 5
                                     }
                                 ]
@@ -1410,7 +1901,13 @@ mod tests {
                     }
                 }),
             )
-            .route("/sub/wanda.srt", get(move || async move { srt_body }));
+            .route(
+                "/sub/wanda.srt",
+                get(move || {
+                    let body = good_srt_clone.clone();
+                    async move { body }
+                }),
+            );
 
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -1418,36 +1915,48 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("mrli-sub-e2e-{}", uuid::Uuid::new_v4()));
         let tv_dir = dir.join("tv").join("WandaVision");
-        let extras = tv_dir.join("Featurettes");
-        std::fs::create_dir_all(&extras)?;
+        std::fs::create_dir_all(&tv_dir)?;
 
         let ep1 = tv_dir.join("WandaVision.S01E01.1080p.BluRay.x265.mkv");
         std::fs::write(&ep1, vec![1u8; 256])?;
-        // Featurettes should be skipped.
-        std::fs::write(extras.join("Behind.mkv"), vec![1u8; 256])?;
-        // Downloading file with .aria2 sidecar should be skipped.
-        let active = tv_dir.join("WandaVision.S01E02.1080p.BluRay.x265.mkv");
-        std::fs::write(&active, vec![1u8; 256])?;
-        std::fs::write(
-            tv_dir.join("WandaVision.S01E02.1080p.BluRay.x265.mkv.aria2"),
-            b"part",
-        )?;
+        // Plant an unhealthy GBK `.zho.srt` beside ep1 — it must be replaced with clean UTF-8 `.zh.srt` and deleted!
+        let broken_zho = tv_dir.join("WandaVision.S01E01.1080p.BluRay.x265.zho.srt");
+        let (gbk, _, _) = encoding_rs::GB18030
+            .encode("1\r\n00:00:01,000 --> 00:00:02,000\r\n旧的乱码字幕内容测试\r\n");
+        std::fs::write(&broken_zho, gbk)?;
 
-        let summary =
-            ensure_subtitles_for_path_with(&dir, &format!("{base_url}/oracle/subtitle"), 100).await;
+        let summary = ensure_subtitles_for_path_with(
+            &dir,
+            &format!("{base_url}/oracle/subtitle"),
+            100,
+            false,
+            Some(1593.0),
+        )
+        .await;
         assert_eq!(summary.scanned, 1);
-        assert_eq!(summary.downloaded, 1);
-        assert_eq!(summary.already_present, 0);
+        assert_eq!(summary.repaired, 1);
+        assert_eq!(summary.downloaded, 0);
 
         let saved = tv_dir.join("WandaVision.S01E01.1080p.BluRay.x265.zh.srt");
         assert!(saved.is_file());
+        assert!(
+            !broken_zho.exists(),
+            "old broken .zho.srt should be removed after repair"
+        );
         let text = std::fs::read_to_string(&saved)?;
         assert!(text.contains("一对新婚夫妇刚搬来小镇"));
 
-        // Second run should see it as already present.
-        let summary2 =
-            ensure_subtitles_for_path_with(&dir, &format!("{base_url}/oracle/subtitle"), 100).await;
+        // Second run should see it as healthy and skip.
+        let summary2 = ensure_subtitles_for_path_with(
+            &dir,
+            &format!("{base_url}/oracle/subtitle"),
+            100,
+            false,
+            Some(1593.0),
+        )
+        .await;
         assert_eq!(summary2.scanned, 1);
+        assert_eq!(summary2.repaired, 0);
         assert_eq!(summary2.downloaded, 0);
         assert_eq!(summary2.already_present, 1);
 

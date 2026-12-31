@@ -1203,6 +1203,7 @@ dependencies = [
  "chrono",
  "cli-hub-core",
  "dotenvy",
+ "encoding_rs",
  "fontdue",
  "fs2",
  "futures-util",

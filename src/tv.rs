@@ -5,10 +5,12 @@
 //! single compact JSON payload so 2GB-RAM projectors stay instant and ad-free.
 //!
 //! Family-safety guarantee:
-//! - Strictly filters Jellyfin items by rating (`MR_LI_TV_MAX_RATING`, default `PG-13`).
-//! - Blocks R / NC-17 / TV-MA / 15+ / 16+ / 18+ / III / IIB / adult genres & tags unconditionally.
-//! - Fail-closed on missing/unknown ratings by default (`MR_LI_TV_ALLOW_UNRATED=false`) so
-//!   unscraped mature titles never leak onto the living-room projector home screen.
+//! - Filters Jellyfin items by rating (`MR_LI_TV_MAX_RATING`, default `PG-13`, covering `TV-14`).
+//! - Blocks R / NC-17 / TV-MA / 15+ / 16+ / 18+ / III / IIB / explicit Unrated / adult & horror
+//!   genres & tags unconditionally.
+//! - Items with empty/missing rating metadata (common for Chinese shows/movies) are allowed by
+//!   default (`MR_LI_TV_ALLOW_UNRATED=true`) unless blocked by genre/tag; set to `false` for strict
+//!   metadata-only allowlist mode.
 //! - Never exposes in-flight downloads; only already-ingested playable library items.
 
 use crate::{home_assistant, jellyfin, kindle};
@@ -31,6 +33,8 @@ use std::{
 
 const CINEMA_CACHE_TTL: Duration = Duration::from_secs(300);
 const HA_CACHE_TTL: Duration = Duration::from_secs(15);
+const WALLPAPER_CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const BING_WALLPAPER_URL: &str = "https://www.cyeam.com/bing";
 const MAX_CINEMA_ITEMS: usize = 6;
 const JELLYFIN_OVERFETCH_LIMIT: usize = 48;
 
@@ -88,10 +92,10 @@ impl RatingPolicy {
         };
         let max_tier = get_str("MR_LI_TV_MAX_RATING")
             .map(|s| RatingTier::from_env_str(&s))
-            .unwrap_or(RatingTier::ParentalGuidance);
+            .unwrap_or(RatingTier::Teen);
         let allow_unrated = get_str("MR_LI_TV_ALLOW_UNRATED")
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false);
+            .unwrap_or(true);
         Self {
             max_tier,
             allow_unrated,
@@ -179,6 +183,12 @@ struct CachedHa {
     state: kindle::DashboardState,
 }
 
+struct CachedWallpaper {
+    fetched_at: Instant,
+    content_type: String,
+    bytes: Vec<u8>,
+}
+
 pub struct TvState {
     kindle: Arc<kindle::KindleState>,
     jellyfin: Option<jellyfin::Settings>,
@@ -186,6 +196,7 @@ pub struct TvState {
     policy: RatingPolicy,
     ha_cache: tokio::sync::Mutex<Option<CachedHa>>,
     cinema_cache: tokio::sync::Mutex<Option<CachedCinema>>,
+    wallpaper_cache: tokio::sync::Mutex<Option<CachedWallpaper>>,
     approved_ids: Mutex<HashSet<String>>,
 }
 
@@ -208,6 +219,7 @@ impl TvState {
             policy,
             ha_cache: tokio::sync::Mutex::new(None),
             cinema_cache: tokio::sync::Mutex::new(None),
+            wallpaper_cache: tokio::sync::Mutex::new(None),
             approved_ids: Mutex::new(HashSet::new()),
         }
     }
@@ -268,9 +280,9 @@ impl TvState {
                             }
                         }
                         let status_text = if items.is_empty() {
-                            "暂无符合分级的已入库影片".into()
+                            "暂无已入库影片".into()
                         } else {
-                            format!("已入库 {} 部适龄影片", items.len())
+                            format!("共 {} 部", items.len())
                         };
                         CinemaSection {
                             configured: true,
@@ -549,7 +561,6 @@ fn has_blocked_keyword(item: &Value) -> bool {
         "情色",
         "三级",
         "恐怖",
-        "惊悚",
         "血腥",
     ];
     for field in ["Genres", "Tags"] {
@@ -597,7 +608,7 @@ pub fn check_family_safe(item: &Value, policy: RatingPolicy) -> Option<String> {
         }
         None => {
             if policy.allow_unrated {
-                Some("未分级".to_string())
+                Some(String::new())
             } else {
                 None
             }
@@ -680,12 +691,7 @@ fn parse_cinema_item(item: &Value, policy: RatingPolicy) -> Option<CinemaItem> {
         _ => (name, year.map(|y| y.to_string()).unwrap_or_default()),
     };
 
-    let subtitle = match (meta.is_empty(), rating.is_empty()) {
-        (false, false) => format!("{meta} · {rating}"),
-        (false, true) => meta,
-        (true, false) => rating.clone(),
-        (true, true) => String::new(),
-    };
+    let subtitle = meta;
 
     let resume_ticks = item["UserData"]["PlaybackPositionTicks"]
         .as_u64()
@@ -999,6 +1005,59 @@ async fn api_poster(
     }
 }
 
+async fn api_wallpaper(State(state): State<Arc<TvState>>) -> impl IntoResponse {
+    {
+        let guard = state.wallpaper_cache.lock().await;
+        if let Some(cached) = guard.as_ref()
+            && cached.fetched_at.elapsed() < WALLPAPER_CACHE_TTL
+        {
+            return (
+                [
+                    (header::CONTENT_TYPE, cached.content_type.clone()),
+                    (header::CACHE_CONTROL, "public, max-age=1800".to_string()),
+                ],
+                cached.bytes.clone(),
+            )
+                .into_response();
+        }
+    }
+    let client = match Client::builder().timeout(Duration::from_secs(10)).build() {
+        Ok(c) => c,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new()).into_response(),
+    };
+    match client.get(BING_WALLPAPER_URL).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("image/webp")
+                .to_string();
+            if let Ok(bytes) = resp.bytes().await
+                && !bytes.is_empty()
+            {
+                let vec = bytes.to_vec();
+                let mut guard = state.wallpaper_cache.lock().await;
+                *guard = Some(CachedWallpaper {
+                    fetched_at: Instant::now(),
+                    content_type: ct.clone(),
+                    bytes: vec.clone(),
+                });
+                return (
+                    [
+                        (header::CONTENT_TYPE, ct),
+                        (header::CACHE_CONTROL, "public, max-age=1800".to_string()),
+                    ],
+                    vec,
+                )
+                    .into_response();
+            }
+            (StatusCode::BAD_GATEWAY, Vec::new()).into_response()
+        }
+        _ => (StatusCode::BAD_GATEWAY, Vec::new()).into_response(),
+    }
+}
+
 pub fn router(state: Arc<TvState>) -> Router {
     Router::new()
         .route("/tv/api/home", get(api_home))
@@ -1006,6 +1065,7 @@ pub fn router(state: Arc<TvState>) -> Router {
         .route("/tv/api/action", post(api_action))
         .route("/tv/api/play", post(api_play))
         .route("/tv/api/poster/{id}", get(api_poster))
+        .route("/tv/api/wallpaper", get(api_wallpaper))
         .with_state(state)
 }
 
@@ -1123,11 +1183,15 @@ mod tests {
             max_tier: RatingTier::Teen,
             allow_unrated: true,
         };
-        assert_eq!(
-            check_family_safe(&unrated, relaxed_unrated),
-            Some("未分级".into())
-        );
+        assert_eq!(check_family_safe(&unrated, relaxed_unrated), Some(String::new()));
         assert_eq!(check_family_safe(&r_movie, relaxed_unrated), None);
+        let explicit_unrated = json!({"Name": "UnratedCut", "OfficialRating": "Unrated"});
+        assert_eq!(check_family_safe(&explicit_unrated, relaxed_unrated), None);
+        let tv14_show = json!({"Name": "Drama", "OfficialRating": "TV-14", "Genres": ["Drama"]});
+        assert_eq!(
+            check_family_safe(&tv14_show, relaxed_unrated),
+            Some("TV-14".into())
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@ package com.mrli.launcher;
 
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Color;
 
 import org.json.JSONObject;
 
@@ -14,8 +15,20 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 
 public final class MrLiApi {
+    public static final String BING_WALLPAPER_URL = "https://www.cyeam.com/bing";
     private static final int CONNECT_TIMEOUT_MS = 3000;
     private static final int READ_TIMEOUT_MS = 6000;
+    private static final long WALLPAPER_TTL_MS = 6L * 60L * 60L * 1000L;
+
+    public static final class WallpaperResult {
+        public final Bitmap bitmap;
+        public final float luminance;
+
+        public WallpaperResult(Bitmap bitmap, float luminance) {
+            this.bitmap = bitmap;
+            this.luminance = luminance;
+        }
+    }
 
     public static final class FetchResult {
         public final String rawJson;
@@ -143,6 +156,117 @@ public final class MrLiApi {
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    public static WallpaperResult loadCachedWallpaper(File cacheDir, int maxW, int maxH) {
+        File f = new File(cacheDir, "wallpaper_bing.img");
+        if (!f.exists() || f.length() == 0) return null;
+        Bitmap bmp = decodeScaledRgb565(f, maxW, maxH);
+        if (bmp == null) return null;
+        return new WallpaperResult(bmp, estimateLuminance(bmp));
+    }
+
+    public static boolean isWallpaperStale(File cacheDir) {
+        File f = new File(cacheDir, "wallpaper_bing.img");
+        if (!f.exists() || f.length() == 0) return true;
+        return (System.currentTimeMillis() - f.lastModified()) > WALLPAPER_TTL_MS;
+    }
+
+    /**
+     * Fetches Bing daily wallpaper from https://www.cyeam.com/bing (with fallback to
+     * mr-li LAN proxy /tv/api/wallpaper in case older Android TLS store rejects HTTPS),
+     * saves atomically to disk, and decodes to RGB_565 at screen-bounded resolution.
+     */
+    public static WallpaperResult fetchWallpaper(String baseUrl, File cacheDir, int maxW, int maxH) {
+        String[] urls = new String[] {
+                BING_WALLPAPER_URL,
+                baseUrl + "/tv/api/wallpaper"
+        };
+        for (String url : urls) {
+            byte[] data = downloadBytes(url, 5000, 8000);
+            if (data == null || data.length < 1024) continue;
+            File diskFile = new File(cacheDir, "wallpaper_bing.img");
+            File tmp = new File(cacheDir, "wallpaper_bing.tmp");
+            try {
+                FileOutputStream fos = new FileOutputStream(tmp);
+                try {
+                    fos.write(data);
+                } finally {
+                    fos.close();
+                }
+                Bitmap bmp = decodeScaledRgb565(tmp, maxW, maxH);
+                if (bmp != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.renameTo(diskFile);
+                    return new WallpaperResult(bmp, estimateLuminance(bmp));
+                }
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static byte[] downloadBytes(String urlStr, int connectMs, int readMs) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setInstanceFollowRedirects(true);
+            conn.setConnectTimeout(connectMs);
+            conn.setReadTimeout(readMs);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("User-Agent", "MrLiLauncher/1.3");
+            if (conn.getResponseCode() != 200) return null;
+            return readAllBytes(conn.getInputStream());
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static Bitmap decodeScaledRgb565(File file, int maxW, int maxH) {
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+            int sample = 1;
+            if (bounds.outWidth > 0 && bounds.outHeight > 0 && maxW > 0 && maxH > 0) {
+                while ((bounds.outWidth / (sample * 2)) >= maxW
+                        && (bounds.outHeight / (sample * 2)) >= maxH) {
+                    sample *= 2;
+                }
+            }
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            opts.inPreferredConfig = Bitmap.Config.RGB_565;
+            return BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Fast 12x8 grid luminance sampling (< 1ms) for automatic scrim adaptation. */
+    private static float estimateLuminance(Bitmap bmp) {
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        if (w <= 0 || h <= 0) return 0.45f;
+        int cols = 12;
+        int rows = 8;
+        float sum = 0f;
+        int count = 0;
+        for (int r = 0; r < rows; r++) {
+            int y = Math.min(h - 1, (h * (r * 2 + 1)) / (rows * 2));
+            for (int c = 0; c < cols; c++) {
+                int x = Math.min(w - 1, (w * (c * 2 + 1)) / (cols * 2));
+                int px = bmp.getPixel(x, y);
+                float lum = (0.299f * Color.red(px) + 0.587f * Color.green(px) + 0.114f * Color.blue(px)) / 255f;
+                sum += lum;
+                count++;
+            }
+        }
+        return count > 0 ? (sum / count) : 0.45f;
     }
 
     private static final class HttpResponse {

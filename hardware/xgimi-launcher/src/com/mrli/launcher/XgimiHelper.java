@@ -9,8 +9,12 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.drawable.Drawable;
+import android.os.Build;
 import android.provider.Settings;
 
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -34,19 +38,59 @@ public final class XgimiHelper {
             "com.vst.live",               // 小薇直播
             "cn.miguvideo.migutv",        // 咪视界
             "com.cibn.tv",                // CIBN酷喵
-            "com.hpplay.happyplay.aw",    // 乐播投屏
             "com.baidu.netdisk.tv",       // 百度网盘
             PKG_JELLYFIN                  // Jellyfin 放最后
     );
 
-    /** Candidate packages for XGIMI projection / focus / keystone settings. */
-    private static final String[] XGIMI_SETTINGS_PACKAGES = new String[] {
-            "com.xgimi.setting",
+    /** Package names hidden from launcher & All-Apps drawer (bloatware / redundant tools). */
+    private static final List<String> HIDDEN_PACKAGES = Arrays.asList(
+            "com.xgimi.doubanfm",         // 酷狗音乐
+            "com.hpplay.happyplay.aw",    // 乐播投屏
+            "com.xgimi.wirelessscreen",   // 极米投屏
+            "com.xgimi.vcontrol",         // 极米助手
+            "com.xgimi.zhushou",          // 极米助手
+            "com.xgimi.home",             // 极米原桌面（单独保留在末尾快捷入口）
+            "com.xgimi.launcher"
+    );
+
+    /** Localized app names hidden from launcher & All-Apps drawer. */
+    private static final String[] HIDDEN_LABEL_KEYWORDS = new String[] {
+            "酷狗音乐",
+            "玩机攻略",
+            "任意门",
+            "乐播投屏",
+            "应用中心",
+            "投影管家",
+            "极米助手",
+            "极米投屏",
+            "极米应用"
+    };
+
+    /** Exact launcher component captured from the device's own "系统设置" entry before hiding it. */
+    private static volatile String discoveredSettingsComponent = null;
+
+    /** Known XGIMI / Android TV Settings packages in priority order. */
+    private static final String[] SETTINGS_PACKAGES = new String[] {
             "com.android.newsettings",
-            "com.xgimi.projector",
-            "com.xgimi.autokst",
-            "com.xgimi.keystone",
-            "com.xgimi.settings"
+            "com.xgimi.newsettings",
+            "com.xgimi.setting",
+            "com.xgimi.settings",
+            "com.android.tv.settings",
+            "com.android.settings"
+    };
+
+    /** Known explicit Setting activities on XGIMI GMUI / INUI & Android TV. */
+    private static final String[][] SETTINGS_COMPONENTS = new String[][] {
+            { "com.android.newsettings", "com.android.newsettings.Settings" },
+            { "com.android.newsettings", "com.android.newsettings.MainActivity" },
+            { "com.android.newsettings", "com.xgimi.newsettings.MainActivity" },
+            { "com.android.newsettings", "com.xgimi.newsettings.SettingsActivity" },
+            { "com.xgimi.newsettings", "com.xgimi.newsettings.MainActivity" },
+            { "com.xgimi.setting", "com.xgimi.setting.MainActivity" },
+            { "com.xgimi.setting", "com.xgimi.setting.SettingActivity" },
+            { "com.xgimi.settings", "com.xgimi.settings.MainActivity" },
+            { "com.android.tv.settings", "com.android.tv.settings.MainSettings" },
+            { "com.android.settings", "com.android.settings.Settings" }
     };
 
     public static final class AppEntry {
@@ -60,33 +104,6 @@ public final class XgimiHelper {
             this.label = label;
             this.icon = icon;
             this.isSystem = isSystem;
-        }
-    }
-
-    public static final class ActivityCandidate {
-        public final String packageName;
-        public final String className;
-        public final String label;
-
-        public ActivityCandidate(String packageName, String className, String label) {
-            this.packageName = packageName;
-            this.className = className;
-            this.label = label;
-        }
-
-        public String flatName() {
-            return packageName + "/" + className;
-        }
-
-        public String displayText() {
-            String shortCls = className;
-            if (shortCls.startsWith(packageName)) {
-                shortCls = shortCls.substring(packageName.length());
-            }
-            if (label != null && !label.isEmpty() && !label.equals(shortCls)) {
-                return label + "  (" + packageName + shortCls + ")";
-            }
-            return packageName + shortCls;
         }
     }
 
@@ -127,6 +144,17 @@ public final class XgimiHelper {
             ResolveInfo ri = entry.getValue();
             CharSequence lbl = ri.loadLabel(pm);
             String label = lbl != null ? lbl.toString().trim() : pkg;
+
+            if (isSystemSettingsEntry(pkg, label)) {
+                if (ri.activityInfo != null && ri.activityInfo.name != null) {
+                    discoveredSettingsComponent = pkg + "/" + ri.activityInfo.name;
+                }
+                continue;
+            }
+            if (isHiddenApp(pkg, label)) {
+                continue;
+            }
+
             Drawable icon = null;
             try {
                 icon = ri.loadIcon(pm);
@@ -144,7 +172,7 @@ public final class XgimiHelper {
         // Ensure explicitly pinned apps (e.g. preinstalled video apps that omit standard categories)
         // are still discovered via PackageManager if installed on the device.
         for (String pkg : PINNED_ORDER) {
-            if (merged.containsKey(pkg)) continue;
+            if (merged.containsKey(pkg) || HIDDEN_PACKAGES.contains(pkg)) continue;
             try {
                 ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
                 Intent launch = null;
@@ -158,6 +186,7 @@ public final class XgimiHelper {
                 if (launch == null) continue;
                 CharSequence lbl = pm.getApplicationLabel(ai);
                 String label = lbl != null ? lbl.toString().trim() : pkg;
+                if (isHiddenApp(pkg, label)) continue;
                 Drawable icon = null;
                 try {
                     icon = pm.getApplicationIcon(ai);
@@ -169,9 +198,14 @@ public final class XgimiHelper {
             }
         }
 
+        final Map<String, Integer> launchCounts = Prefs.getAppLaunchCounts(ctx);
+
         Collections.sort(apps, new Comparator<AppEntry>() {
             @Override
             public int compare(AppEntry a, AppEntry b) {
+                int ca = launchCounts.containsKey(a.packageName) ? launchCounts.get(a.packageName) : 0;
+                int cb = launchCounts.containsKey(b.packageName) ? launchCounts.get(b.packageName) : 0;
+                if (ca != cb) return Integer.compare(cb, ca);
                 boolean aJelly = PKG_JELLYFIN.equals(a.packageName);
                 boolean bJelly = PKG_JELLYFIN.equals(b.packageName);
                 if (aJelly != bJelly) return aJelly ? 1 : -1;
@@ -189,22 +223,11 @@ public final class XgimiHelper {
 
     public static List<AppEntry> pickTopRowApps(List<AppEntry> allApps, int maxCount) {
         List<AppEntry> out = new ArrayList<AppEntry>();
-        AppEntry jellyfin = null;
         for (AppEntry app : allApps) {
-            if (PKG_JELLYFIN.equals(app.packageName)) {
-                jellyfin = app;
-                continue;
-            }
+            if (out.size() >= maxCount) break;
             if (!app.isSystem || PINNED_ORDER.contains(app.packageName)) {
                 out.add(app);
             }
-        }
-        int limit = jellyfin != null ? Math.max(0, maxCount - 1) : maxCount;
-        if (out.size() > limit) {
-            out = new ArrayList<AppEntry>(out.subList(0, limit));
-        }
-        if (jellyfin != null) {
-            out.add(jellyfin);
         }
         return out;
     }
@@ -246,114 +269,241 @@ public final class XgimiHelper {
         }
     }
 
-    /**
-     * Launch XGIMI projection / focus / keystone settings:
-     * 1. User-pinned component (discovered via the built-in probe dialog)
-     * 2. Known XGIMI settings packages
-     * 3. Standard Android Settings fallback
-     */
-    public static boolean launchProjectionSettings(Context ctx) {
-        String pinned = Prefs.getPinnedFocusComponent(ctx);
-        if (pinned != null && !pinned.isEmpty() && launchComponent(ctx, pinned)) {
-            return true;
-        }
-        for (String pkg : XGIMI_SETTINGS_PACKAGES) {
+    /** Launch the stock XGIMI launcher explicitly when user chooses "极米原桌面". */
+    public static boolean launchStockHome(Context ctx) {
+        HomeKeyService.allowStockHomeSession();
+        String[] stockPkgs = new String[] {
+                HomeKeyService.XGIMI_STOCK_HOME,
+                HomeKeyService.XGIMI_STOCK_LAUNCHER
+        };
+        for (String pkg : stockPkgs) {
             if (launchApp(ctx, pkg)) {
                 return true;
             }
         }
-        // Try exported main/projection activities inside known XGIMI packages
-        List<ActivityCandidate> cands = discoverProjectionActivities(ctx);
-        for (ActivityCandidate c : cands) {
-            String low = (c.packageName + "." + c.className).toLowerCase(Locale.US);
-            if (low.contains("keystone") || low.contains("focus") || low.contains("projection")
-                    || low.contains("setting")) {
-                if (launchComponent(ctx, c.flatName())) {
+        // Fallback: query CATEGORY_HOME activities excluding ourselves
+        PackageManager pm = ctx.getPackageManager();
+        Intent homeIntent = new Intent(Intent.ACTION_MAIN);
+        homeIntent.addCategory(Intent.CATEGORY_HOME);
+        List<ResolveInfo> homes = pm.queryIntentActivities(homeIntent, 0);
+        if (homes != null) {
+            String selfPkg = ctx.getPackageName();
+            for (ResolveInfo ri : homes) {
+                if (ri.activityInfo == null) continue;
+                String pkg = ri.activityInfo.packageName;
+                if (pkg == null || pkg.equals(selfPkg)) continue;
+                if (launchComponent(ctx, pkg + "/" + ri.activityInfo.name)) {
                     return true;
                 }
             }
         }
-        try {
-            Intent fallback = new Intent(Settings.ACTION_SETTINGS);
-            fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ctx.startActivity(fallback);
-            return true;
-        } catch (Exception e) {
-            return false;
+        return false;
+    }
+
+    /** Try opening Android Home-app chooser, falling back to Accessibility settings. */
+    public static boolean openHomeTakeoverSettings(Context ctx) {
+        String[] actions = new String[] {
+                Settings.ACTION_HOME_SETTINGS,
+                Settings.ACTION_ACCESSIBILITY_SETTINGS
+        };
+        PackageManager pm = ctx.getPackageManager();
+        for (String action : actions) {
+            Intent intent = new Intent(action);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (pm.resolveActivity(intent, 0) != null) {
+                try {
+                    ctx.startActivity(intent);
+                    return true;
+                } catch (Exception ignored) {
+                }
+            }
         }
+        return false;
+    }
+
+    private static boolean isSystemSettingsEntry(String pkg, String label) {
+        if ("系统设置".equals(label) || "设置".equals(label) || "Settings".equalsIgnoreCase(label)) {
+            return true;
+        }
+        for (String sp : SETTINGS_PACKAGES) {
+            if (sp.equals(pkg)) return true;
+        }
+        String low = pkg.toLowerCase(Locale.US);
+        return low.contains("xgimi") && low.contains("setting");
+    }
+
+    private static boolean isHiddenApp(String pkg, String label) {
+        if (HIDDEN_PACKAGES.contains(pkg)) {
+            return true;
+        }
+        String lowPkg = pkg.toLowerCase(Locale.US);
+        if (lowPkg.startsWith("com.hpplay.") || lowPkg.startsWith("com.kugou.")) {
+            return true;
+        }
+        if (label != null) {
+            for (String kw : HIDDEN_LABEL_KEYWORDS) {
+                if (label.contains(kw)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
-     * Scans installed packages on the projector for exported activities related to XGIMI
-     * settings, focus, keystone, and projection so the user can test and pin the exact one.
+     * Opens XGIMI / Android TV System Settings with multi-layer fallback:
+     * 0. Exact launcher Activity captured from the device's own "系统设置" entry
+     * 1. XGIMI SettingService (GMUI/INUI `com.android.newsettings/com.xgimi.newsettings.SettingService`)
+     * 2. Explicit known XGIMI / Android TV Settings activities
+     * 3. Launch intent or exported Activity of installed settings packages
+     * 4. Standard Android ACTION_SETTINGS / ACTION_WIFI_SETTINGS
+     * 5. XGIMI local vcontrol UDP Menu/Settings key fallback (127.0.0.1:16735)
      */
-    public static List<ActivityCandidate> discoverProjectionActivities(Context ctx) {
+    public static boolean openSystemSettings(Context ctx) {
         PackageManager pm = ctx.getPackageManager();
-        List<ActivityCandidate> out = new ArrayList<ActivityCandidate>();
-        List<PackageInfo> pkgs;
+
+        // 0. Exact component captured from the device's own "系统设置" icon (100% match)
+        String captured = discoveredSettingsComponent;
+        if (captured != null && !captured.isEmpty() && launchComponent(ctx, captured)) {
+            return true;
+        }
+
+        // 1. XGIMI GMUI/INUI SettingService (the native settings host on many XGIMI models)
+        if (tryStartXgimiSettingService(ctx, pm, "com.android.newsettings", "com.xgimi.newsettings.SettingService")) {
+            return true;
+        }
+        if (tryStartXgimiSettingService(ctx, pm, "com.xgimi.newsettings", "com.xgimi.newsettings.SettingService")) {
+            return true;
+        }
+
+        // 2. Explicit known XGIMI / Android TV Settings activities
+        for (String[] pair : SETTINGS_COMPONENTS) {
+            Intent intent = new Intent();
+            intent.setComponent(new ComponentName(pair[0], pair[1]));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (pm.resolveActivity(intent, 0) != null) {
+                try {
+                    ctx.startActivity(intent);
+                    return true;
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        // 3. Package launch intent or first exported activity on known settings packages
+        for (String pkg : SETTINGS_PACKAGES) {
+            if (launchApp(ctx, pkg)) {
+                return true;
+            }
+            if (tryLaunchFirstExportedActivity(ctx, pm, pkg)) {
+                return true;
+            }
+        }
+
+        // 4. Standard Android settings actions
+        String[] actions = new String[] {
+                Settings.ACTION_SETTINGS,
+                Settings.ACTION_WIFI_SETTINGS,
+                Settings.ACTION_DISPLAY_SETTINGS
+        };
+        for (String action : actions) {
+            Intent intent = new Intent(action);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (pm.resolveActivity(intent, 0) != null) {
+                try {
+                    ctx.startActivity(intent);
+                    return true;
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        // 5. Scan any installed package whose name contains "setting" for an exported activity
         try {
-            pkgs = pm.getInstalledPackages(PackageManager.GET_ACTIVITIES);
-        } catch (Exception e) {
-            return out;
-        }
-        if (pkgs == null) return out;
-
-        for (PackageInfo pi : pkgs) {
-            String pkg = pi.packageName;
-            if (pkg == null) continue;
-            String lowPkg = pkg.toLowerCase(Locale.US);
-            boolean pkgMatch = lowPkg.contains("xgimi")
-                    || lowPkg.contains("setting")
-                    || lowPkg.contains("keystone")
-                    || lowPkg.contains("focus")
-                    || lowPkg.contains("projector")
-                    || lowPkg.contains("display");
-            if (!pkgMatch || pi.activities == null) continue;
-
-            for (ActivityInfo ai : pi.activities) {
-                if (ai == null || !ai.exported) continue;
-                String cls = ai.name;
-                if (cls == null) continue;
-                String lowCls = cls.toLowerCase(Locale.US);
-                boolean interesting = lowPkg.contains("setting")
-                        || lowPkg.contains("keystone")
-                        || lowPkg.contains("focus")
-                        || lowPkg.contains("projector")
-                        || lowCls.contains("keystone")
-                        || lowCls.contains("focus")
-                        || lowCls.contains("project")
-                        || lowCls.contains("setting")
-                        || lowCls.contains("image")
-                        || lowCls.contains("display")
-                        || lowCls.contains("main");
-                if (!interesting) continue;
-                CharSequence lbl = ai.loadLabel(pm);
-                String label = lbl != null ? lbl.toString().trim() : "";
-                out.add(new ActivityCandidate(pkg, cls, label));
+            List<PackageInfo> pkgs = pm.getInstalledPackages(PackageManager.GET_ACTIVITIES);
+            if (pkgs != null) {
+                for (PackageInfo pi : pkgs) {
+                    String pkg = pi.packageName;
+                    if (pkg == null) continue;
+                    String low = pkg.toLowerCase(Locale.US);
+                    if (!low.contains("setting")) continue;
+                    if (tryLaunchFirstExportedActivity(ctx, pm, pkg)) {
+                        return true;
+                    }
+                }
             }
+        } catch (Exception ignored) {
         }
 
-        Collections.sort(out, new Comparator<ActivityCandidate>() {
-            @Override
-            public int compare(ActivityCandidate a, ActivityCandidate b) {
-                int sa = scoreCandidate(a);
-                int sb = scoreCandidate(b);
-                if (sa != sb) return Integer.compare(sb, sa);
-                return a.flatName().compareToIgnoreCase(b.flatName());
-            }
-        });
-        return out;
+        // 6. Last-resort: trigger XGIMI vcontrol local menu/settings key over loopback UDP 16735
+        sendLoopbackKeyAsync("KEYPRESSES:139");
+        return false;
     }
 
-    private static int scoreCandidate(ActivityCandidate c) {
-        String s = (c.packageName + "." + c.className).toLowerCase(Locale.US);
-        int score = 0;
-        if (s.contains("keystone") || s.contains("autokst")) score += 60;
-        if (s.contains("focus")) score += 55;
-        if (s.contains("project")) score += 45;
-        if (s.contains("xgimi.setting") || s.contains("newsettings")) score += 40;
-        if (s.contains("xgimi")) score += 20;
-        if (s.contains("main")) score += 5;
-        return score;
+    private static boolean tryStartXgimiSettingService(Context ctx, PackageManager pm, String pkg, String cls) {
+        Intent svc = new Intent("com.xgimi.settings.SETTINGS");
+        svc.setComponent(new ComponentName(pkg, cls));
+        svc.putExtra("data", "Settings://com.xgimi.misckey.main/mainPage");
+        svc.putExtra("packageName", "com.xgimi.misckey");
+        if (pm.resolveService(svc, 0) == null) {
+            return false;
+        }
+        try {
+            ctx.startService(svc);
+            return true;
+        } catch (IllegalStateException bgRestricted) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    ctx.startForegroundService(svc);
+                    return true;
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private static boolean tryLaunchFirstExportedActivity(Context ctx, PackageManager pm, String pkg) {
+        try {
+            PackageInfo pi = pm.getPackageInfo(pkg, PackageManager.GET_ACTIVITIES);
+            if (pi == null || pi.activities == null) return false;
+            // Prefer Main/Settings activity first
+            ActivityInfo fallback = null;
+            for (ActivityInfo ai : pi.activities) {
+                if (ai == null || !ai.exported || ai.name == null) continue;
+                String low = ai.name.toLowerCase(Locale.US);
+                if (low.contains("main") || low.contains("setting") || low.contains("home")) {
+                    if (launchComponent(ctx, pkg + "/" + ai.name)) {
+                        return true;
+                    }
+                } else if (fallback == null) {
+                    fallback = ai;
+                }
+            }
+            if (fallback != null) {
+                return launchComponent(ctx, pkg + "/" + fallback.name);
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private static void sendLoopbackKeyAsync(final String payload) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                DatagramSocket sock = null;
+                try {
+                    sock = new DatagramSocket();
+                    byte[] data = payload.getBytes("UTF-8");
+                    InetAddress addr = InetAddress.getByName("127.0.0.1");
+                    sock.send(new DatagramPacket(data, data.length, addr, 16735));
+                } catch (Exception ignored) {
+                } finally {
+                    if (sock != null) sock.close();
+                }
+            }
+        }).start();
     }
 }

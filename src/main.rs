@@ -14,6 +14,7 @@ mod inbox;
 mod jellyfin;
 mod kindle;
 mod lamp;
+mod media_rename;
 mod memory;
 mod models;
 mod music;
@@ -120,7 +121,7 @@ async fn main() -> Result<()> {
         let settings = jellyfin::Settings::load()?;
         let args = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
         let dl_dir = config::Config::load(true)
-            .map(|c| c.download_dir)
+            .and_then(|c| download::resolve_download_dir(&c, None))
             .unwrap_or_else(|_| {
                 std::env::var("MR_LI_DOWNLOAD_DIR")
                     .map(std::path::PathBuf::from)

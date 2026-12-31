@@ -34,9 +34,9 @@ const CID_FULL_THRESHOLD: u64 = 0xF000; // 60 KiB
 const MIN_DIR_VIDEO_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB: skip tiny sample/trailer clips in dir scan
 const MAX_SUBTITLE_BYTES: usize = 10 * 1024 * 1024;
 const MIN_SUBTITLE_BYTES: usize = 32;
-const MIN_HEALTHY_LONG_VIDEO_SUB_BYTES: u64 = 4096;
+const MIN_HEALTHY_LONG_VIDEO_SUB_BYTES: u64 = 8192;
 const MAX_SCAN_DEPTH: usize = 6;
-const MAX_CONCURRENT_VIDEOS: usize = 3;
+const MAX_CONCURRENT_VIDEOS: usize = 4;
 
 const VIDEO_EXTS: &[&str] = &[
     "mkv", "mp4", "avi", "mov", "m4v", "ts", "m2ts", "wmv", "flv", "webm", "rmvb",
@@ -353,7 +353,7 @@ async fn ensure_subtitles_for_path_with(
     let client = match Client::builder()
         .no_proxy()
         .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(8))
         .build()
     {
         Ok(c) => c,
@@ -424,12 +424,29 @@ async fn process_single_video(
         .unwrap_or("video")
         .to_owned();
 
+    // Fast path ("speed first"): check existing Chinese subtitles in pure Rust BEFORE spawning ffprobe.
+    // Healthy UTF-8 subtitles (>=8 KB, >=10 min / 5 min for TV, no bad watermark) return in <1ms with zero subprocesses.
+    let quick_existing = if force {
+        ExistingSubStatus::None
+    } else {
+        inspect_existing_chinese_subtitles(video, duration_override)
+    };
+    if !force && quick_existing == ExistingSubStatus::Healthy {
+        return VideoOutcome::AlreadyPresent;
+    }
+
     let duration_secs = match duration_override {
         Some(d) => Some(d),
         None => probe_video_duration_secs(video).await,
     };
 
-    let existing = inspect_existing_chinese_subtitles(video, duration_secs);
+    let existing = if force {
+        ExistingSubStatus::Healthy
+    } else if duration_override.is_some() {
+        quick_existing
+    } else {
+        inspect_existing_chinese_subtitles(video, duration_secs)
+    };
     let (is_repair, old_paths_to_clean) = match existing {
         ExistingSubStatus::Healthy if !force => return VideoOutcome::AlreadyPresent,
         ExistingSubStatus::Healthy => (true, collect_chinese_subtitle_paths(video)),
@@ -509,7 +526,7 @@ async fn process_single_video(
 
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
     let mut tried_urls = HashSet::new();
-    for (_score, cand, ext) in candidates.into_iter().take(8) {
+    for (_score, cand, ext) in candidates.into_iter().take(4) {
         if !tried_urls.insert(cand.url.clone()) {
             continue;
         }
@@ -784,6 +801,32 @@ async fn probe_video_duration_secs(video_path: &Path) -> Option<f64> {
 }
 
 fn resolve_ffprobe_bin() -> Option<PathBuf> {
+    // 1. Sibling `ffprobe` next to Jellyfin's bundled ffmpeg (most common on Mac mini deploys).
+    let mut candidates = Vec::new();
+    if let Ok(data_dir) = std::env::var("MR_LI_DATA_DIR") {
+        candidates.push(PathBuf::from(data_dir).join("jellyfin/ffmpeg/ffprobe"));
+    }
+    candidates.push(PathBuf::from(".data/jellyfin/ffmpeg/ffprobe"));
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bin_dir) = exe.parent()
+    {
+        candidates.push(bin_dir.join("ffprobe"));
+        if let Some(root_dir) = bin_dir.parent() {
+            candidates.push(root_dir.join(".data/jellyfin/ffmpeg/ffprobe"));
+        }
+    }
+    if let Ok(ffmpeg) = std::env::var("MR_LI_FFMPEG_BIN")
+        && let Some(dir) = Path::new(&ffmpeg).parent()
+    {
+        candidates.push(dir.join("ffprobe"));
+    }
+    for p in candidates {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    // 2. PATH and standard Homebrew/system locations.
     if let Ok(path_env) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_env) {
             let full = dir.join("ffprobe");
@@ -836,7 +879,8 @@ fn walk_videos(dir: &Path, depth: usize, min_bytes: u64, out: &mut Vec<PathBuf>)
             continue;
         }
         let lower = name.to_ascii_lowercase();
-        let Ok(meta) = entry.metadata() else {
+        // Follow symlinks (e.g. `TeacherLiWorkspace/downloads -> /Volumes/Cinema/downloads`).
+        let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
         if meta.is_dir() {
@@ -979,18 +1023,20 @@ fn check_single_existing_subtitle(
         return Err("命中已知错版/枪版水印（如 iBoy/1xbet）".into());
     }
 
+    let ext = sub_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("srt")
+        .to_ascii_lowercase();
+    let last_ts = parse_last_subtitle_secs(text, &ext);
+
     if let Some(vid_dur) = video_duration_secs
         && vid_dur >= 600.0
     {
         if (raw.len() as u64) < MIN_HEALTHY_LONG_VIDEO_SUB_BYTES {
             return Err(format!("正片字幕过小（{} bytes）", raw.len()));
         }
-        let ext = sub_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("srt")
-            .to_ascii_lowercase();
-        if let Some(last_ts) = parse_last_subtitle_secs(text, &ext) {
+        if let Some(last_ts) = last_ts {
             let ratio = last_ts / vid_dur;
             if !(0.55..=1.06).contains(&ratio) {
                 return Err(format!(
@@ -998,6 +1044,16 @@ fn check_single_existing_subtitle(
                     last_ts, vid_dur
                 ));
             }
+        }
+    } else if video_duration_secs.is_none() {
+        // Fast-path sanity check without ffprobe: reject obvious trailer/stub files (<8 KB or <5 min).
+        if (raw.len() as u64) < MIN_HEALTHY_LONG_VIDEO_SUB_BYTES {
+            return Err(format!("字幕体积偏小（{} bytes），需进一步校验", raw.len()));
+        }
+        if let Some(last_ts) = last_ts
+            && last_ts < 300.0
+        {
+            return Err(format!("字幕时长仅 {:.0}s，疑似预告片", last_ts));
         }
     }
 

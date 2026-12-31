@@ -42,6 +42,7 @@ pub const HELP: &str = "/download <链接...> [选项] 高并发下载文件（�
 搜索与字幕：\n\
   /download search <关键词>       在 torrentGalaxy 搜索种子磁力链接（按做种数排序）\n\
   /download subs [--force] [子目录] 用迅雷字幕补齐并自动修复乱码/错版中文字幕（下载完成后也会自动补齐）\n\
+  /download tidy                 按 Jellyfin 标准自动整理 movies/ 与 tv/ 目录与文件命名\n\
 也可以直接在飞书发送 .torrent 种子文件（含图文消息中的种子），自动开始下载种子内容。";
 
 pub const DEFAULT_MAX_CONCURRENT: usize = 8;
@@ -2319,9 +2320,10 @@ impl DownloadManager {
             .filter_map(|t| t.saved_path.clone())
             .collect();
         let any_completed = to_save.iter().any(|t| t.status == TaskStatus::Completed);
+        // 1. 先用原始文件名（含 BluRay/WEB-DL 等标签）跑迅雷补字幕，匹配精度最高。
         let subtitle_note = if !completed_paths.is_empty() {
             match tokio::time::timeout(
-                Duration::from_secs(45),
+                Duration::from_secs(20),
                 crate::subtitles::ensure_subtitles_for_paths(&completed_paths),
             )
             .await
@@ -2329,7 +2331,7 @@ impl DownloadManager {
                 Ok(summary) => summary.short_note(),
                 Err(_) => {
                     tracing::warn!(
-                        "下载完成后自动补齐中文字幕超时（>45s），后续可运行 /download subs 补齐"
+                        "下载完成后自动补齐中文字幕超时（>20s），后续可运行 /download subs 补齐"
                     );
                     Some("中文字幕：自动匹配超时，可发送 /download subs 手动补齐".to_owned())
                 }
@@ -2337,6 +2339,49 @@ impl DownloadManager {
         } else {
             None
         };
+        // 2. 再把 movies/ 与 tv/ 下的目录、视频和同名字幕一并整理成 Jellyfin 标准命名。
+        let (rename_note, remapped_paths) = if !completed_paths.is_empty() {
+            let paths_for_rename = completed_paths.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::media_rename::format_completed_paths_auto(&paths_for_rename)
+            })
+            .await
+            {
+                Ok((summary, remapped)) => (summary.short_note(), remapped),
+                Err(_) => (None, Vec::new()),
+            }
+        } else {
+            (None, Vec::new())
+        };
+        if !remapped_paths.is_empty() {
+            let mut renamed_updates = Vec::new();
+            for task in &mut to_notify {
+                if let Some(old) = &task.saved_path
+                    && let Some((_, new_path)) = remapped_paths.iter().find(|(o, _)| o == old)
+                {
+                    let new_name = new_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_owned);
+                    task.saved_path = Some(new_path.clone());
+                    if let Some(name) = &new_name {
+                        task.display_name = name.clone();
+                    }
+                    if let Some(updated) = self.update_field(&task.id, |t| {
+                        t.saved_path = Some(new_path.clone());
+                        if let Some(name) = &new_name {
+                            t.display_name = name.clone();
+                        }
+                    }) {
+                        renamed_updates.push(updated);
+                    }
+                }
+            }
+            if !renamed_updates.is_empty() {
+                self.persist_batch(&renamed_updates, &[]);
+            }
+        }
+        // 3. 最后触发 Jellyfin 刷新媒体库。
         let jellyfin_note = if any_completed {
             crate::jellyfin::notify_library_refresh().await
         } else {
@@ -2355,6 +2400,12 @@ impl DownloadManager {
             );
             if task.status == TaskStatus::Completed
                 && let Some(note) = &subtitle_note
+            {
+                text.push('\n');
+                text.push_str(note);
+            }
+            if task.status == TaskStatus::Completed
+                && let Some(note) = &rename_note
             {
                 text.push('\n');
                 text.push_str(note);
@@ -2641,22 +2692,30 @@ pub async fn maintain(
         })
     }));
     global_manager(&cfg);
-    // 启动后后台轻量巡检一次下载目录，自动为已有影片/剧集补齐缺失的迅雷中文字幕。
-    let backfill_dir = cfg.download_dir.clone();
+    // 启动后后台轻量巡检一次下载目录：先补齐/修复迅雷中文字幕，再自动规范 movies/ 与 tv/ 命名。
+    let backfill_dir =
+        resolve_download_dir(&cfg, None).unwrap_or_else(|_| cfg.download_dir.clone());
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
         if !backfill_dir.exists() {
+            tracing::warn!(dir = %backfill_dir.display(), "启动巡检跳过：下载目录不存在");
             return;
         }
-        let summary = crate::subtitles::ensure_subtitles_for_path(&backfill_dir).await;
-        if summary.changed_count() > 0 {
+        let sub_summary = crate::subtitles::ensure_subtitles_for_path(&backfill_dir).await;
+        let dir_for_rename = backfill_dir.clone();
+        let rename_summary = tokio::task::spawn_blocking(move || {
+            crate::media_rename::format_media_library(&dir_for_rename)
+        })
+        .await
+        .unwrap_or_default();
+        if sub_summary.changed_count() > 0 || rename_summary.changed_count() > 0 {
             tracing::info!(
-                scanned = summary.scanned,
-                downloaded = summary.downloaded,
-                repaired = summary.repaired,
-                already_present = summary.already_present,
-                not_found = summary.not_found,
-                "启动巡检已自动补齐/修复迅雷中文字幕"
+                scanned = sub_summary.scanned,
+                downloaded = sub_summary.downloaded,
+                repaired = sub_summary.repaired,
+                renamed = rename_summary.renamed.len(),
+                cleaned_junk = rename_summary.cleaned_junk,
+                "启动巡检已完成中文字幕补齐与影视命名整理"
             );
             let _ = crate::jellyfin::notify_library_refresh().await;
         }
@@ -2993,6 +3052,21 @@ pub async fn backfill_subtitles_for_dir(
     Ok(summary.detailed_report(label, refreshed))
 }
 
+pub async fn tidy_media_for_dir(base_dir: &Path) -> Result<String> {
+    ensure!(base_dir.exists(), "未找到下载目录：{}", base_dir.display());
+    let dir = base_dir.to_path_buf();
+    let summary =
+        tokio::task::spawn_blocking(move || crate::media_rename::format_media_library(&dir))
+            .await
+            .context("媒体命名整理任务异常")?;
+    let refreshed = if summary.changed_count() > 0 {
+        crate::jellyfin::notify_library_refresh().await.is_some()
+    } else {
+        false
+    };
+    Ok(summary.detailed_report(refreshed))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParsedCommand {
     Help,
@@ -3002,6 +3076,7 @@ pub enum ParsedCommand {
         sub_dir: Option<String>,
         force: bool,
     },
+    Tidy,
     List,
     Status(Option<String>),
     Pause(String),
@@ -3040,6 +3115,7 @@ pub fn parse_command_for(session_key: &str, raw: &str) -> Result<ParsedCommand> 
             let (force, sub_dir) = parse_subs_args(rest);
             return Ok(ParsedCommand::Subtitles { sub_dir, force });
         }
+        "tidy" | "rename" | "format" => return Ok(ParsedCommand::Tidy),
         "list" | "ls" => return Ok(ParsedCommand::List),
         "status" | "ps" => return Ok(ParsedCommand::Status(tokens.get(1).cloned())),
         "pause" => {
@@ -3239,12 +3315,20 @@ pub async fn command_for(
         return Ok(crate::torrent_search::format_detail_text(&detail, 0, false));
     }
     if let ParsedCommand::Subtitles { sub_dir, force } = &parsed {
-        return backfill_subtitles_for_dir(&cfg.download_dir, sub_dir.as_deref(), *force).await;
+        let root = resolve_download_dir(cfg, None)?;
+        return backfill_subtitles_for_dir(&root, sub_dir.as_deref(), *force).await;
+    }
+    if matches!(parsed, ParsedCommand::Tidy) {
+        let root = resolve_download_dir(cfg, None)?;
+        return tidy_media_for_dir(&root).await;
     }
     let mgr = global_manager(cfg);
     match parsed {
         ParsedCommand::Help => Ok(HELP.into()),
-        ParsedCommand::Search(_) | ParsedCommand::Preview(_) | ParsedCommand::Subtitles { .. } => {
+        ParsedCommand::Search(_)
+        | ParsedCommand::Preview(_)
+        | ParsedCommand::Subtitles { .. }
+        | ParsedCommand::Tidy => {
             unreachable!()
         }
         ParsedCommand::List => {
@@ -5321,6 +5405,8 @@ mod tests {
                 force: true,
             }
         );
+        assert_eq!(parse_command("tidy")?, ParsedCommand::Tidy);
+        assert_eq!(parse_command("rename")?, ParsedCommand::Tidy);
         assert_eq!(parse_command("list")?, ParsedCommand::List);
         assert_eq!(parse_command("status")?, ParsedCommand::Status(None));
         assert_eq!(

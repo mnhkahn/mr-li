@@ -1006,9 +1006,11 @@ impl Bridge {
                 crate::torrent_search::command_for(&self.cfg, &skey, args).await
             }
             "/cinema" | "/jellyfin" => {
+                let dl_dir = crate::download::resolve_download_dir(&self.cfg, None)
+                    .unwrap_or_else(|_| self.cfg.download_dir.clone());
                 crate::jellyfin::command_with_download_dir(
                     self.cfg.jellyfin.as_ref(),
-                    Some(&self.cfg.download_dir),
+                    Some(&dl_dir),
                     args,
                 )
                 .await

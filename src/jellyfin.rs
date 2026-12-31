@@ -8,11 +8,12 @@ use std::{collections::HashMap, env, sync::OnceLock, time::Duration};
 pub const DEFAULT_URL: &str = "http://127.0.0.1:8096";
 pub const DEFAULT_PORT: u16 = 8096;
 
-pub const HELP: &str = "/cinema [status|refresh|recent [数量]|subs [子目录]] 家庭影院（Jellyfin）\n\
-  /cinema status         查看 Jellyfin 服务状态、局域网入口与媒体数量\n\
+pub const HELP: &str = "/cinema [status|refresh|recent [数量]|subs [--force] [子目录]|tidy] 家庭影院（Jellyfin）\n\
+  /cinema status         查看 Jellyfin 服务状态、局域网入口、媒体库清单与媒体数量\n\
   /cinema refresh        立即触发 Jellyfin 扫描并刷新媒体库\n\
   /cinema recent [数量]  查看最近入库的电影/剧集（默认 10 条，最多 20 条）\n\
-  /cinema subs [--force] [子目录]  用迅雷接口补齐并修复缺失/乱码/错版中文字幕（如 /cinema subs 或 /cinema subs --force movies）";
+  /cinema subs [--force] [子目录]  用迅雷接口补齐并修复缺失/乱码/错版中文字幕（如 /cinema subs 或 /cinema subs --force movies）\n\
+  /cinema tidy           按 Jellyfin 标准自动整理 movies/ 与 tv/ 下的不规范目录和文件名";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -200,7 +201,36 @@ async fn status_view(settings: &Settings) -> Result<String> {
                 "媒体统计：电影 {movies} 部 · 剧集 {series} 部（{episodes} 集）"
             ));
         }
-        lines.push("自动刷新：已启用（下载完成后自动扫描入库）".to_owned());
+        if let Ok(resp) = client
+            .get(format!("{}/Library/VirtualFolders", settings.url))
+            .header("Authorization", auth_header_value(&settings.api_key))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(folders) = resp.json::<Vec<Value>>().await
+            && !folders.is_empty()
+        {
+            let libs: Vec<String> = folders
+                .iter()
+                .filter_map(|f| {
+                    let name = f["Name"].as_str()?;
+                    let kind = f["CollectionType"].as_str().unwrap_or("mixed");
+                    let locs: Vec<&str> = f["Locations"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    if locs.is_empty() {
+                        Some(format!("{name}({kind})"))
+                    } else {
+                        Some(format!("{name}[{kind}]: {}", locs.join(", ")))
+                    }
+                })
+                .collect();
+            if !libs.is_empty() {
+                lines.push(format!("媒体库：\n  - {}", libs.join("\n  - ")));
+            }
+        }
+        lines.push("自动刷新：已启用（下载完成后自动补字幕、规范命名并扫描入库）".to_owned());
     } else {
         lines.push("自动刷新：未配置 MR_LI_JELLYFIN_API_KEY（仅展示入口与在线状态）".to_owned());
     }
@@ -299,6 +329,13 @@ pub async fn command_with_download_dir(
         let root = download_dir.unwrap_or(fallback_dir.as_path());
         return crate::download::backfill_subtitles_for_dir(root, target_sub.as_deref(), force)
             .await;
+    }
+    if matches!(sub, "tidy" | "rename" | "format") {
+        let fallback_dir = std::env::var("MR_LI_DOWNLOAD_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("downloads"));
+        let root = download_dir.unwrap_or(fallback_dir.as_path());
+        return crate::download::tidy_media_for_dir(root).await;
     }
     let Some(settings) = settings else {
         return Ok(

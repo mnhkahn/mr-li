@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Mr.Li 影院</string>
+    <string name="accessibility_label">Mr.Li 影院主页键接管</string>
+    <string name="accessibility_desc">开启后按遥控器主页键可直接返回 Mr.Li 极简影院桌面，不影响极米原生对焦、梯形校正与系统设置。</string>
+</resources>

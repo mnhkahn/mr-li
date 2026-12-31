@@ -1,0 +1,199 @@
+package com.mrli.launcher;
+
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+
+public final class MrLiApi {
+    private static final int CONNECT_TIMEOUT_MS = 3000;
+    private static final int READ_TIMEOUT_MS = 6000;
+
+    public static final class FetchResult {
+        public final String rawJson;
+        public final HomeState state;
+        public final boolean usedTvEndpoint;
+
+        public FetchResult(String rawJson, HomeState state, boolean usedTvEndpoint) {
+            this.rawJson = rawJson;
+            this.state = state;
+            this.usedTvEndpoint = usedTvEndpoint;
+        }
+    }
+
+    public static final class ActionResult {
+        public final boolean ok;
+        public final String message;
+        public final String stateJson;
+        public final HomeState state;
+
+        public ActionResult(boolean ok, String message, String stateJson, HomeState state) {
+            this.ok = ok;
+            this.message = message;
+            this.stateJson = stateJson;
+            this.state = state;
+        }
+    }
+
+    private MrLiApi() {}
+
+    public static FetchResult fetchHome(String baseUrl, boolean forceRefresh) throws Exception {
+        String tvPath = forceRefresh ? "/tv/api/refresh" : "/tv/api/home";
+        String method = forceRefresh ? "POST" : "GET";
+        HttpResponse tvResp = request(baseUrl + tvPath, method, forceRefresh ? "{}" : null);
+        if (tvResp.code >= 200 && tvResp.code < 300) {
+            HomeState st = HomeState.parse(tvResp.body, true);
+            return new FetchResult(tvResp.body, st, true);
+        }
+        if (tvResp.code == 404) {
+            // Graceful fallback for older running mr-li instances that only expose /kindle/api/state
+            String kPath = forceRefresh ? "/kindle/api/refresh" : "/kindle/api/state";
+            HttpResponse kResp = request(baseUrl + kPath, method, forceRefresh ? "{}" : null);
+            if (kResp.code >= 200 && kResp.code < 300) {
+                HomeState st = HomeState.parse(kResp.body, true);
+                return new FetchResult(kResp.body, st, false);
+            }
+            throw new Exception("HTTP " + kResp.code);
+        }
+        throw new Exception("HTTP " + tvResp.code);
+    }
+
+    public static ActionResult executeAction(String baseUrl, String slotId, boolean useTvEndpoint) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("id", slotId);
+        String path = useTvEndpoint ? "/tv/api/action" : "/kindle/api/action";
+        HttpResponse resp = request(baseUrl + path, "POST", req.toString());
+        if (resp.code == 404 && useTvEndpoint) {
+            resp = request(baseUrl + "/kindle/api/action", "POST", req.toString());
+        }
+        if (resp.code < 200 || resp.code >= 300) {
+            throw new Exception("HTTP " + resp.code);
+        }
+        JSONObject obj = new JSONObject(resp.body);
+        boolean ok = obj.optBoolean("ok", false);
+        String message = obj.optString("message", ok ? "已执行" : "执行失败");
+        JSONObject stateObj = obj.optJSONObject("state");
+        String stateJson = stateObj != null ? stateObj.toString() : null;
+        HomeState parsed = stateJson != null ? HomeState.parse(stateJson, true) : null;
+        return new ActionResult(ok, message, stateJson, parsed);
+    }
+
+    public static String requestPlay(String baseUrl, String itemId, long resumeTicks) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("item_id", itemId);
+        req.put("resume_ticks", resumeTicks);
+        HttpResponse resp = request(baseUrl + "/tv/api/play", "POST", req.toString());
+        if (resp.code >= 200 && resp.code < 300) {
+            JSONObject obj = new JSONObject(resp.body);
+            return obj.optString("message", "");
+        }
+        return "";
+    }
+
+    public static Bitmap fetchPoster(String baseUrl, String posterPath, String cacheKey, File cacheDir) {
+        if (posterPath == null || posterPath.isEmpty()) return null;
+        File dir = new File(cacheDir, "posters");
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        File diskFile = new File(dir, cacheKey.replaceAll("[^a-zA-Z0-9_-]", "_") + ".img");
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inPreferredConfig = Bitmap.Config.RGB_565; // Half RAM & faster upload on 2GB TV
+        if (diskFile.exists() && diskFile.length() > 0) {
+            Bitmap cached = BitmapFactory.decodeFile(diskFile.getAbsolutePath(), opts);
+            if (cached != null) return cached;
+        }
+
+        String fullUrl = posterPath.startsWith("http://") || posterPath.startsWith("https://")
+                ? posterPath
+                : baseUrl + posterPath;
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(fullUrl).openConnection();
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setRequestMethod("GET");
+            if (conn.getResponseCode() != 200) return null;
+            byte[] data = readAllBytes(conn.getInputStream());
+            if (data.length == 0) return null;
+            Bitmap bmp = BitmapFactory.decodeByteArray(data, 0, data.length, opts);
+            if (bmp != null) {
+                File tmp = new File(dir, diskFile.getName() + ".tmp");
+                FileOutputStream fos = new FileOutputStream(tmp);
+                try {
+                    fos.write(data);
+                } finally {
+                    fos.close();
+                }
+                //noinspection ResultOfMethodCallIgnored
+                tmp.renameTo(diskFile);
+            }
+            return bmp;
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static final class HttpResponse {
+        final int code;
+        final String body;
+
+        HttpResponse(int code, String body) {
+            this.code = code;
+            this.body = body;
+        }
+    }
+
+    private static HttpResponse request(String urlStr, String method, String jsonBody) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        try {
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setRequestMethod(method);
+            conn.setRequestProperty("Accept", "application/json");
+            if (jsonBody != null) {
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                byte[] out = jsonBody.getBytes("UTF-8");
+                conn.setFixedLengthStreamingMode(out.length);
+                OutputStream os = conn.getOutputStream();
+                try {
+                    os.write(out);
+                } finally {
+                    os.close();
+                }
+            }
+            int code = conn.getResponseCode();
+            InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+            String body = is != null ? new String(readAllBytes(is), "UTF-8") : "";
+            return new HttpResponse(code, body);
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static byte[] readAllBytes(InputStream is) throws Exception {
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = is.read(buf)) != -1) {
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        } finally {
+            is.close();
+        }
+    }
+}

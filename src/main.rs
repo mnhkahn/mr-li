@@ -36,6 +36,7 @@ mod system;
 mod tablet;
 mod torrent_search;
 mod trace;
+mod tv;
 mod voice;
 mod wechat;
 mod welcome;

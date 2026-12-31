@@ -147,11 +147,24 @@ impl Plugin for JellyfinPlugin {
         PluginDescriptor {
             id: "jellyfin",
             name: "Jellyfin 家庭影院",
-            description: "家庭影院状态查询、媒体库刷新与最近入库浏览",
+            description: "家庭影院状态查询、媒体库刷新、最近入库浏览与投影仪桌面聚合接口",
             category: PluginCategory::Media,
             commands: &["/cinema", "/jellyfin"],
-            http_mounts: &[],
+            http_mounts: &["/tv/api/*"],
         }
+    }
+
+    fn http_router(&self, cfg: &Config, ha: Option<Arc<HomeAssistant>>) -> Option<Router> {
+        let ha_settings = ha
+            .map(|h| (*h).clone())
+            .or_else(|| cfg.home_assistant.clone());
+        let jf_settings = crate::jellyfin::Settings::load().ok().flatten();
+        let state = Arc::new(crate::tv::TvState::new(
+            ha_settings,
+            cfg.profile.clone(),
+            jf_settings,
+        ));
+        Some(crate::tv::router(state))
     }
 }
 

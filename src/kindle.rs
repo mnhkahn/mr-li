@@ -299,6 +299,148 @@ impl KindleState {
         }
     }
 
+    pub async fn snapshot_for_tv(&self, force_weather: bool) -> DashboardState {
+        let now = crate::news::beijing_now();
+        let weekday = match now.weekday() {
+            chrono::Weekday::Mon => "星期一",
+            chrono::Weekday::Tue => "星期二",
+            chrono::Weekday::Wed => "星期三",
+            chrono::Weekday::Thu => "星期四",
+            chrono::Weekday::Fri => "星期五",
+            chrono::Weekday::Sat => "星期六",
+            chrono::Weekday::Sun => "星期日",
+        };
+        let date_main = format!("{}月{}日", now.month(), now.day());
+        let date_sub = format!("{}年 · {}", now.year(), weekday);
+        let date_note = String::new();
+        let weather = self.current_weather(force_weather).await;
+
+        if let Some(ha) = &self.ha {
+            match ha.states().await {
+                Ok(states) => {
+                    let resolved = resolve_ha_dashboard(&states, &self.overrides);
+                    if let Ok(mut guard) = self.slots.lock() {
+                        *guard = resolved.slots.clone();
+                    }
+                    return DashboardState {
+                        version: self.version.load(Ordering::Relaxed),
+                        ui_version: UI_VERSION,
+                        date_main,
+                        date_sub,
+                        date_note,
+                        poll_interval_secs: POLL_INTERVAL_SECS,
+                        next_poll_secs: POLL_INTERVAL_SECS,
+                        ha_configured: true,
+                        ha_status_text: resolved.status_text,
+                        weather,
+                        env_rows: resolved.env_rows,
+                        indoor_note: resolved.indoor_note,
+                        downloads: Vec::new(),
+                        slogan: String::new(),
+                        wallpaper_version: String::new(),
+                        slots: resolved.slots,
+                    };
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "TV 首页拉取 Home Assistant 状态失败");
+                    let slots = self
+                        .slots
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| default_placeholder_slots());
+                    return DashboardState {
+                        version: self.version.load(Ordering::Relaxed),
+                        ui_version: UI_VERSION,
+                        date_main,
+                        date_sub,
+                        date_note,
+                        poll_interval_secs: POLL_INTERVAL_SECS,
+                        next_poll_secs: POLL_INTERVAL_SECS,
+                        ha_configured: true,
+                        ha_status_text: "HA 连接异常".into(),
+                        weather,
+                        env_rows: dash_env_rows(),
+                        indoor_note: "等待 HA 恢复连接".into(),
+                        downloads: Vec::new(),
+                        slogan: String::new(),
+                        wallpaper_version: String::new(),
+                        slots,
+                    };
+                }
+            }
+        }
+
+        let slots = self
+            .slots
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| default_placeholder_slots());
+
+        DashboardState {
+            version: self.version.load(Ordering::Relaxed),
+            ui_version: UI_VERSION,
+            date_main,
+            date_sub,
+            date_note,
+            poll_interval_secs: POLL_INTERVAL_SECS,
+            next_poll_secs: POLL_INTERVAL_SECS,
+            ha_configured: false,
+            ha_status_text: "占位预览模式".into(),
+            weather,
+            env_rows: dash_env_rows(),
+            indoor_note: "待接入 HA 传感器".into(),
+            downloads: Vec::new(),
+            slogan: String::new(),
+            wallpaper_version: String::new(),
+            slots,
+        }
+    }
+
+    pub async fn execute_action_for_tv(&self, id: &str) -> Result<String> {
+        self.execute_action(id).await
+    }
+
+    pub async fn execute_cinema_mode(&self) -> Result<String> {
+        let Some(ha) = &self.ha else {
+            let mut slots = self.slots.lock().unwrap();
+            if let Some(s) = slots.iter_mut().find(|s| s.id == "light") {
+                s.active = false;
+                s.status_text = "已关闭".into();
+            }
+            return Ok("已开启观影模式（预览：关灯 + 关窗帘）".into());
+        };
+        let states = ha.states().await?;
+        let resolved = resolve_ha_dashboard(&states, &self.overrides);
+        let mut actions = Vec::new();
+
+        if let Some(light) = resolved.slots.iter().find(|s| s.id == "light")
+            && let Some(eid) = light.entity_id.as_deref()
+        {
+            let domain = entity_domain(eid);
+            if !domain.is_empty() {
+                ha.run(
+                    "ha_control",
+                    json!({"entity_id": eid, "command": format!("{domain}.turn_off")}),
+                )
+                .await?;
+                actions.push("关灯");
+            }
+        }
+        if let Some(curtain) = resolved.slots.iter().find(|s| s.id == "curtain_close")
+            && let Some(eid) = curtain.entity_id.as_deref()
+            && let Ok((svc, _)) = service_for_slot("curtain_close", eid, false)
+        {
+            ha.run("ha_control", json!({"entity_id": eid, "command": svc}))
+                .await?;
+            actions.push("关窗帘");
+        }
+
+        if actions.is_empty() {
+            anyhow::bail!("未匹配到灯光或窗帘设备，无法执行观影模式");
+        }
+        Ok(format!("已开启观影模式（{}）", actions.join(" + ")))
+    }
+
     async fn snapshot(&self, force_weather: bool) -> DashboardState {
         let mut snap = self.snapshot_inner(force_weather).await;
         self.publish(&snap);

@@ -314,10 +314,8 @@ impl TvState {
     }
 
     async fn snapshot(&self, force_ha: bool, force_cinema: bool) -> TvHomeState {
-        let (k, cinema) = tokio::join!(
-            self.current_ha(force_ha),
-            self.current_cinema(force_cinema),
-        );
+        let (k, cinema) =
+            tokio::join!(self.current_ha(force_ha), self.current_cinema(force_cinema),);
         let slots = build_tv_slots(k.slots, k.ha_configured);
         TvHomeState {
             date_main: k.date_main,
@@ -662,36 +660,20 @@ async fn resolve_jellyfin_user_id(
 }
 
 fn parse_cinema_item(item: &Value, policy: RatingPolicy) -> Option<CinemaItem> {
+    let kind = item["Type"].as_str().unwrap_or("Video").to_string();
+    // Only show top-level Movies, Series, and Videos (never individual Episodes, which
+    // duplicate their parent Series and lack Series-level ratings/vertical posters).
+    if kind == "Episode" {
+        return None;
+    }
     let rating = check_family_safe(item, policy)?;
     let id = item["Id"].as_str()?.trim().to_string();
     if id.is_empty() {
         return None;
     }
-    let kind = item["Type"].as_str().unwrap_or("Video").to_string();
     let name = item["Name"].as_str().unwrap_or("未命名").trim().to_string();
     let year = item["ProductionYear"].as_u64();
-
-    let (title, meta) = match kind.as_str() {
-        "Episode" => {
-            let series = item["SeriesName"].as_str().unwrap_or("").trim();
-            let s = item["ParentIndexNumber"].as_u64();
-            let e = item["IndexNumber"].as_u64();
-            let ep_code = match (s, e) {
-                (Some(sn), Some(en)) => format!("S{sn:02}E{en:02}"),
-                (None, Some(en)) => format!("E{en:02}"),
-                _ => String::new(),
-            };
-            let t = if series.is_empty() {
-                name
-            } else {
-                series.to_string()
-            };
-            (t, ep_code)
-        }
-        _ => (name, year.map(|y| y.to_string()).unwrap_or_default()),
-    };
-
-    let subtitle = meta;
+    let subtitle = year.map(|y| y.to_string()).unwrap_or_default();
 
     let resume_ticks = item["UserData"]["PlaybackPositionTicks"]
         .as_u64()
@@ -709,7 +691,7 @@ fn parse_cinema_item(item: &Value, policy: RatingPolicy) -> Option<CinemaItem> {
     Some(CinemaItem {
         poster_url: format!("/tv/api/poster/{id}"),
         id,
-        title,
+        title: name,
         subtitle,
         kind,
         rating,
@@ -725,16 +707,16 @@ async fn fetch_safe_cinema_items(
 ) -> Result<Vec<CinemaItem>> {
     let client = jellyfin_client(6)?;
     let user_id = resolve_jellyfin_user_id(&client, jf, user_hint).await;
-    let fields =
-        "OfficialRating,CustomRating,Genres,Tags,ProductionYear,SeriesName,UserData,RunTimeTicks";
+    let fields = "OfficialRating,CustomRating,Genres,Tags,ProductionYear,UserData,RunTimeTicks";
 
     let mut out: Vec<CinemaItem> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    // 1. Prefer resumable (in-progress) items when a Jellyfin user is available.
+    // 1. Prefer resumable movies/videos (exclude individual Episodes so TV shows are
+    // represented solely by their Series card without duplicates).
     if let Some(uid) = &user_id {
         let resume_url = format!(
-            "{}/Users/{uid}/Items/Resume?Recursive=true&IncludeItemTypes=Movie,Episode,Video&Limit=12&Fields={fields}",
+            "{}/Users/{uid}/Items/Resume?Recursive=true&IncludeItemTypes=Movie,Video&Limit=12&Fields={fields}",
             jf.url
         );
         if let Ok(resp) = client
@@ -1183,7 +1165,10 @@ mod tests {
             max_tier: RatingTier::Teen,
             allow_unrated: true,
         };
-        assert_eq!(check_family_safe(&unrated, relaxed_unrated), Some(String::new()));
+        assert_eq!(
+            check_family_safe(&unrated, relaxed_unrated),
+            Some(String::new())
+        );
         assert_eq!(check_family_safe(&r_movie, relaxed_unrated), None);
         let explicit_unrated = json!({"Name": "UnratedCut", "OfficialRating": "Unrated"});
         assert_eq!(check_family_safe(&explicit_unrated, relaxed_unrated), None);
@@ -1192,6 +1177,45 @@ mod tests {
             check_family_safe(&tv14_show, relaxed_unrated),
             Some("TV-14".into())
         );
+    }
+
+    #[test]
+    fn parse_cinema_item_skips_episodes_and_keeps_series_and_movies() {
+        let policy = RatingPolicy {
+            max_tier: RatingTier::Teen,
+            allow_unrated: true,
+        };
+        let episode = json!({
+            "Id": "ep-1",
+            "Type": "Episode",
+            "Name": "Filmed Before a Live Studio Audience",
+            "SeriesName": "WandaVision",
+            "ParentIndexNumber": 1,
+            "IndexNumber": 1
+        });
+        let series = json!({
+            "Id": "ser-1",
+            "Type": "Series",
+            "Name": "WandaVision",
+            "ProductionYear": 2021,
+            "OfficialRating": "TV-14"
+        });
+        let movie = json!({
+            "Id": "mov-1",
+            "Type": "Movie",
+            "Name": "Black Widow",
+            "ProductionYear": 2021,
+            "OfficialRating": "PG-13"
+        });
+
+        assert_eq!(parse_cinema_item(&episode, policy), None);
+        let parsed_series = parse_cinema_item(&series, policy).expect("series should pass");
+        assert_eq!(parsed_series.title, "WandaVision");
+        assert_eq!(parsed_series.subtitle, "2021");
+        assert_eq!(parsed_series.kind, "Series");
+        let parsed_movie = parse_cinema_item(&movie, policy).expect("movie should pass");
+        assert_eq!(parsed_movie.title, "Black Widow");
+        assert_eq!(parsed_movie.kind, "Movie");
     }
 
     #[test]

@@ -163,7 +163,9 @@ impl Plugin for JellyfinPlugin {
             ha_settings,
             cfg.profile.clone(),
             jf_settings,
+            cfg.data_dir.clone(),
         ));
+        crate::tv::spawn_auto_launch_watcher(state.clone());
         Some(crate::tv::router(state))
     }
 }

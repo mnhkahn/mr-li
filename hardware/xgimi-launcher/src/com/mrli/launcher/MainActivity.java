@@ -116,7 +116,10 @@ public class MainActivity extends Activity {
         // 2. Load Bing wallpaper (instant disk cache -> background 6h refresh from www.cyeam.com/bing)
         loadWallpaper(false);
 
-        // 3. Render cached HomeState immediately for instant <200ms startup
+        // 3. Sync server-side wake auto-launch registration with mr-li
+        syncAutoLaunchAsync(Prefs.isAutoStartEnabled(this));
+
+        // 4. Render cached HomeState immediately for instant <200ms startup
         String cachedJson = Prefs.getCachedHomeJson(this);
         if (cachedJson != null && !cachedJson.isEmpty()) {
             try {
@@ -671,14 +674,22 @@ public class MainActivity extends Activity {
         });
         row.addView(sysSettingsTile);
 
-        row.addView(makeWeightedSettingsTile("🏠 接管 Home 键", "设为默认桌面 / 无障碍", gap, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (!XgimiHelper.openHomeTakeoverSettings(MainActivity.this)) {
-                    toast("该固件隐藏了默认桌面与无障碍入口，需通过 ADB 接管 Home 键");
+        boolean autoStart = Prefs.isAutoStartEnabled(this);
+        row.addView(makeWeightedSettingsTile(
+                autoStart ? "🚀 开机自启：开" : "🚀 开机自启：关",
+                autoStart ? "开机/唤醒自动进入本桌面" : "点击开启开机自动进入",
+                gap,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        boolean next = !Prefs.isAutoStartEnabled(MainActivity.this);
+                        Prefs.setAutoStartEnabled(MainActivity.this, next);
+                        syncAutoLaunchAsync(next);
+                        populateSettingsDrawer();
+                        toast(next ? "已开启：开机或唤醒后自动进入 Mr.Li 影院" : "已关闭开机自动进入");
+                    }
                 }
-            }
-        }));
+        ));
 
         row.addView(makeWeightedSettingsTile("🔄 立即刷新", "刷新壁纸 / HA / 影院", gap, new View.OnClickListener() {
             @Override
@@ -1323,6 +1334,16 @@ public class MainActivity extends Activity {
                 })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    private void syncAutoLaunchAsync(final boolean enabled) {
+        final String baseUrl = Prefs.getServerUrl(this);
+        ioPool.execute(new Runnable() {
+            @Override
+            public void run() {
+                MrLiApi.syncAutoLaunch(baseUrl, enabled, MrLiApi.getLocalLanIpv4());
+            }
+        });
     }
 
     private void toast(String msg) {

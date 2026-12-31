@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -37,6 +39,10 @@ const WALLPAPER_CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const BING_WALLPAPER_URL: &str = "https://www.cyeam.com/bing";
 const MAX_CINEMA_ITEMS: usize = 6;
 const JELLYFIN_OVERFETCH_LIMIT: usize = 48;
+const XGIMI_APP_LIST_PORT: u16 = 16741;
+const XGIMI_VCONTROL_PORT: u16 = 16750;
+const LAUNCHER_PACKAGE: &str = "com.mrli.launcher";
+const WAKE_MIN_OFFLINE_SECS: u64 = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RatingTier {
@@ -183,6 +189,19 @@ struct CachedHa {
     state: kindle::DashboardState,
 }
 
+#[derive(Deserialize)]
+struct AutoLaunchRequest {
+    enabled: bool,
+    #[serde(default)]
+    host: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct AutoLaunchConfig {
+    enabled: bool,
+    host: String,
+}
+
 struct CachedWallpaper {
     fetched_at: Instant,
     content_type: String,
@@ -198,6 +217,8 @@ pub struct TvState {
     cinema_cache: tokio::sync::Mutex<Option<CachedCinema>>,
     wallpaper_cache: tokio::sync::Mutex<Option<CachedWallpaper>>,
     approved_ids: Mutex<HashSet<String>>,
+    auto_launch_path: PathBuf,
+    auto_launch: Mutex<AutoLaunchConfig>,
 }
 
 impl TvState {
@@ -205,6 +226,7 @@ impl TvState {
         ha: Option<home_assistant::Settings>,
         profile: crate::profile::Profile,
         jf: Option<jellyfin::Settings>,
+        data_dir: PathBuf,
     ) -> Self {
         let kindle = Arc::new(kindle::KindleState::new_with_profile(ha, profile));
         let policy = RatingPolicy::load();
@@ -212,6 +234,8 @@ impl TvState {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let auto_launch_path = data_dir.join("tv_auto_launch.json");
+        let auto_launch = load_auto_launch_config(&auto_launch_path);
         Self {
             kindle,
             jellyfin: jf,
@@ -221,6 +245,8 @@ impl TvState {
             cinema_cache: tokio::sync::Mutex::new(None),
             wallpaper_cache: tokio::sync::Mutex::new(None),
             approved_ids: Mutex::new(HashSet::new()),
+            auto_launch_path,
+            auto_launch: Mutex::new(auto_launch),
         }
     }
 
@@ -782,14 +808,124 @@ async fn fetch_safe_cinema_items(
     Ok(out)
 }
 
+async fn resolve_playable_target(
+    client: &Client,
+    jf: &jellyfin::Settings,
+    user_hint: Option<&str>,
+    item_id: &str,
+    resume_ticks: u64,
+) -> (String, u64) {
+    let uid = resolve_jellyfin_user_id(client, jf, user_hint).await;
+    let Some(uid) = uid else {
+        return (item_id.to_string(), resume_ticks);
+    };
+
+    // Inspect item type; if it's a Series, resolve its NextUp (or first) Episode so
+    // jellyfin-androidtv's PlayNow handler always gets a concrete playable Video item.
+    if let Ok(resp) = client
+        .get(format!("{}/Users/{uid}/Items/{item_id}", jf.url))
+        .header("Authorization", auth_header(&jf.api_key))
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(meta) = resp.json::<Value>().await
+        && meta["Type"].as_str() == Some("Series")
+    {
+        for ep_url in [
+            format!(
+                "{}/Shows/NextUp?SeriesId={item_id}&UserId={uid}&Limit=1&Fields=UserData",
+                jf.url
+            ),
+            format!(
+                "{}/Shows/{item_id}/Episodes?UserId={uid}&Limit=1&Fields=UserData",
+                jf.url
+            ),
+        ] {
+            if let Ok(r) = client
+                .get(&ep_url)
+                .header("Authorization", auth_header(&jf.api_key))
+                .send()
+                .await
+                && r.status().is_success()
+                && let Ok(body) = r.json::<Value>().await
+                && let Some(ep) = body["Items"].as_array().and_then(|a| a.first())
+                && let Some(ep_id) = ep["Id"].as_str()
+            {
+                let ticks = ep["UserData"]["PlaybackPositionTicks"]
+                    .as_u64()
+                    .unwrap_or(0);
+                return (ep_id.to_string(), ticks);
+            }
+        }
+    }
+    (item_id.to_string(), resume_ticks)
+}
+
+fn now_utc_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn select_tv_session<'a>(sessions: &'a [Value], min_activity_secs: Option<i64>) -> Option<&'a Value> {
+    sessions
+        .iter()
+        .filter(|s| s["SupportsRemoteControl"].as_bool().unwrap_or(false))
+        .filter(|s| {
+            // Skip clearly inactive sessions unless no IsActive field is present.
+            s["IsActive"].as_bool().unwrap_or(true)
+        })
+        .filter(|s| {
+            let Some(cutoff) = min_activity_secs else {
+                return true;
+            };
+            s["LastActivityDate"]
+                .as_str()
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| dt.timestamp() >= cutoff)
+                .unwrap_or(false)
+        })
+        .max_by_key(|s| {
+            let client_name = s["Client"].as_str().unwrap_or("").to_ascii_lowercase();
+            let device_name = s["DeviceName"].as_str().unwrap_or("").to_ascii_lowercase();
+            let mut score = 0i32;
+            if client_name.contains("android tv") || client_name.contains("androidtv") {
+                score += 100;
+            }
+            if device_name.contains("xgimi")
+                || device_name.contains("z6x")
+                || device_name.contains("projector")
+                || device_name.contains("mstar")
+            {
+                score += 50;
+            }
+            if s["IsActive"].as_bool().unwrap_or(false) {
+                score += 20;
+            }
+            score
+        })
+}
+
 async fn play_on_jellyfin_tv(
     jf: &jellyfin::Settings,
+    user_hint: Option<&str>,
     item_id: &str,
     resume_ticks: u64,
 ) -> Result<String> {
     let client = jellyfin_client(4)?;
-    // Poll up to ~6 seconds for Jellyfin Android TV to launch and register its session.
-    for attempt in 0..15 {
+    let started_at_secs = now_utc_secs();
+    let (play_id, play_ticks) =
+        resolve_playable_target(&client, jf, user_hint, item_id, resume_ticks).await;
+
+    // Give Jellyfin Android TV a brief head start so we don't fire PlayNow into a stale
+    // pre-launch session while the app is still on its splash screen.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let mut sent_once_sid: Option<String> = None;
+
+    // Poll up to ~12 seconds for the TV session to come online and start playing.
+    for attempt in 0..24 {
         if let Ok(resp) = client
             .get(format!("{}/Sessions", jf.url))
             .header("Authorization", auth_header(&jf.api_key))
@@ -798,50 +934,55 @@ async fn play_on_jellyfin_tv(
             && resp.status().is_success()
             && let Ok(sessions) = resp.json::<Vec<Value>>().await
         {
-            let target = sessions
-                .iter()
-                .filter(|s| s["SupportsRemoteControl"].as_bool().unwrap_or(false))
-                .max_by_key(|s| {
-                    let client_name = s["Client"].as_str().unwrap_or("").to_ascii_lowercase();
-                    let device_name = s["DeviceName"].as_str().unwrap_or("").to_ascii_lowercase();
-                    let mut score = 0i32;
-                    if client_name.contains("android tv") || client_name.contains("androidtv") {
-                        score += 100;
-                    }
-                    if device_name.contains("xgimi")
-                        || device_name.contains("z6x")
-                        || device_name.contains("projector")
-                    {
-                        score += 50;
-                    }
-                    score
-                });
+            // If we already sent PlayNow, check if playback actually started!
+            if let Some(prev_sid) = sent_once_sid.as_deref()
+                && let Some(prev) = sessions.iter().find(|s| s["Id"].as_str() == Some(prev_sid))
+                && prev["NowPlayingItem"]["Id"].as_str().is_some()
+            {
+                let dev = prev["DeviceName"].as_str().unwrap_or("Jellyfin TV");
+                return Ok(format!("已确认 {dev} 开始播放"));
+            }
 
-            if let Some(sess) = target
+            // First 4 seconds: strictly prefer a session with fresh activity after click.
+            // After 4 seconds: allow any active SupportsRemoteControl session (warm app).
+            let cutoff = if attempt < 8 {
+                Some(started_at_secs - 3)
+            } else {
+                None
+            };
+
+            if let Some(sess) = select_tv_session(&sessions, cutoff)
                 && let Some(sid) = sess["Id"].as_str()
             {
-                let mut url = format!(
-                    "{}/Sessions/{sid}/Playing?playCommand=PlayNow&itemIds={item_id}",
-                    jf.url
-                );
-                if resume_ticks > 0 {
-                    url.push_str(&format!("&startPositionTicks={resume_ticks}"));
-                }
-                let play_resp = client
-                    .post(&url)
-                    .header("Authorization", auth_header(&jf.api_key))
-                    .send()
-                    .await
-                    .context("发送 Jellyfin PlayNow 失败")?;
-                if play_resp.status().is_success() {
-                    let dev = sess["DeviceName"].as_str().unwrap_or("Jellyfin TV");
-                    return Ok(format!("已通知 {dev} 开始播放"));
+                // Avoid spamming PlayNow every 500ms; only send initially and retry every 2.5s.
+                let should_send = sent_once_sid.is_none() || attempt % 5 == 0;
+                if should_send {
+                    let mut url = format!(
+                        "{}/Sessions/{sid}/Playing?playCommand=PlayNow&itemIds={play_id}",
+                        jf.url
+                    );
+                    if play_ticks > 0 {
+                        url.push_str(&format!("&startPositionTicks={play_ticks}"));
+                    }
+                    if let Ok(play_resp) = client
+                        .post(&url)
+                        .header("Authorization", auth_header(&jf.api_key))
+                        .send()
+                        .await
+                        && play_resp.status().is_success()
+                    {
+                        sent_once_sid = Some(sid.to_string());
+                    }
                 }
             }
         }
-        if attempt < 14 {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+        if attempt < 23 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
+    }
+
+    if sent_once_sid.is_some() {
+        return Ok("已发送播放指令到 Jellyfin TV".into());
     }
     bail!("未检测到在线的 Jellyfin Android TV 会话，已打开 Jellyfin 主页")
 }
@@ -923,16 +1064,24 @@ async fn api_play(
             }),
         );
     };
-    match play_on_jellyfin_tv(jf, item_id, req.resume_ticks).await {
-        Ok(message) => (StatusCode::OK, Json(PlayResponse { ok: true, message })),
-        Err(err) => (
-            StatusCode::OK,
-            Json(PlayResponse {
-                ok: false,
-                message: err.to_string(),
-            }),
-        ),
-    }
+    let jf = jf.clone();
+    let user_hint = state.jellyfin_user_hint.clone();
+    let owned_id = item_id.to_string();
+    let ticks = req.resume_ticks;
+    // Run session-wait + PlayNow asynchronously so the launcher's HTTP request never times out
+    // while Jellyfin Android TV cold-boots on 2GB RAM hardware.
+    tokio::spawn(async move {
+        if let Err(err) = play_on_jellyfin_tv(&jf, user_hint.as_deref(), &owned_id, ticks).await {
+            tracing::warn!(error = %err, item_id = %owned_id, "TV 首页触发 Jellyfin PlayNow 未完成");
+        }
+    });
+    (
+        StatusCode::OK,
+        Json(PlayResponse {
+            ok: true,
+            message: "已通知服务端等待 Jellyfin 上线后开播".into(),
+        }),
+    )
 }
 
 async fn api_poster(
@@ -1040,12 +1189,179 @@ async fn api_wallpaper(State(state): State<Arc<TvState>>) -> impl IntoResponse {
     }
 }
 
+fn is_private_lan_ipv4(raw: &str) -> Option<Ipv4Addr> {
+    let ip: Ipv4Addr = raw.trim().parse().ok()?;
+    let [a, b, _, _] = ip.octets();
+    let private = a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168);
+    if private { Some(ip) } else { None }
+}
+
+fn load_auto_launch_config(path: &std::path::Path) -> AutoLaunchConfig {
+    if let Ok(raw) = std::fs::read_to_string(path)
+        && let Ok(cfg) = serde_json::from_str::<AutoLaunchConfig>(&raw)
+        && is_private_lan_ipv4(&cfg.host).is_some()
+    {
+        return cfg;
+    }
+    if let Ok(env_host) = std::env::var("MR_LI_TV_AUTO_LAUNCH_HOST")
+        && let Some(ip) = is_private_lan_ipv4(&env_host)
+    {
+        return AutoLaunchConfig {
+            enabled: true,
+            host: ip.to_string(),
+        };
+    }
+    AutoLaunchConfig {
+        enabled: false,
+        host: String::new(),
+    }
+}
+
+fn save_auto_launch_config(path: &std::path::Path, cfg: &AutoLaunchConfig) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(cfg) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+async fn probe_xgimi_online(ip: Ipv4Addr) -> bool {
+    let addr = SocketAddr::V4(SocketAddrV4::new(ip, XGIMI_APP_LIST_PORT));
+    matches!(
+        tokio::time::timeout(Duration::from_millis(600), tokio::net::TcpStream::connect(addr)).await,
+        Ok(Ok(_))
+    )
+}
+
+async fn send_xgimi_launch_launcher(ip: Ipv4Addr) -> Result<()> {
+    let payload = json!({
+        "action": 20000,
+        "msgid": "2",
+        "controlCmd": {
+            "mode": 7,
+            "type": 1,
+            "delayTime": 0,
+            "data": LAUNCHER_PACKAGE,
+        }
+    })
+    .to_string();
+    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    let target = SocketAddr::V4(SocketAddrV4::new(ip, XGIMI_VCONTROL_PORT));
+    for _ in 0..2 {
+        sock.send_to(payload.as_bytes(), target).await?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    Ok(())
+}
+
+/// Edge-triggered LAN watcher: detects when the XGIMI projector transitions from offline
+/// (>= 15s) to online (cold boot or standby wake) and launches `com.mrli.launcher` once.
+pub fn spawn_auto_launch_watcher(state: Arc<TvState>) {
+    tokio::spawn(async move {
+        let mut last_host: Option<Ipv4Addr> = None;
+        let mut was_online: Option<bool> = None;
+        let mut offline_since: Option<Instant> = None;
+
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let cfg = state
+                .auto_launch
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or(AutoLaunchConfig {
+                    enabled: false,
+                    host: String::new(),
+                });
+            let target_ip = if cfg.enabled {
+                is_private_lan_ipv4(&cfg.host)
+            } else {
+                None
+            };
+            let Some(ip) = target_ip else {
+                last_host = None;
+                was_online = None;
+                offline_since = None;
+                continue;
+            };
+            if last_host != Some(ip) {
+                // Establish initial baseline without triggering a spurious launch while already on.
+                let online = probe_xgimi_online(ip).await;
+                last_host = Some(ip);
+                was_online = Some(online);
+                offline_since = if online { None } else { Some(Instant::now()) };
+                continue;
+            }
+
+            let online = probe_xgimi_online(ip).await;
+            match (was_online, online) {
+                (Some(false), true) => {
+                    let was_off_long_enough = offline_since
+                        .map(|t| t.elapsed() >= Duration::from_secs(WAKE_MIN_OFFLINE_SECS))
+                        .unwrap_or(false);
+                    was_online = Some(true);
+                    offline_since = None;
+                    if was_off_long_enough {
+                        tracing::info!(%ip, "检测到极米投影仪开机/唤醒，2.5 秒后自动拉起 Mr.Li 影院桌面");
+                        tokio::time::sleep(Duration::from_millis(2500)).await;
+                        if let Err(err) = send_xgimi_launch_launcher(ip).await {
+                            tracing::warn!(error = %err, %ip, "自动拉起极米桌面失败");
+                        }
+                    }
+                }
+                (Some(true), false) => {
+                    was_online = Some(false);
+                    offline_since = Some(Instant::now());
+                }
+                (None, _) => {
+                    was_online = Some(online);
+                    offline_since = if online { None } else { Some(Instant::now()) };
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+async fn api_auto_launch(
+    State(state): State<Arc<TvState>>,
+    Json(req): Json<AutoLaunchRequest>,
+) -> impl IntoResponse {
+    let mut guard = state.auto_launch.lock().unwrap();
+    if !req.host.trim().is_empty() {
+        let Some(ip) = is_private_lan_ipv4(&req.host) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(PlayResponse {
+                    ok: false,
+                    message: "仅支持局域网私有 IPv4 地址".into(),
+                }),
+            );
+        };
+        guard.host = ip.to_string();
+    }
+    guard.enabled = req.enabled;
+    save_auto_launch_config(&state.auto_launch_path, &guard);
+    (
+        StatusCode::OK,
+        Json(PlayResponse {
+            ok: true,
+            message: if guard.enabled {
+                format!("已开启唤醒自动进入桌面（{}）", guard.host)
+            } else {
+                "已关闭唤醒自动进入桌面".into()
+            },
+        }),
+    )
+}
+
 pub fn router(state: Arc<TvState>) -> Router {
     Router::new()
         .route("/tv/api/home", get(api_home))
         .route("/tv/api/refresh", post(api_refresh))
         .route("/tv/api/action", post(api_action))
         .route("/tv/api/play", post(api_play))
+        .route("/tv/api/auto-launch", post(api_auto_launch))
         .route("/tv/api/poster/{id}", get(api_poster))
         .route("/tv/api/wallpaper", get(api_wallpaper))
         .with_state(state)
@@ -1216,6 +1532,65 @@ mod tests {
         let parsed_movie = parse_cinema_item(&movie, policy).expect("movie should pass");
         assert_eq!(parsed_movie.title, "Black Widow");
         assert_eq!(parsed_movie.kind, "Movie");
+    }
+
+    #[test]
+    fn select_tv_session_skips_stale_and_prefers_fresh_active_android_tv() {
+        let now_secs = now_utc_secs();
+        let old_ts = chrono::DateTime::from_timestamp(now_secs - 1200, 0)
+            .unwrap()
+            .to_rfc3339();
+        let fresh_ts = chrono::DateTime::from_timestamp(now_secs - 1, 0)
+            .unwrap()
+            .to_rfc3339();
+        let sessions = vec![
+            json!({
+                "Id": "stale-tv",
+                "Client": "Jellyfin for Android TV",
+                "DeviceName": "XGIMI Z6X",
+                "SupportsRemoteControl": true,
+                "IsActive": true,
+                "LastActivityDate": old_ts,
+            }),
+            json!({
+                "Id": "fresh-web",
+                "Client": "Jellyfin Web",
+                "DeviceName": "Chrome",
+                "SupportsRemoteControl": true,
+                "IsActive": true,
+                "LastActivityDate": fresh_ts,
+            }),
+            json!({
+                "Id": "fresh-tv",
+                "Client": "Jellyfin for Android TV",
+                "DeviceName": "XGIMI NEW Z6X",
+                "SupportsRemoteControl": true,
+                "IsActive": true,
+                "LastActivityDate": fresh_ts,
+            }),
+        ];
+        let cutoff = Some(now_secs - 5);
+        let picked = select_tv_session(&sessions, cutoff).expect("should find fresh TV session");
+        assert_eq!(picked["Id"].as_str(), Some("fresh-tv"));
+
+        // When only stale session exists and cutoff is enforced, return None so we wait
+        // for Android TV to finish booting instead of firing PlayNow into a dead session.
+        let only_stale = vec![sessions[0].clone()];
+        assert!(select_tv_session(&only_stale, cutoff).is_none());
+        assert_eq!(
+            select_tv_session(&only_stale, None).and_then(|s| s["Id"].as_str()),
+            Some("stale-tv")
+        );
+    }
+
+    #[test]
+    fn private_lan_ipv4_validation_rejects_public_and_loopback() {
+        assert!(is_private_lan_ipv4("192.168.1.14").is_some());
+        assert!(is_private_lan_ipv4("10.0.0.5").is_some());
+        assert!(is_private_lan_ipv4("172.16.1.2").is_some());
+        assert!(is_private_lan_ipv4("127.0.0.1").is_none());
+        assert!(is_private_lan_ipv4("8.8.8.8").is_none());
+        assert!(is_private_lan_ipv4("not-an-ip").is_none());
     }
 
     #[test]

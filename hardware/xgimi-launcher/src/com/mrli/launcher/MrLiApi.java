@@ -12,7 +12,11 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.net.URL;
+import java.util.Enumeration;
 
 public final class MrLiApi {
     public static final String BING_WALLPAPER_URL = "https://www.cyeam.com/bing";
@@ -107,6 +111,41 @@ public final class MrLiApi {
         if (resp.code >= 200 && resp.code < 300) {
             JSONObject obj = new JSONObject(resp.body);
             return obj.optString("message", "");
+        }
+        return "";
+    }
+
+    /**
+     * Registers (or disables) server-side LAN wake auto-launch on mr-li so whenever the
+     * projector wakes from standby or cold boot, mr-li sends a single vcontrol launch packet.
+     */
+    public static void syncAutoLaunch(String baseUrl, boolean enabled, String localIp) {
+        try {
+            JSONObject req = new JSONObject();
+            req.put("enabled", enabled);
+            if (localIp != null && !localIp.isEmpty()) {
+                req.put("host", localIp);
+            }
+            request(baseUrl + "/tv/api/auto-launch", "POST", req.toString());
+        } catch (Exception ignored) {
+        }
+    }
+
+    public static String getLocalLanIpv4() {
+        try {
+            Enumeration<NetworkInterface> ifs = NetworkInterface.getNetworkInterfaces();
+            while (ifs != null && ifs.hasMoreElements()) {
+                NetworkInterface ni = ifs.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress() && addr.isSiteLocalAddress()) {
+                        return addr.getHostAddress();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
         }
         return "";
     }

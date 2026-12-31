@@ -16,6 +16,7 @@ public final class Prefs {
     private static final String KEY_SERVER_URL = "server_url";
     private static final String KEY_CACHED_HOME = "cached_home_json";
     private static final String KEY_APP_COUNTS = "app_launch_counts";
+    private static final String KEY_AUTO_START = "auto_start_on_boot";
 
     private Prefs() {}
 
@@ -80,6 +81,14 @@ public final class Prefs {
         map.put(packageName, next);
         saveAppLaunchCounts(ctx, map);
         return next;
+    }
+
+    public static boolean isAutoStartEnabled(Context ctx) {
+        return sp(ctx).getBoolean(KEY_AUTO_START, true);
+    }
+
+    public static void setAutoStartEnabled(Context ctx, boolean enabled) {
+        sp(ctx).edit().putBoolean(KEY_AUTO_START, enabled).apply();
     }
 
     public static void clearAppLaunchCounts(Context ctx) {

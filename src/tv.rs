@@ -868,7 +868,10 @@ fn now_utc_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn select_tv_session<'a>(sessions: &'a [Value], min_activity_secs: Option<i64>) -> Option<&'a Value> {
+fn select_tv_session<'a>(
+    sessions: &'a [Value],
+    min_activity_secs: Option<i64>,
+) -> Option<&'a Value> {
     sessions
         .iter()
         .filter(|s| s["SupportsRemoteControl"].as_bool().unwrap_or(false))
@@ -1229,7 +1232,11 @@ fn save_auto_launch_config(path: &std::path::Path, cfg: &AutoLaunchConfig) {
 async fn probe_xgimi_online(ip: Ipv4Addr) -> bool {
     let addr = SocketAddr::V4(SocketAddrV4::new(ip, XGIMI_APP_LIST_PORT));
     matches!(
-        tokio::time::timeout(Duration::from_millis(600), tokio::net::TcpStream::connect(addr)).await,
+        tokio::time::timeout(
+            Duration::from_millis(600),
+            tokio::net::TcpStream::connect(addr)
+        )
+        .await,
         Ok(Ok(_))
     )
 }

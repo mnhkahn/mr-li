@@ -8,14 +8,19 @@ use std::time::Duration;
 use crate::config::Config;
 use crate::download::{ProxyMode, format_bytes, resolve_proxy};
 
-pub const SEARCH_HELP: &str = "/search <关键词>  在 torrentGalaxy 搜索种子磁力链接（按做种数排序）\n\
+pub const SEARCH_HELP: &str = "/search <关键词>  聚合搜索 torrentGalaxy 与 TheRarBg 的种子磁力链接（去重按做种数排序，任一站点可用即返回）\n\
      /search preview <编号>  查看最近搜索结果的画质截图与编码参数（别名：/search 截图 <编号>）\n\
      别名：/torrents <关键词>；也可在 /download 中使用：/download search <关键词>、/download preview <编号>";
 
 const DEFAULT_BASE_URL: &str = "https://torrentgalaxy.net";
+const DEFAULT_THERARBG_BASE_URL: &str = "https://therarbg.to";
+const SOURCE_TORRENTGALAXY: &str = "torrentGalaxy";
+const SOURCE_THERARBG: &str = "TheRarBg";
+const SOURCE_BOTH: &str = "torrentGalaxy + TheRarBg";
 const THUMB_BASE_URL: &str = "https://i.rar.pics";
 const DEFAULT_LIMIT: usize = 8;
 const MAX_LIMIT: usize = 10;
+const FETCH_PER_SOURCE: usize = 15;
 const MAX_SCREENSHOTS: usize = 4;
 const MAX_QUERY_CHARS: usize = 150;
 const MAX_IMAGE_BYTES: usize = 9 * 1024 * 1024;
@@ -116,6 +121,16 @@ pub struct TorrentHit {
     #[serde(default)]
     pub thumbnail: String,
     pub magnet: String,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchOutcome {
+    pub hits: Vec<TorrentHit>,
+    pub total: u64,
+    pub succeeded_sources: Vec<String>,
+    pub failed_sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +158,8 @@ pub struct TorrentSearchCardSpec {
     pub started: HashMap<String, String>,
     #[serde(default)]
     pub notice: String,
+    #[serde(default)]
+    pub sources: Vec<String>,
 }
 
 fn encode_component(text: &str) -> String {
@@ -206,12 +223,282 @@ pub fn parse_results(v: &Value, limit: usize) -> Vec<TorrentHit> {
             category: r["c"].as_str().unwrap_or("").to_owned(),
             thumbnail,
             magnet,
+            source: SOURCE_TORRENTGALAXY.to_owned(),
         });
-        if out.len() >= limit.clamp(1, MAX_LIMIT) {
+        if out.len() >= limit.clamp(1, 50) {
             break;
         }
     }
     out
+}
+
+pub fn is_imdb_id(query: &str) -> bool {
+    let q = query.trim();
+    let Some(rest) = q.strip_prefix("tt").or_else(|| q.strip_prefix("TT")) else {
+        return false;
+    };
+    (7..=9).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub fn parse_therarbg_results(v: &Value, limit: usize) -> Vec<TorrentHit> {
+    let Some(rows) = v["results"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for r in rows {
+        if r["verifile"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("failed"))
+        {
+            continue;
+        }
+        let infohash = r["infoHash"]
+            .as_str()
+            .or_else(|| r["h"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let title = r["name"]
+            .as_str()
+            .or_else(|| r["n"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if infohash.len() != 40
+            || !infohash.chars().all(|c| c.is_ascii_hexdigit())
+            || title.is_empty()
+        {
+            continue;
+        }
+        let magnet = magnet_url(&infohash, &title);
+        let pk = r["id"]
+            .as_str()
+            .or_else(|| r["pk"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let thumbnail = normalize_image_url(
+            r["thumbnail"]
+                .as_str()
+                .or_else(|| r["t"].as_str())
+                .unwrap_or(""),
+        );
+        let size = number_field(r, "size").max(number_field(r, "s"));
+        let seeders = number_field(r, "seeders").max(number_field(r, "se"));
+        let leechers = number_field(r, "leechers").max(number_field(r, "le"));
+        let category = r["category"]
+            .as_str()
+            .or_else(|| r["c"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        out.push(TorrentHit {
+            pk,
+            title,
+            infohash,
+            size,
+            seeders,
+            leechers,
+            category,
+            thumbnail,
+            magnet,
+            source: SOURCE_THERARBG.to_owned(),
+        });
+        if out.len() >= limit.clamp(1, 50) {
+            break;
+        }
+    }
+    out
+}
+
+pub async fn search_therarbg_with(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    query: &str,
+    limit: usize,
+) -> Result<(Vec<TorrentHit>, u64)> {
+    let trimmed = query.trim();
+    ensure!(!trimmed.is_empty(), "搜索关键词不能为空");
+    let fetch_limit = limit.clamp(1, 50);
+    let url = format!("{}/api/v1/search/", base_url.trim_end_matches('/'));
+    let limit_str = fetch_limit.to_string();
+    let mut params: Vec<(&str, String)> = Vec::with_capacity(4);
+    if is_imdb_id(trimmed) {
+        params.push(("imdb", trimmed.to_ascii_lowercase()));
+    } else {
+        params.push(("q", trimmed.to_owned()));
+    }
+    params.push(("sort", "seeders".to_owned()));
+    params.push(("clean", "1".to_owned()));
+    params.push(("limit", limit_str));
+
+    let mut req = client
+        .get(&url)
+        .query(&params)
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        .header(reqwest::header::ACCEPT, "application/json");
+    if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("X-Api-Key", key);
+    }
+    let resp = req
+        .send()
+        .await
+        .context("请求 TheRarBg 失败或超时（外网搜索需要本地 Clash 代理可用）")?
+        .error_for_status()
+        .context("TheRarBg 返回 HTTP 错误状态")?;
+    let bytes = resp.bytes().await.context("读取 TheRarBg 响应失败")?;
+    let v: Value = serde_json::from_slice(&bytes).with_context(|| {
+        let head: String = String::from_utf8_lossy(&bytes).chars().take(80).collect();
+        format!("TheRarBg 未返回有效 JSON：{head}")
+    })?;
+    let total = number_field(&v, "total").max(v["count"].as_u64().unwrap_or(0));
+    Ok((parse_therarbg_results(&v, fetch_limit), total))
+}
+
+fn merge_source_label(existing: &str, incoming: &str) -> String {
+    let e = existing.trim();
+    let i = incoming.trim();
+    if e.is_empty() {
+        return i.to_owned();
+    }
+    if i.is_empty() || e == i || e == SOURCE_BOTH {
+        return e.to_owned();
+    }
+    if (e.contains(SOURCE_TORRENTGALAXY) && i.contains(SOURCE_THERARBG))
+        || (e.contains(SOURCE_THERARBG) && i.contains(SOURCE_TORRENTGALAXY))
+    {
+        return SOURCE_BOTH.to_owned();
+    }
+    format!("{e} + {i}")
+}
+
+/// 聚合 torrentGalaxy 与 TheRarBg 的搜索结果：
+/// - 弱依赖：任一站点成功即视为成功，仅两个站点都失败时才返回错误；
+/// - 按 infohash 去重并合并元数据（取更高做种/下载数）；
+/// - 统一按做种数降序、下载数降序、体积降序排序，截取前 `limit` 条。
+pub fn aggregate_results(
+    tg_res: Result<(Vec<TorrentHit>, u64)>,
+    trb_res: Result<(Vec<TorrentHit>, u64)>,
+    limit: usize,
+) -> Result<SearchOutcome> {
+    let mut succeeded_sources = Vec::new();
+    let mut failed_sources = Vec::new();
+    let mut total_sum: u64 = 0;
+    let mut by_hash: HashMap<String, TorrentHit> = HashMap::new();
+
+    let mut ingest = |source: &str, res: Result<(Vec<TorrentHit>, u64)>| -> Option<anyhow::Error> {
+        match res {
+            Ok((hits, total)) => {
+                succeeded_sources.push(source.to_owned());
+                total_sum = total_sum.saturating_add(total);
+                for mut hit in hits {
+                    if hit.source.is_empty() {
+                        hit.source = source.to_owned();
+                    }
+                    let key = hit.infohash.trim().to_ascii_uppercase();
+                    if key.len() != 40 {
+                        continue;
+                    }
+                    hit.infohash = key.clone();
+                    match by_hash.get_mut(&key) {
+                        Some(existing) => {
+                            let incoming_better_title = (hit.seeders > existing.seeders
+                                && !hit.title.is_empty())
+                                || existing.title.is_empty();
+                            if incoming_better_title {
+                                existing.title = hit.title;
+                                existing.magnet = hit.magnet;
+                            }
+                            existing.seeders = existing.seeders.max(hit.seeders);
+                            existing.leechers = existing.leechers.max(hit.leechers);
+                            existing.size = existing.size.max(hit.size);
+                            if existing.category.is_empty() && !hit.category.is_empty() {
+                                existing.category = hit.category;
+                            }
+                            if existing.thumbnail.is_empty() && !hit.thumbnail.is_empty() {
+                                existing.thumbnail = hit.thumbnail;
+                            }
+                            if (hit.source == SOURCE_THERARBG && !hit.pk.is_empty())
+                                || (existing.pk.is_empty() && !hit.pk.is_empty())
+                            {
+                                existing.pk = hit.pk;
+                            }
+                            existing.source = merge_source_label(&existing.source, &hit.source);
+                        }
+                        None => {
+                            by_hash.insert(key, hit);
+                        }
+                    }
+                }
+                None
+            }
+            Err(err) => {
+                failed_sources.push(source.to_owned());
+                Some(err)
+            }
+        }
+    };
+
+    let tg_err = ingest(SOURCE_TORRENTGALAXY, tg_res);
+    let trb_err = ingest(SOURCE_THERARBG, trb_res);
+
+    if succeeded_sources.is_empty() {
+        let tg_msg = tg_err
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_else(|| "未知错误".into());
+        let trb_msg = trb_err
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_else(|| "未知错误".into());
+        bail!(
+            "种子搜索失败（{SOURCE_TORRENTGALAXY} 与 {SOURCE_THERARBG} 均不可用）：{SOURCE_TORRENTGALAXY}：{tg_msg}；{SOURCE_THERARBG}：{trb_msg}"
+        );
+    }
+
+    if let Some(err) = tg_err {
+        tracing::warn!(error = %err, "torrentGalaxy 搜索失败，已自动降级为单站结果");
+    }
+    if let Some(err) = trb_err {
+        tracing::warn!(error = %err, "TheRarBg 搜索失败，已自动降级为单站结果");
+    }
+
+    let mut hits: Vec<TorrentHit> = by_hash.into_values().collect();
+    hits.sort_by(|a, b| {
+        b.seeders
+            .cmp(&a.seeders)
+            .then_with(|| b.leechers.cmp(&a.leechers))
+            .then_with(|| b.size.cmp(&a.size))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    let total = total_sum.max(hits.len() as u64);
+    hits.truncate(limit.clamp(1, MAX_LIMIT));
+
+    Ok(SearchOutcome {
+        hits,
+        total,
+        succeeded_sources,
+        failed_sources,
+    })
+}
+
+#[cfg(test)]
+pub async fn search_both_with(
+    tg_client: &reqwest::Client,
+    tg_base: &str,
+    trb_client: &reqwest::Client,
+    trb_base: &str,
+    trb_api_key: Option<&str>,
+    query: &str,
+    limit: usize,
+) -> Result<SearchOutcome> {
+    let fetch_limit = limit.clamp(1, MAX_LIMIT).max(FETCH_PER_SOURCE);
+    let (tg_res, trb_res) = tokio::join!(
+        search_with(tg_client, tg_base, query, fetch_limit),
+        search_therarbg_with(trb_client, trb_base, trb_api_key, query, fetch_limit),
+    );
+    aggregate_results(tg_res, trb_res, limit)
 }
 
 pub async fn search_with(
@@ -367,6 +654,15 @@ pub async fn fetch_detail_with(
     base_url: &str,
     hit: &TorrentHit,
 ) -> Result<TorrentDetail> {
+    fetch_detail_with_key(client, base_url, None, hit).await
+}
+
+async fn fetch_detail_with_key(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    hit: &TorrentHit,
+) -> Result<TorrentDetail> {
     let pk = hit.pk.trim();
     ensure!(
         !pk.is_empty()
@@ -376,7 +672,7 @@ pub async fn fetch_detail_with(
         "该搜索结果缺少详情 ID，无法拉取画质截图"
     );
     let url = format!("{}/post-detail/{pk}/x/", base_url.trim_end_matches('/'));
-    let resp = client
+    let mut req = client
         .get(&url)
         .query(&[("format", "json")])
         .header(
@@ -384,17 +680,18 @@ pub async fn fetch_detail_with(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         )
         .header(reqwest::header::COOKIE, "tgok=1; tgx_filter_confirm=1")
-        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::ACCEPT, "application/json");
+    if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("X-Api-Key", key);
+    }
+    let resp = req
         .send()
         .await
-        .context("请求 torrentGalaxy 详情页失败或超时")?
+        .context("请求种子详情页失败或超时")?
         .error_for_status()
-        .context("torrentGalaxy 详情页返回 HTTP 错误状态")?;
-    let bytes = resp
-        .bytes()
-        .await
-        .context("读取 torrentGalaxy 详情响应失败")?;
-    let v: Value = serde_json::from_slice(&bytes).context("解析 torrentGalaxy 详情 JSON 失败")?;
+        .context("种子详情页返回 HTTP 错误状态")?;
+    let bytes = resp.bytes().await.context("读取种子详情响应失败")?;
+    let v: Value = serde_json::from_slice(&bytes).context("解析种子详情 JSON 失败")?;
     Ok(parse_detail(&v, hit))
 }
 
@@ -413,14 +710,60 @@ async fn build_http_client(
     Ok(builder.build()?)
 }
 
-pub async fn fetch_detail(cfg: &Config, hit: &TorrentHit) -> Result<TorrentDetail> {
-    let base = std::env::var("MR_LI_TORRENTGALAXY_BASE_URL")
+fn torrentgalaxy_base_url() -> String {
+    std::env::var("MR_LI_TORRENTGALAXY_BASE_URL")
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
-    let client = build_http_client(cfg, &base, 20).await?;
-    fetch_detail_with(&client, &base, hit).await
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned())
+}
+
+fn therarbg_base_url() -> String {
+    std::env::var("MR_LI_THERARBG_BASE_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_THERARBG_BASE_URL.to_owned())
+}
+
+fn therarbg_api_key() -> Option<String> {
+    std::env::var("MR_LI_THERARBG_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+pub async fn fetch_detail(cfg: &Config, hit: &TorrentHit) -> Result<TorrentDetail> {
+    let candidates: Vec<(String, bool)> = if hit.source == SOURCE_THERARBG {
+        vec![(therarbg_base_url(), true)]
+    } else if hit.source.contains(SOURCE_THERARBG) {
+        vec![
+            (therarbg_base_url(), true),
+            (torrentgalaxy_base_url(), false),
+        ]
+    } else {
+        vec![(torrentgalaxy_base_url(), false)]
+    };
+    let mut last_err = None;
+    for (base, is_trb) in candidates {
+        let client = match build_http_client(cfg, &base, 20).await {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        let res = if is_trb {
+            fetch_detail_with_key(&client, &base, therarbg_api_key().as_deref(), hit).await
+        } else {
+            fetch_detail_with(&client, &base, hit).await
+        };
+        match res {
+            Ok(detail) => return Ok(detail),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("拉取种子详情失败")))
 }
 
 /// 下载并规范化单张截图（宽 > 1280px 时按比例缩放为 JPEG，确保满足飞书 ≤1500×3000px 与 <10MB 限制）。
@@ -517,14 +860,23 @@ pub fn format_detail_text(
     lines.join("\n")
 }
 
-pub async fn search(cfg: &Config, query: &str, limit: usize) -> Result<(Vec<TorrentHit>, u64)> {
-    let base = std::env::var("MR_LI_TORRENTGALAXY_BASE_URL")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
-    let client = build_http_client(cfg, &base, 20).await?;
-    search_with(&client, &base, query, limit).await
+pub async fn search(cfg: &Config, query: &str, limit: usize) -> Result<SearchOutcome> {
+    let fetch_limit = limit.clamp(1, MAX_LIMIT).max(FETCH_PER_SOURCE);
+    let tg_base = torrentgalaxy_base_url();
+    let trb_base = therarbg_base_url();
+    let trb_key = therarbg_api_key();
+
+    let tg_fut = async {
+        let client = build_http_client(cfg, &tg_base, 20).await?;
+        search_with(&client, &tg_base, query, fetch_limit).await
+    };
+    let trb_fut = async {
+        let client = build_http_client(cfg, &trb_base, 20).await?;
+        search_therarbg_with(&client, &trb_base, trb_key.as_deref(), query, fetch_limit).await
+    };
+
+    let (tg_res, trb_res) = tokio::join!(tg_fut, trb_fut);
+    aggregate_results(tg_res, trb_res, limit)
 }
 
 fn category_label(cat: &str) -> &str {
@@ -541,33 +893,101 @@ fn category_label(cat: &str) -> &str {
     }
 }
 
+fn source_badge(source: &str) -> &str {
+    let s = source.trim();
+    if s == SOURCE_BOTH || (s.contains(SOURCE_TORRENTGALAXY) && s.contains(SOURCE_THERARBG)) {
+        "双站"
+    } else {
+        s
+    }
+}
+
+fn degraded_notice(succeeded: &[String], failed: &[String]) -> String {
+    if failed.is_empty() {
+        return String::new();
+    }
+    let ok = if succeeded.is_empty() {
+        "可用站点".to_owned()
+    } else {
+        succeeded.join(" + ")
+    };
+    format!(
+        "⚠️ {} 暂不可用，本次已自动降级展示 {} 结果",
+        failed.join("、"),
+        ok
+    )
+}
+
+#[cfg(test)]
 pub fn format_results(query: &str, hits: &[TorrentHit], total: usize) -> String {
+    format_results_detailed(query, hits, total, &[], "")
+}
+
+pub fn format_search_outcome(query: &str, outcome: &SearchOutcome) -> String {
+    let notice = degraded_notice(&outcome.succeeded_sources, &outcome.failed_sources);
+    format_results_detailed(
+        query,
+        &outcome.hits,
+        outcome.total as usize,
+        &outcome.succeeded_sources,
+        &notice,
+    )
+}
+
+pub fn format_results_for_spec(spec: &TorrentSearchCardSpec) -> String {
+    format_results_detailed(
+        &spec.query,
+        &spec.hits,
+        spec.total,
+        &spec.sources,
+        &spec.notice,
+    )
+}
+
+fn format_results_detailed(
+    query: &str,
+    hits: &[TorrentHit],
+    total: usize,
+    sources: &[String],
+    notice: &str,
+) -> String {
+    let source_text = if sources.is_empty() {
+        format!("{SOURCE_TORRENTGALAXY} / {SOURCE_THERARBG}")
+    } else {
+        sources.join(" + ")
+    };
     if hits.is_empty() {
-        return format!(
-            "torrentGalaxy 没有找到「{query}」相关的种子。可以试试英文名、IMDb 编号（如 tt0133093）或缩短关键词。"
+        let mut msg = format!(
+            "{source_text} 没有找到「{query}」相关的种子。可以试试英文名、IMDb 编号（如 tt0133093）或缩短关键词。"
         );
+        if !notice.is_empty() {
+            msg.push('\n');
+            msg.push_str(notice);
+        }
+        return msg;
     }
     let mut lines = vec![format!(
-        "torrentGalaxy 搜索「{query}」：共 {total} 条，按做种数排序前 {} 个",
+        "{source_text} 搜索「{query}」：共 {total} 条，按做种数排序前 {} 个",
         hits.len()
     )];
+    if !notice.is_empty() {
+        lines.push(notice.to_owned());
+    }
     for (i, h) in hits.iter().enumerate() {
         let cat = category_label(&h.category);
-        let meta = if cat.is_empty() {
-            format!(
-                "{} · 做种 {} / 下载 {}",
-                format_bytes(h.size),
-                h.seeders,
-                h.leechers
-            )
-        } else {
-            format!(
-                "{} · 做种 {} / 下载 {} · {cat}",
-                format_bytes(h.size),
-                h.seeders,
-                h.leechers
-            )
-        };
+        let src = source_badge(&h.source);
+        let mut meta = format!(
+            "{} · 做种 {} / 下载 {}",
+            format_bytes(h.size),
+            h.seeders,
+            h.leechers
+        );
+        if !cat.is_empty() {
+            meta.push_str(&format!(" · {cat}"));
+        }
+        if !src.is_empty() {
+            meta.push_str(&format!(" · {src}"));
+        }
         lines.push(format!(
             "\n{}. {}\n   {}\n   {}",
             i + 1,
@@ -600,8 +1020,14 @@ fn card_md_escape(text: &str) -> String {
 pub fn render_feishu_card(token: &str, spec: &TorrentSearchCardSpec) -> Value {
     let has_started = !spec.started.is_empty();
     let template_color = if has_started { "green" } else { "blue" };
+    let source_text = if spec.sources.is_empty() {
+        format!("{SOURCE_TORRENTGALAXY} + {SOURCE_THERARBG}")
+    } else {
+        spec.sources.join(" + ")
+    };
     let mut summary = format!(
-        "torrentGalaxy 搜索「{}」：共 {} 条，按做种数排序前 {} 个 · 点击右侧按钮直接开始下载",
+        "{} 搜索「{}」：共 {} 条，按做种数排序前 {} 个 · 点击右侧按钮直接开始下载",
+        card_md_escape(&source_text),
         card_md_escape(&spec.query),
         spec.total,
         spec.hits.len()
@@ -643,15 +1069,14 @@ pub fn render_feishu_card(token: &str, spec: &TorrentSearchCardSpec) -> Value {
         let index = i + 1;
         let idx_key = index.to_string();
         let cat = category_label(&hit.category);
-        let title_cell = if cat.is_empty() {
-            format!("**{index}.** {}", card_md_escape(&hit.title))
-        } else {
-            format!(
-                "**{index}.** {} · {}",
-                card_md_escape(&hit.title),
-                card_md_escape(cat)
-            )
-        };
+        let src = source_badge(&hit.source);
+        let mut title_cell = format!("**{index}.** {}", card_md_escape(&hit.title));
+        if !cat.is_empty() {
+            title_cell.push_str(&format!(" · {}", card_md_escape(cat)));
+        }
+        if !src.is_empty() {
+            title_cell.push_str(&format!(" · {}", card_md_escape(src)));
+        }
         let dl_btn = if spec.started.contains_key(&idx_key) {
             json!({
                 "tag": "button",
@@ -1004,7 +1429,7 @@ pub fn feishu_preview_output(
 
 pub fn feishu_search_output(token: &str, spec: &TorrentSearchCardSpec) -> crate::reply::Output {
     crate::reply::Output {
-        fallback: format_results(&spec.query, &spec.hits, spec.total),
+        fallback: format_results_for_spec(spec),
         packets: vec![crate::reply::Packet {
             kind: "interactive".into(),
             content: render_feishu_card(token, spec),
@@ -1023,14 +1448,16 @@ pub async fn search_for_card(
         !query.is_empty() && query.chars().count() <= MAX_QUERY_CHARS,
         "搜索关键词无效或过长（最多 {MAX_QUERY_CHARS} 个字符）"
     );
-    let (hits, total) = search(cfg, query, DEFAULT_LIMIT).await?;
-    cache_results(session_key, &hits);
+    let outcome = search(cfg, query, DEFAULT_LIMIT).await?;
+    cache_results(session_key, &outcome.hits);
+    let notice = degraded_notice(&outcome.succeeded_sources, &outcome.failed_sources);
     Ok(TorrentSearchCardSpec {
         query: query.to_owned(),
-        total: total as usize,
-        hits,
+        total: outcome.total as usize,
+        hits: outcome.hits,
         started: HashMap::new(),
-        notice: String::new(),
+        notice,
+        sources: outcome.succeeded_sources,
     })
 }
 
@@ -1048,9 +1475,9 @@ pub async fn command_for(cfg: &Config, session_key: &str, args: &str) -> Result<
         query.chars().count() <= MAX_QUERY_CHARS,
         "搜索关键词过长（最多 {MAX_QUERY_CHARS} 个字符）"
     );
-    let (hits, total) = search(cfg, query, DEFAULT_LIMIT).await?;
-    cache_results(session_key, &hits);
-    Ok(format_results(query, &hits, total as usize))
+    let outcome = search(cfg, query, DEFAULT_LIMIT).await?;
+    cache_results(session_key, &outcome.hits);
+    Ok(format_search_outcome(query, &outcome))
 }
 
 #[cfg(test)]
@@ -1078,6 +1505,7 @@ mod tests {
                 category: "Movies".into(),
                 thumbnail: String::new(),
                 magnet: "magnet:?xt=urn:btih:74C36821BF9766649EA51D082ED330B99047F5B6".into(),
+                source: SOURCE_TORRENTGALAXY.into(),
             },
             TorrentHit {
                 pk: "pk2".into(),
@@ -1089,6 +1517,7 @@ mod tests {
                 category: "Movies".into(),
                 thumbnail: String::new(),
                 magnet: "magnet:?xt=urn:btih:604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0".into(),
+                source: SOURCE_THERARBG.into(),
             },
         ];
         cache_results(key, &hits);
@@ -1177,6 +1606,7 @@ mod tests {
                     category: "TV".into(),
                     thumbnail: String::new(),
                     magnet: "magnet:?xt=urn:btih:74C36821BF9766649EA51D082ED330B99047F5B6".into(),
+                    source: SOURCE_BOTH.into(),
                 },
                 TorrentHit {
                     pk: "7d6941".into(),
@@ -1188,10 +1618,12 @@ mod tests {
                     category: "TV".into(),
                     thumbnail: String::new(),
                     magnet: "magnet:?xt=urn:btih:604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0".into(),
+                    source: SOURCE_THERARBG.into(),
                 },
             ],
             started: HashMap::new(),
             notice: String::new(),
+            sources: vec![SOURCE_TORRENTGALAXY.into(), SOURCE_THERARBG.into()],
         };
 
         let out = feishu_search_output("tok-1", &spec);
@@ -1279,6 +1711,7 @@ mod tests {
             category: "TV".into(),
             thumbnail: String::new(),
             magnet: "magnet:?xt=urn:btih:F3725B9B28B615A461B3047648F2C833FB29B2B5".into(),
+            source: SOURCE_THERARBG.into(),
         };
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let detail = fetch_detail_with(&client, &format!("http://{addr}"), &hit)
@@ -1319,5 +1752,243 @@ mod tests {
         assert_eq!(decoded.height(), 720);
 
         server.abort();
+    }
+
+    #[test]
+    fn parses_therarbg_api_and_filters_failed_verifile() {
+        assert!(is_imdb_id("tt15239678"));
+        assert!(is_imdb_id("TT0133093"));
+        assert!(!is_imdb_id("tt123"));
+        assert!(!is_imdb_id("dune part two"));
+
+        let v = json!({
+            "total": 218,
+            "results": [
+                {
+                    "id": "8a732c",
+                    "name": "Dune Part Two (2024) [1080p] [BluRay]",
+                    "infoHash": "c2f364ba7f59b22a1845b16fd8a1fc1783568f8b",
+                    "category": "Movies",
+                    "size": 3282284885u64,
+                    "seeders": 7573,
+                    "leechers": 1942,
+                    "verifile": "verified"
+                },
+                {
+                    "id": "bad001",
+                    "name": "Dune Fake Malware",
+                    "infoHash": "1111111111111111111111111111111111111111",
+                    "category": "Movies",
+                    "size": 1000,
+                    "seeders": 9999,
+                    "leechers": 1,
+                    "verifile": "failed"
+                }
+            ]
+        });
+        let hits = parse_therarbg_results(&v, 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].pk, "8a732c");
+        assert_eq!(hits[0].infohash, "C2F364BA7F59B22A1845B16FD8A1FC1783568F8B");
+        assert_eq!(hits[0].seeders, 7573);
+        assert_eq!(hits[0].source, SOURCE_THERARBG);
+    }
+
+    #[tokio::test]
+    async fn queries_therarbg_api_for_keyword_and_imdb_with_optional_key() {
+        let app = Router::new().fallback(any(|req: Request| async move {
+            assert_eq!(req.uri().path(), "/api/v1/search/");
+            let q = req.uri().query().unwrap_or("");
+            assert!(q.contains("sort=seeders"));
+            assert!(q.contains("clean=1"));
+            let has_key = req.headers().get("x-api-key").and_then(|v| v.to_str().ok())
+                == Some("trb_test_key");
+            if q.contains("imdb=tt15239678") {
+                assert!(has_key);
+                axum::Json(json!({
+                    "total": 2,
+                    "results": [{
+                        "id": "8a732c",
+                        "name": "Dune Part Two 1080p",
+                        "infoHash": "c2f364ba7f59b22a1845b16fd8a1fc1783568f8b",
+                        "category": "Movies",
+                        "size": 3282284885u64,
+                        "seeders": 7573,
+                        "leechers": 1942
+                    }]
+                }))
+                .into_response()
+            } else {
+                assert!(q.contains("q=dune+part+two") || q.contains("q=dune%20part%20two"));
+                axum::Json(json!({
+                    "total": 1,
+                    "results": [{
+                        "id": "77c7e2",
+                        "name": "Dune Part Two 2160p",
+                        "infoHash": "2770fe270845674966e184be60ed1be0fe494f3a",
+                        "category": "Movies",
+                        "size": 5000000000u64,
+                        "seeders": 3138,
+                        "leechers": 500
+                    }]
+                }))
+                .into_response()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (hits_kw, total_kw) = search_therarbg_with(
+            &client,
+            &format!("http://{addr}"),
+            None,
+            "dune part two",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(total_kw, 1);
+        assert_eq!(hits_kw[0].pk, "77c7e2");
+
+        let (hits_imdb, total_imdb) = search_therarbg_with(
+            &client,
+            &format!("http://{addr}"),
+            Some("trb_test_key"),
+            "tt15239678",
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(total_imdb, 2);
+        assert_eq!(hits_imdb[0].pk, "8a732c");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn aggregates_both_sources_with_dedup_sorting_and_weak_dependency() {
+        let tg_ok_app = Router::new().fallback(any(|| async move {
+            axum::Json(json!({
+                "total": 10,
+                "results": [
+                    {"pk": "tg_shared", "n": "Dune Shared", "h": "c2f364ba7f59b22a1845b16fd8a1fc1783568f8b", "s": 3000000000u64, "se": 500, "le": 20, "c": "Movies"},
+                    {"pk": "tg_only", "n": "Dune TGx Only", "h": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "s": 2000000000u64, "se": 800, "le": 10, "c": "Movies"}
+                ]
+            }))
+        }));
+        let trb_ok_app = Router::new().fallback(any(|| async move {
+            axum::Json(json!({
+                "total": 20,
+                "results": [
+                    {"id": "trb_shared", "name": "Dune Shared Better Title", "infoHash": "C2F364BA7F59B22A1845B16FD8A1FC1783568F8B", "size": 3000000000u64, "seeders": 1200, "leechers": 50, "category": "Movies"},
+                    {"id": "trb_only", "name": "Dune TRB Only", "infoHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "size": 4000000000u64, "seeders": 600, "leechers": 30, "category": "Movies"}
+                ]
+            }))
+        }));
+        let err_app = Router::new().fallback(any(|| async move {
+            (axum::http::StatusCode::SERVICE_UNAVAILABLE, "down")
+        }));
+
+        let l_tg = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_tg = l_tg.local_addr().unwrap();
+        let s_tg = tokio::spawn(async move { axum::serve(l_tg, tg_ok_app).await.unwrap() });
+
+        let l_trb = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_trb = l_trb.local_addr().unwrap();
+        let s_trb = tokio::spawn(async move { axum::serve(l_trb, trb_ok_app).await.unwrap() });
+
+        let l_err = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_err = l_err.local_addr().unwrap();
+        let s_err = tokio::spawn(async move { axum::serve(l_err, err_app).await.unwrap() });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Both succeed -> deduplicated, merged, sorted by seeders desc
+        let both = search_both_with(
+            &client,
+            &format!("http://{a_tg}"),
+            &client,
+            &format!("http://{a_trb}"),
+            None,
+            "dune",
+            8,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            both.succeeded_sources,
+            vec![SOURCE_TORRENTGALAXY, SOURCE_THERARBG]
+        );
+        assert!(both.failed_sources.is_empty());
+        assert_eq!(both.total, 30);
+        assert_eq!(both.hits.len(), 3);
+        assert_eq!(both.hits[0].seeders, 1200);
+        assert_eq!(both.hits[0].pk, "trb_shared");
+        assert_eq!(both.hits[0].source, SOURCE_BOTH);
+        assert_eq!(both.hits[1].title, "Dune TGx Only");
+        assert_eq!(both.hits[1].source, SOURCE_TORRENTGALAXY);
+        assert_eq!(both.hits[2].title, "Dune TRB Only");
+        assert_eq!(both.hits[2].source, SOURCE_THERARBG);
+        let text = format_search_outcome("dune", &both);
+        assert!(text.contains("torrentGalaxy + TheRarBg"));
+        assert!(text.contains("双站"));
+
+        // 2. Weak dependency: TGx fails, TheRarBg succeeds -> succeeds with degraded notice
+        let only_trb = search_both_with(
+            &client,
+            &format!("http://{a_err}"),
+            &client,
+            &format!("http://{a_trb}"),
+            None,
+            "dune",
+            8,
+        )
+        .await
+        .unwrap();
+        assert_eq!(only_trb.succeeded_sources, vec![SOURCE_THERARBG]);
+        assert_eq!(only_trb.failed_sources, vec![SOURCE_TORRENTGALAXY]);
+        assert_eq!(only_trb.hits.len(), 2);
+        let trb_text = format_search_outcome("dune", &only_trb);
+        assert!(trb_text.contains("torrentGalaxy 暂不可用"));
+
+        // 3. Weak dependency: TheRarBg fails, TGx succeeds -> succeeds with degraded notice
+        let only_tg = search_both_with(
+            &client,
+            &format!("http://{a_tg}"),
+            &client,
+            &format!("http://{a_err}"),
+            None,
+            "dune",
+            8,
+        )
+        .await
+        .unwrap();
+        assert_eq!(only_tg.succeeded_sources, vec![SOURCE_TORRENTGALAXY]);
+        assert_eq!(only_tg.failed_sources, vec![SOURCE_THERARBG]);
+        assert_eq!(only_tg.hits.len(), 2);
+        let tg_text = format_search_outcome("dune", &only_tg);
+        assert!(tg_text.contains("TheRarBg 暂不可用"));
+
+        // 4. Weak dependency: both fail -> returns error mentioning both sources
+        let err = search_both_with(
+            &client,
+            &format!("http://{a_err}"),
+            &client,
+            &format!("http://{a_err}"),
+            None,
+            "dune",
+            8,
+        )
+        .await
+        .unwrap_err();
+        let err_msg = format!("{err:#}");
+        assert!(err_msg.contains(SOURCE_TORRENTGALAXY));
+        assert!(err_msg.contains(SOURCE_THERARBG));
+
+        s_tg.abort();
+        s_trb.abort();
+        s_err.abort();
     }
 }

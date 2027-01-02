@@ -2135,6 +2135,7 @@ mod tests {
                 magnet:
                     "magnet:?xt=urn:btih:74C36821BF9766649EA51D082ED330B99047F5B6&dn=WandaVision"
                         .into(),
+                source: "torrentGalaxy".into(),
             },
             crate::torrent_search::TorrentHit {
                 pk: "7d6941".into(),
@@ -2148,6 +2149,7 @@ mod tests {
                 magnet:
                     "magnet:?xt=urn:btih:604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0&dn=WandaVision4K"
                         .into(),
+                source: "TheRarBg".into(),
             },
         ];
         crate::torrent_search::cache_results(&j.key, &hits);
@@ -2275,9 +2277,11 @@ mod tests {
                 category: "TV".into(),
                 thumbnail: String::new(),
                 magnet: "magnet:?xt=urn:btih:74C36821BF9766649EA51D082ED330B99047F5B6".into(),
+                source: "torrentGalaxy".into(),
             }],
             started: HashMap::new(),
             notice: String::new(),
+            sources: vec!["torrentGalaxy".into(), "TheRarBg".into()],
         };
         store.save_reply_card(
             "ts-tok",

@@ -40,7 +40,7 @@ pub const HELP: &str = "/download <链接...> [选项] 高并发下载文件（�
   /download resume <任务ID|all>   继续下载（失败/已取消任务重试也用它）\n\
   /download cancel <任务ID|all>   取消并移除任务\n\
 搜索与字幕：\n\
-  /download search <关键词>       在 torrentGalaxy 搜索种子磁力链接（按做种数排序）\n\
+  /download search <关键词>       聚合搜索 torrentGalaxy 与 TheRarBg 种子磁力链接（去重按做种数排序）\n\
   /download subs [--force] [子目录] 用迅雷字幕补齐并自动修复乱码/错版中文字幕（下载完成后也会自动补齐）\n\
   /download tidy                 按 Jellyfin 标准自动整理 movies/ 与 tv/ 目录与文件命名\n\
 也可以直接在飞书发送 .torrent 种子文件（含图文消息中的种子），自动开始下载种子内容。";
@@ -5813,6 +5813,7 @@ mod tests {
                     category: "Movies".into(),
                     thumbnail: String::new(),
                     magnet: "magnet:?xt=urn:btih:74C36821BF9766649EA51D082ED330B99047F5B6".into(),
+                    source: "torrentGalaxy".into(),
                 },
                 crate::torrent_search::TorrentHit {
                     pk: "pkB".into(),
@@ -5824,6 +5825,7 @@ mod tests {
                     category: "Movies".into(),
                     thumbnail: String::new(),
                     magnet: "magnet:?xt=urn:btih:604461F80B48E0C2957ECA9DBDC4EAFCF48BE6C0".into(),
+                    source: "TheRarBg".into(),
                 },
             ],
         );
@@ -5978,6 +5980,7 @@ mod tests {
                     category: "TV".into(),
                     thumbnail: String::new(),
                     magnet: "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                    source: "torrentGalaxy".into(),
                 },
                 crate::torrent_search::TorrentHit {
                     pk: "pk2".into(),
@@ -5989,6 +5992,7 @@ mod tests {
                     category: "Movies".into(),
                     thumbnail: String::new(),
                     magnet: "magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into(),
+                    source: "TheRarBg".into(),
                 },
                 crate::torrent_search::TorrentHit {
                     pk: "pk3".into(),
@@ -6000,6 +6004,7 @@ mod tests {
                     category: "Apps".into(),
                     thumbnail: String::new(),
                     magnet: "magnet:?xt=urn:btih:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".into(),
+                    source: "torrentGalaxy".into(),
                 },
             ],
         );
